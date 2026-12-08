@@ -1,6 +1,6 @@
 import 'dart:math' as math;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Lays [children] out in as many equal-width columns as fit, each at least
 /// [minChildWidth] wide, wrapping to one column on narrow screens (reflow,

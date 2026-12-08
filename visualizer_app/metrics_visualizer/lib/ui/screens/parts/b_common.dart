@@ -3,7 +3,7 @@
 // Private to those screens (the "b_" prefix marks files owned by them); not
 // part of the shared widget library.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
 

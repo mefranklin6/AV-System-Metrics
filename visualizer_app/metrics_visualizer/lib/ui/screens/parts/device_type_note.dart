@@ -1,7 +1,7 @@
 // The "device types come from metric names" note shown on the Devices and
 // Forecast screens, with a link to the device type overrides in Settings.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
 import '../../../state/navigation_state.dart';

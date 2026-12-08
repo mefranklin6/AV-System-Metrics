@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Heading levels, mapped to Material type styles and to the heading level
 /// exposed to assistive technology (`aria-level` on the web).

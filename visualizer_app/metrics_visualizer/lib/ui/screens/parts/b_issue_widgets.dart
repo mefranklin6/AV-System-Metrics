@@ -1,6 +1,6 @@
 // The expandable issue card used by the Issues screen.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../analytics/analytics.dart';
 import '../../theme/app_theme.dart';

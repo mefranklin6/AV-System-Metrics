@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Arrow icons for [DropdownMenu]s. When the menu's field accepts typing
 /// (`requestFocusOnTap`, the default on desktop and web), Flutter exposes the

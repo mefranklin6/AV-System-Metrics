@@ -1,7 +1,7 @@
 // The per-room drill-down shown by the Rooms screen: headline numbers,
 // per-room versions of the input, device and usage charts, recent issues
 // and a virtualized, keyboard-scrollable timeline of the room's events.
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 

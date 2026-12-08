@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Line limit for helper and error text of text fields. Generous, so long
 /// instructions (such as how to fix an API address or token) wrap instead

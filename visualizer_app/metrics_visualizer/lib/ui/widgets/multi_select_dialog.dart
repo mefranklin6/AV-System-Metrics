@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Shows a searchable, keyboard-accessible multi-select dialog. Returns the
 /// new selection, or null when cancelled. An empty selection means "all"

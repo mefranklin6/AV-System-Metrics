@@ -1,7 +1,7 @@
 // WCAG checks (text contrast, labelled tap targets, 48 dp tap targets) on
 // every screen of this group, light and dark, wide and narrow, with the
 // window grown to fit the whole page so every card is checked.
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:metrics_visualizer/state/navigation_state.dart';
 

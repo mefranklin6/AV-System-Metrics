@@ -3,7 +3,7 @@
 // limits (ANA-03), automatic startup inputs (ANA-01), rooms without
 // heartbeats (ANA-04/13), data quality warnings, and per-page titles.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:metrics_visualizer/analytics/analytics.dart';

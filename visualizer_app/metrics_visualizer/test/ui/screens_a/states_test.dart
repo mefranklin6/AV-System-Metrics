@@ -3,7 +3,7 @@
 // motion on/off.
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:metrics_visualizer/state/app_state.dart';
 import 'package:metrics_visualizer/state/navigation_state.dart';

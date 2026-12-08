@@ -2,7 +2,7 @@
 // 100% and 200% text, 320 and 360 dp and wide, light and dark, with the
 // demo campus loaded and analysed by the real engine. The whole page is
 // scrolled through so lazily built cards are laid out too.
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:metrics_visualizer/state/navigation_state.dart';
 import 'package:metrics_visualizer/ui/screens/devices_screen.dart';

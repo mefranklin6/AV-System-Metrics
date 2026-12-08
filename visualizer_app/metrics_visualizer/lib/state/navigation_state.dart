@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Every top-level page. The shell builds its navigation from this list, in
 /// this order, so it is also the keyboard shortcut order (Ctrl+1 ...).

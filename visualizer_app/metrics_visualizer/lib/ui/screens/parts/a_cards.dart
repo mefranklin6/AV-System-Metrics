@@ -3,7 +3,7 @@
 // plain-language summary and a table holding the same numbers.
 import 'dart:math' as math;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../analytics/analytics.dart';
 import '../../widgets/widgets.dart';

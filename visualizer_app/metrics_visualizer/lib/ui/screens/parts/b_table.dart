@@ -1,7 +1,7 @@
 // A sortable, paged data table for list-style content (event logs, device
 // tables) on the Connectivity, Issues and Forecast screens.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../widgets/widgets.dart';
 
