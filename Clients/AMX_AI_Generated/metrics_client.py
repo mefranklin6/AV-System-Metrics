@@ -30,6 +30,18 @@ import urllib.request
 
 MAX_BATCH_SIZE = 25
 MAX_FIELD_LENGTH = 128
+MAX_BODY_BYTES = 10240
+MAX_STATUS_BYTES = 4096
+MAX_STATUS_DEVICES = 64
+# Names remembered for the status snapshot. Larger than the device limit
+# because sources and mutes also use start() and stop().
+MAX_STATUS_NAMES = 256
+SYSTEM_POWER = "System Power"
+
+
+def _to_json(value: Any) -> str:
+    # Compact and ASCII-only, so len() is the byte count the server sees.
+    return json.dumps(value, separators=(",", ":"))
 
 
 class MockLogger:
@@ -37,10 +49,16 @@ class MockLogger:
         print("{}: {}".format(level.upper(), message))
 
 
+def _is_system_power(name: str) -> bool:
+    # The system power names of Implementation_Guide.md, as the server matches them.
+    name = name.strip().lower()
+    return name in ("system power", "system") or name.startswith(("system power - ", "system - "))
+
+
 class Metrics:
     """Client for queueing and sending AV-System-Metrics events from AMX MUSE."""
 
-    __version__ = "1.0.1"
+    __version__ = "1.1.0"
 
     def __init__(
         self,
@@ -54,6 +72,8 @@ class Metrics:
         failure_drop_message_threshold: int = 100,
         failure_drop_time_threshold: int = 300,
         request_timeout: float = 10.0,
+        send_status: bool = True,
+        heartbeat_interval: Optional[int] = None,
     ) -> None:
         self.logger = logger or MockLogger()
         self.processor_name = processor_name
@@ -66,9 +86,16 @@ class Metrics:
         self.failure_drop_message_threshold = failure_drop_message_threshold
         self.failure_drop_time_threshold = failure_drop_time_threshold
         self.request_timeout = request_timeout
+        self.send_status = send_status
+        self.heartbeat_interval = heartbeat_interval
 
         self._lock = threading.RLock()
-        self._metric_cache: List[Dict[str, str]] = []
+        self._metric_cache: List[Dict[str, Any]] = []
+        # Last-known state of each device, from connected()/disconnected()
+        # and start()/stop(). Heartbeats carry it as a status snapshot.
+        self._device_status: Dict[str, Dict[str, str]] = {}
+        self._status_limit_logged = False
+        self._program_start = self._now_iso_utc()
         self._flush_timer: Optional[threading.Timer] = None
         self._flush_scheduled = False
         self._sending = False
@@ -117,6 +144,15 @@ class Metrics:
 
         if self.request_timeout <= 0:
             raise ValueError("request_timeout must be greater than 0")
+
+        if self.heartbeat_interval is not None and (
+            isinstance(self.heartbeat_interval, bool)
+            or not isinstance(self.heartbeat_interval, int)
+            or not 10 <= self.heartbeat_interval <= 3600
+        ):
+            raise ValueError(
+                "heartbeat_interval must be a whole number of seconds from 10 to 3600, or None"
+            )
 
         self._log("Metrics settings validated successfully", "info")
 
@@ -202,7 +238,9 @@ class Metrics:
             "warning",
         )
 
-    def _cache_metric(self, action: str, metric: str) -> None:
+    def _cache_metric(
+        self, action: str, metric: str, status_field: Optional[str] = None
+    ) -> None:
         action = self._validate_field("action", action)
         metric = self._validate_field("metric_name", metric)
 
@@ -212,14 +250,17 @@ class Metrics:
             if self._closed:
                 return
 
-            self._metric_cache.append(
-                {
-                    "clientname": self.processor_name,
-                    "timestamp": self._now_iso_utc(),
-                    "metric": metric,
-                    "action": action,
-                }
-            )
+            message: Dict[str, Any] = {
+                "clientname": self.processor_name,
+                "timestamp": self._now_iso_utc(),
+                "metric": metric,
+                "action": action,
+            }
+            if status_field is not None:
+                self._remember_locked(metric, status_field, action)
+            if action == "Heartbeat" and self.send_status:
+                message["status"] = self._status_snapshot_locked()
+            self._metric_cache.append(message)
 
             self._trim_cache_if_allowed_locked()
 
@@ -261,8 +302,9 @@ class Metrics:
             if not self._metric_cache:
                 return
 
-            batch = self._metric_cache[: self.batch_size]
-            del self._metric_cache[: self.batch_size]
+            count = self._batch_count_locked()
+            batch = self._metric_cache[:count]
+            del self._metric_cache[:count]
             self._sending = True
 
         try:
@@ -280,12 +322,21 @@ class Metrics:
                 self._metric_cache = batch + self._metric_cache
                 self._schedule_flush_locked()
 
-    def _send_batch(self, messages: List[Dict[str, str]]) -> None:
+    def _batch_count_locked(self) -> int:
+        """How many queued metrics the next request takes: up to batch_size,
+        ending the batch early rather than exceeding the server's body limit."""
+        size = len('{"messages":[]}')
+        count = 0
+        for message in self._metric_cache[: self.batch_size]:
+            size += len(_to_json(message)) + (1 if count else 0)
+            if count and size > MAX_BODY_BYTES:
+                break
+            count += 1
+        return count
+
+    def _send_batch(self, messages: List[Dict[str, Any]]) -> None:
         try:
-            payload = json.dumps(
-                {"messages": messages},
-                separators=(",", ":"),
-            ).encode("utf-8")
+            payload = _to_json({"messages": messages}).encode("utf-8")
 
             request = urllib.request.Request(
                 self.uri,
@@ -315,6 +366,7 @@ class Metrics:
                     )
 
                     if ack_ok:
+                        self._log_server_warnings(response_body)
                         self._reset_failure_state(len(messages))
                     else:
                         self._log(
@@ -427,7 +479,63 @@ class Metrics:
 
         return True, ""
 
-    def _record_send_failure(self, messages: List[Dict[str, str]]) -> None:
+    def _log_server_warnings(self, response_body: str) -> None:
+        # The self-hosted service lists status snapshots it ignored. The
+        # messages themselves were accepted, so this is not a failure.
+        try:
+            warnings = json.loads(response_body).get("warnings")
+        except Exception:
+            return
+        if isinstance(warnings, list):
+            for warning in warnings[:5]:
+                self._log("Server warning: {}".format(warning), "warning")
+
+    def _remember_locked(self, metric: str, field: str, state: str) -> None:
+        if field == "power" and _is_system_power(metric):
+            # "System Power - User" and "System Power - Schedule" are one state.
+            metric = SYSTEM_POWER
+        device = self._device_status.get(metric)
+        if device is None:
+            if len(self._device_status) >= MAX_STATUS_NAMES:
+                self._log_status_limit_locked()
+                return
+            device = self._device_status[metric] = {}
+        device[field] = state
+
+    def _log_status_limit_locked(self) -> None:
+        if not self._status_limit_logged:
+            self._status_limit_logged = True
+            self._log(
+                "Heartbeat status lists at most {} devices and {} bytes; "
+                "later devices are left out. Their events are still sent.".format(
+                    MAX_STATUS_DEVICES, MAX_STATUS_BYTES
+                ),
+                "warning",
+            )
+
+    def _status_snapshot_locked(self) -> Dict[str, Any]:
+        status: Dict[str, Any] = {
+            "v": 1,
+            "client": "amx-python/{}".format(self.__version__),
+            "program_start": self._program_start,
+            "devices": {},
+        }
+        if self.heartbeat_interval is not None:
+            status["interval_s"] = self.heartbeat_interval
+        size = len(_to_json(status))
+        for name, device in self._device_status.items():
+            if "connection" not in device and name != SYSTEM_POWER:
+                # Only start() and stop(): a source or a mute, not a device.
+                continue
+            entry = len(_to_json({name: device})) - 2 + (1 if status["devices"] else 0)
+            if len(status["devices"]) >= MAX_STATUS_DEVICES or size + entry > MAX_STATUS_BYTES:
+                self._log_status_limit_locked()
+                break
+            status["devices"][name] = dict(device)
+            size += entry
+        return status
+
+    def _record_send_failure(self, messages: List[Dict[str, Any]]) -> None:
         with self._lock:
             if self._first_failure_time is None:
                 self._first_failure_time = time.time()
@@ -465,16 +573,24 @@ class Metrics:
             return ""
 
     def heartbeat(self) -> None:
-        """Record a heartbeat used to monitor system uptime."""
+        """Record a heartbeat used to monitor system uptime. With send_status,
+        it carries the last-known state of every device."""
         self._cache_metric("Heartbeat", "Ok")
+
+    def clear_status(self) -> None:
+        """Forget every device's last-known state, for example after the
+        program rebuilds its device list. The next heartbeat reports none."""
+        with self._lock:
+            self._device_status = {}
+            self._status_limit_logged = False
 
     def start(self, metric_name: str) -> None:
         """Record a 'Started' event for a metric."""
-        self._cache_metric("Started", metric_name)
+        self._cache_metric("Started", metric_name, "power")
 
     def stop(self, metric_name: str) -> None:
         """Record a 'Stopped' event for a metric."""
-        self._cache_metric("Stopped", metric_name)
+        self._cache_metric("Stopped", metric_name, "power")
 
     def trace(self, metric_name: str) -> None:
         """Record a non-timebound event, such as a button press."""
@@ -482,11 +598,11 @@ class Metrics:
 
     def connected(self, metric_name: str) -> None:
         """Record a 'Connected' event for a metric."""
-        self._cache_metric("Connected", metric_name)
+        self._cache_metric("Connected", metric_name, "connection")
 
     def disconnected(self, metric_name: str) -> None:
         """Record a 'Disconnected' event for a metric."""
-        self._cache_metric("Disconnected", metric_name)
+        self._cache_metric("Disconnected", metric_name, "connection")
 
     def custom(self, action: str, metric_name: str) -> None:
         """Record a custom action."""
