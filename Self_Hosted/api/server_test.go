@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -88,18 +87,30 @@ func (f *fakeStore) Heartbeats(_ context.Context, q heartbeatQuery) ([]heartbeat
 
 func testConfig() config {
 	return config{
-		addr:         ":8443",
-		tlsMode:      tlsModeOff,
-		tokenDigests: [][sha256.Size]byte{sha256.Sum256([]byte(testToken)), sha256.Sum256([]byte(testToken2))},
-		corsOrigins:  map[string]struct{}{},
+		addr:          ":8443",
+		tlsMode:       tlsModeOff,
+		corsOrigins:   map[string]struct{}{},
+		sessionIdle:   defaultSessionIdle,
+		sessionMaxAge: defaultSessionMaxAge,
 	}
 }
 
+// newTestServer serves st with a fake auth store holding testToken (ID 1)
+// and testToken2 (ID 2).
 func newTestServer(cfg config, st store) *server {
-	s := newServer(cfg, st)
+	auth := newFakeAuthStore()
+	auth.addToken("test app", testToken)
+	auth.addToken("rotated app", testToken2)
+	return newTestServerWithAuth(cfg, st, auth)
+}
+
+func newTestServerWithAuth(cfg config, st store, auth authStore) *server {
+	s := newServer(cfg, st, auth)
 	s.now = func() time.Time { return fixedNow }
 	s.limiter.logf = func(string, ...any) {}
 	s.denyLog.logf = func(string, ...any) {}
+	s.auth.logf = func(string, ...any) {}
+	s.auth.users.logf = func(string, ...any) {}
 	return s
 }
 
@@ -510,7 +521,7 @@ func TestInFlightCapPerToken(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		s.limiter.mu.Lock()
-		state := s.limiter.peers[tokenKey(netip.MustParseAddr("192.0.2.10"), 1)]
+		state := s.limiter.peers[principalKey(netip.MustParseAddr("192.0.2.10"), "t", 1)]
 		busy := state != nil && state.inFlight == maxInFlightPerKey
 		s.limiter.mu.Unlock()
 		if busy {
@@ -947,7 +958,14 @@ func TestOpenAPIDocumentsEveryRoute(t *testing.T) {
 			t.Fatalf("openapi.yaml does not document %s", path)
 		}
 	}
-	for _, needle := range []string{"openapi: 3.1.0", "bearerAuth:", "scheme: bearer", "enabled_status", "next_cursor", "too_many_requests", "Retry-After"} {
+	for path, route := range s.authRoutes {
+		section := openAPIPathSection(t, spec, path)
+		method := strings.ToLower(strings.SplitN(route.methods, ",", 2)[0])
+		if !strings.Contains(section, "\n    "+method+":\n") {
+			t.Fatalf("openapi.yaml does not document %s %s", route.methods, path)
+		}
+	}
+	for _, needle := range []string{"openapi: 3.1.0", "bearerAuth:", "scheme: bearer", "sessionCookie:", "invalid_credentials", "enabled_status", "next_cursor", "too_many_requests", "Retry-After"} {
 		if !strings.Contains(spec, needle) {
 			t.Fatalf("openapi.yaml lacks %q", needle)
 		}

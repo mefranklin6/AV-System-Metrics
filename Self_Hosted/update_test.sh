@@ -60,8 +60,8 @@ NEW_SETTING=new-value
 EXPOSE_DATABASE=false
 METRICS_INGEST_IMAGE=ghcr.io/example/metrics-ingest:main
 ENABLE_API=false
-API_TOKENS=change-me-long-random-api-token
 API_DB_PASSWORD=change_me_url_safe_api_password
+API_AUTH_DB_PASSWORD=change_me_url_safe_auth_password
 API_IMAGE=ghcr.io/example/avsm-api:main
 
 #### Do not modify below this line ####
@@ -473,15 +473,17 @@ grep -qx 'A=old-default' "$FIRST_INSTALL/.env"
 grep -qx 'CONFLICT=local-value' "$FIRST_INSTALL/.env"
 
 # Enabling the API server validates its overlay, allows longer for first-time
-# provisioning, removes orphans, and never prints the secrets.
+# provisioning, removes orphans, and never prints the secrets. A token list left
+# in .env by an earlier version is reported as unused.
 API_TOKEN_ONE='api-token-one-0123456789abcdefghijklmnop'
 API_TOKEN_TWO='api-token-two-0123456789abcdefghijklmnop'
 API_PASSWORD='Reader.Password_0123~xyz-'
+API_AUTH_PASSWORD='Auth.Password_4567~abc-'
 INGEST_TOKEN='ingest-token-0123456789abcdefghijklmnopqrstuv'
 DATABASE_PASSWORD='database_password_0123456789'
 api_settings() {
   local enabled="${1:-true}"
-  local tokens="${2-$API_TOKEN_ONE, $API_TOKEN_TWO}"
+  local auth_password="${2-$API_AUTH_PASSWORD}"
   local password="${3-$API_PASSWORD}"
   local image="${4:-ghcr.io/example/avsm-api:main}"
   local hostnames="${5-avsm.example.edu, 10.20.0.15}"
@@ -489,7 +491,7 @@ api_settings() {
     "BEARER_TOKEN=$INGEST_TOKEN" \
     "POSTGRES_PASSWORD=$DATABASE_PASSWORD" \
     "ENABLE_API=$enabled" \
-    "API_TOKENS=$tokens" \
+    "API_AUTH_DB_PASSWORD=$auth_password" \
     "API_DB_PASSWORD=$password" \
     "API_IMAGE=$image" \
     "TLS_HOSTNAMES=$hostnames"
@@ -497,7 +499,7 @@ api_settings() {
 assert_no_secrets() {
   local text="$1"
   local secret
-  for secret in "$API_TOKEN_ONE" "$API_TOKEN_TWO" "$API_PASSWORD" "$INGEST_TOKEN" "$DATABASE_PASSWORD"; do
+  for secret in "$API_AUTH_PASSWORD" "$API_TOKEN_TWO" "$API_PASSWORD" "$API_AUTH_PASSWORD" "$INGEST_TOKEN" "$DATABASE_PASSWORD"; do
     if grep -qF -- "$secret" <<< "$text"; then
       printf 'A secret value was printed by update.sh\n' >&2
       exit 1
@@ -508,11 +510,12 @@ assert_no_secrets() {
 API_INSTALL="$TEST_ROOT/api-install"
 DOCKER_LOG="$TEST_ROOT/api-docker.log"
 : > "$DOCKER_LOG"
-make_install "$API_INSTALL" 'ghcr.io/example/metrics-ingest:main' "$(api_settings)"
+make_install "$API_INSTALL" 'ghcr.io/example/metrics-ingest:main' "$(api_settings)"$'\n'"API_TOKENS=$API_TOKEN_ONE, $API_TOKEN_TWO"
 api_output="$(PATH="$MOCK_BIN:$PATH" AVSM_REPOSITORY_URL='https://example.invalid/repository' \
   bash "$API_INSTALL/update.sh" 2>&1)"
 grep -qx 'ENABLE_API=true' "$API_INSTALL/.env"
-grep -qxF "API_TOKENS=$API_TOKEN_ONE, $API_TOKEN_TWO" "$API_INSTALL/.env"
+grep -qxF "API_AUTH_DB_PASSWORD=$API_AUTH_PASSWORD" "$API_INSTALL/.env"
+grep -q 'API_TOKENS in .env is not used: create a token for each app with: docker compose exec avsm-api /app/avsm-api token create' <<< "$api_output"
 grep -q 'docker-compose.database-expose-false.yml -f .*docker-compose.api-true.yml config --quiet' "$DOCKER_LOG.config"
 refute grep -q 'api-false' "$DOCKER_LOG.config"
 # Default API_PROVISION_TIMEOUT (15m) plus 3 minutes.
@@ -558,62 +561,55 @@ run_rejected_api() {
 }
 run_rejected_api 'ENABLE_API must be either true or false' "$(api_settings yes)"
 run_rejected_api 'ENABLE_API must be either true or false' "$(api_settings True)"
-run_rejected_api 'API_TOKENS must be changed from the .env.example value' \
-  "$(api_settings true "$API_TOKEN_ONE,change-me-long-random-api-token")"
-run_rejected_api 'API_TOKENS entry 2 must be 32 to 512 characters' \
-  "$(api_settings true "$API_TOKEN_ONE,short-token")"
-run_rejected_api 'API_TOKENS entry 1 must be 32 to 512 characters' \
-  "$(api_settings true "$(printf 'x%.0s' {1..513})")"
-run_rejected_api 'API_TOKENS entry 1 may only contain letters, digits' \
-  "$(api_settings true 'api token with spaces 0123456789abcdef')"
-# Compose would interpolate $NAME in .env, so the API would get another token.
-run_rejected_api 'API_TOKENS entry 2 may only contain letters, digits' \
-  "$(api_settings true "$API_TOKEN_ONE,"'api-token-$HOME-0123456789abcdefghij')"
-run_rejected_api 'API_TOKENS entry 1 may only contain letters, digits' \
-  "$(api_settings true 'api-token-with#hash-0123456789abcdef')"
 run_rejected_api 'API_PROVISION_TIMEOUT must be whole hours, minutes, or seconds' \
   "$(api_settings)"$'\n''API_PROVISION_TIMEOUT=1.5h'
 run_rejected_api 'API_PROVISION_TIMEOUT must be longer than zero' \
   "$(api_settings)"$'\n''API_PROVISION_TIMEOUT=0m'
 
-run_rejected_api 'API_TOKENS entry 2 must not reuse BEARER_TOKEN' \
-  "$(api_settings true "$API_TOKEN_ONE,$INGEST_TOKEN")"
-run_rejected_api 'API_TOKENS is required' "$(api_settings true '')"
-run_rejected_api 'API_TOKENS entry 1 is empty' "$(api_settings true ' , ')"
-run_rejected_api 'API_TOKENS entry 2 is empty' "$(api_settings true "$API_TOKEN_ONE,")"
-run_rejected_api 'API_TOKENS may list at most 64 tokens' \
-  "$(api_settings true "$(printf "$API_TOKEN_ONE,%.0s" {1..64})$API_TOKEN_TWO")"
-run_rejected_api 'API_DB_PASSWORD is required' "$(api_settings true "$API_TOKEN_ONE" '')"
+run_rejected_api 'API_DB_PASSWORD is required' "$(api_settings true "$API_AUTH_PASSWORD" '')"
 run_rejected_api 'API_DB_PASSWORD must be changed from the .env.example value' \
-  "$(api_settings true "$API_TOKEN_ONE" 'change_me_url_safe_api_password')"
+  "$(api_settings true "$API_AUTH_PASSWORD" 'change_me_url_safe_api_password')"
 run_rejected_api 'API_DB_PASSWORD must be 16 to 128 characters' \
-  "$(api_settings true "$API_TOKEN_ONE" 'Short_pw.123')"
+  "$(api_settings true "$API_AUTH_PASSWORD" 'Short_pw.123')"
 run_rejected_api 'API_DB_PASSWORD must be 16 to 128 characters' \
-  "$(api_settings true "$API_TOKEN_ONE" 'has@unsafe/characters#0123')"
+  "$(api_settings true "$API_AUTH_PASSWORD" 'has@unsafe/characters#0123')"
 run_rejected_api 'API_DB_PASSWORD must be 16 to 128 characters' \
-  "$(api_settings true "$API_TOKEN_ONE" "$(printf 'p%.0s' {1..129})")"
+  "$(api_settings true "$API_AUTH_PASSWORD" "$(printf 'p%.0s' {1..129})")"
 run_rejected_api 'API_DB_PASSWORD must not reuse POSTGRES_PASSWORD' \
-  "$(api_settings true "$API_TOKEN_ONE" "$DATABASE_PASSWORD")"
+  "$(api_settings true "$API_AUTH_PASSWORD" "$DATABASE_PASSWORD")"
+run_rejected_api 'API_AUTH_DB_PASSWORD is required' "$(api_settings true '')"
+run_rejected_api 'API_AUTH_DB_PASSWORD must be changed from the .env.example value' \
+  "$(api_settings true 'change_me_url_safe_auth_password')"
+run_rejected_api 'API_AUTH_DB_PASSWORD must be 16 to 128 characters' "$(api_settings true 'Short_pw.123')"
+run_rejected_api 'API_AUTH_DB_PASSWORD must not reuse POSTGRES_PASSWORD' "$(api_settings true "$DATABASE_PASSWORD")"
+run_rejected_api 'API_AUTH_DB_PASSWORD must be different from API_DB_PASSWORD' "$(api_settings true "$API_PASSWORD")"
+run_rejected_api 'SESSION_IDLE_TIMEOUT must be a duration such as 12h, 90m, or 7d' \
+  "$(api_settings)"$'\n''SESSION_IDLE_TIMEOUT=12 hours'
+run_rejected_api 'SESSION_IDLE_TIMEOUT must be between 5m and 30d' "$(api_settings)"$'\n''SESSION_IDLE_TIMEOUT=1m'
+run_rejected_api 'SESSION_MAX_AGE must be a duration such as 12h, 90m, or 7d' "$(api_settings)"$'\n''SESSION_MAX_AGE=1.5d'
+run_rejected_api 'SESSION_MAX_AGE must be between 1h and 90d' "$(api_settings)"$'\n''SESSION_MAX_AGE=91d'
+run_rejected_api 'SESSION_IDLE_TIMEOUT must not be longer than SESSION_MAX_AGE' \
+  "$(api_settings)"$'\n''SESSION_IDLE_TIMEOUT=8d'$'\n''SESSION_MAX_AGE=7d'
 
 # TLS settings mirror loadTLSConfig in Self_Hosted/api/config.go. TLS_MODE
 # defaults to self-signed, which needs the names clients use.
 run_rejected_api 'TLS_MODE must be self-signed, provided, or off' "$(api_settings)"$'\n''TLS_MODE=on'
 run_rejected_api 'TLS_HOSTNAMES is required when TLS_MODE=self-signed' \
-  "$(api_settings true "$API_TOKEN_ONE" "$API_PASSWORD" '' '')"
+  "$(api_settings true "$API_AUTH_PASSWORD" "$API_PASSWORD" '' '')"
 run_rejected_api 'TLS_HOSTNAMES is required when TLS_MODE=self-signed' \
-  "$(api_settings true "$API_TOKEN_ONE" "$API_PASSWORD" '' ' ')"$'\n''TLS_MODE=Self-Signed'
+  "$(api_settings true "$API_AUTH_PASSWORD" "$API_PASSWORD" '' ' ')"$'\n''TLS_MODE=Self-Signed'
 run_rejected_api 'TLS_HOSTNAMES entry 1 must be a host name' \
-  "$(api_settings true "$API_TOKEN_ONE" "$API_PASSWORD" '' '*.example.edu')"
+  "$(api_settings true "$API_AUTH_PASSWORD" "$API_PASSWORD" '' '*.example.edu')"
 run_rejected_api 'TLS_HOSTNAMES entry 2 must be a host name' \
-  "$(api_settings true "$API_TOKEN_ONE" "$API_PASSWORD" '' 'avsm.example.edu,10.20.0.300')"
+  "$(api_settings true "$API_AUTH_PASSWORD" "$API_PASSWORD" '' 'avsm.example.edu,10.20.0.300')"
 run_rejected_api 'TLS_HOSTNAMES entry 2 must be a host name' \
-  "$(api_settings true "$API_TOKEN_ONE" "$API_PASSWORD" '' 'avsm.example.edu,avsm.example.edu:8443')"
+  "$(api_settings true "$API_AUTH_PASSWORD" "$API_PASSWORD" '' 'avsm.example.edu,avsm.example.edu:8443')"
 run_rejected_api 'TLS_HOSTNAMES entry 1 must be a host name' \
-  "$(api_settings true "$API_TOKEN_ONE" "$API_PASSWORD" '' 'bad_name.example.edu')"
+  "$(api_settings true "$API_AUTH_PASSWORD" "$API_PASSWORD" '' 'bad_name.example.edu')"
 run_rejected_api 'TLS_HOSTNAMES entry 2 is empty' \
-  "$(api_settings true "$API_TOKEN_ONE" "$API_PASSWORD" '' 'avsm.example.edu,')"
+  "$(api_settings true "$API_AUTH_PASSWORD" "$API_PASSWORD" '' 'avsm.example.edu,')"
 run_rejected_api 'TLS_HOSTNAMES may list at most 32 names' \
-  "$(api_settings true "$API_TOKEN_ONE" "$API_PASSWORD" '' "$(printf 'a.example.edu,%.0s' {1..32})b.example.edu")"
+  "$(api_settings true "$API_AUTH_PASSWORD" "$API_PASSWORD" '' "$(printf 'a.example.edu,%.0s' {1..32})b.example.edu")"
 run_rejected_api 'TLS_MODE=provided needs the certificate chain in tls/tls.crt' \
   "$(api_settings)"$'\n''TLS_MODE=provided'
 
@@ -637,16 +633,18 @@ run_accepted_api() {
     exit 1
   }
 }
-run_accepted_api "$(api_settings true "$API_TOKEN_ONE" "$API_PASSWORD" '' '')"$'\n''TLS_MODE=provided' true
-run_accepted_api "$(api_settings true "$API_TOKEN_ONE" "$API_PASSWORD" '' '')"$'\n''TLS_MODE=off'
-run_accepted_api "$(api_settings true "$API_TOKEN_ONE" "$API_PASSWORD" '' 'AVSM.Example.edu.,[2001:db8::15],10.20.0.15')"
+run_accepted_api "$(api_settings true "$API_AUTH_PASSWORD" "$API_PASSWORD" '' '')"$'\n''TLS_MODE=provided' true
+run_accepted_api "$(api_settings true "$API_AUTH_PASSWORD" "$API_PASSWORD" '' '')"$'\n''TLS_MODE=off'
+run_accepted_api "$(api_settings true "$API_AUTH_PASSWORD" "$API_PASSWORD" '' 'AVSM.Example.edu.,[2001:db8::15],10.20.0.15')"
+run_accepted_api "$(api_settings)"$'\n''SESSION_IDLE_TIMEOUT=1h30m'$'\n''SESSION_MAX_AGE=30d'
+run_accepted_api "$(api_settings)"$'\n''SESSION_IDLE_TIMEOUT=30d'$'\n''SESSION_MAX_AGE=90d'
 
 # Disabled installs never need API server secrets, even the example values.
 DISABLED_INSTALL="$TEST_ROOT/disabled-install"
 DOCKER_LOG="$TEST_ROOT/disabled-docker.log"
 : > "$DOCKER_LOG"
 make_install "$DISABLED_INSTALL" 'ghcr.io/example/metrics-ingest:main' \
-  "$(api_settings false 'change-me-long-random-api-token' 'change_me_url_safe_api_password' 'ghcr.io/example/avsm-api:sha-deadbeef')"
+  "$(api_settings false 'change_me_url_safe_auth_password' 'change_me_url_safe_api_password' 'ghcr.io/example/avsm-api:sha-deadbeef')"
 PATH="$MOCK_BIN:$PATH" AVSM_REPOSITORY_URL='https://example.invalid/repository' \
   bash "$DISABLED_INSTALL/update.sh" >/dev/null 2>&1
 grep -q 'api-false.yml config --quiet' "$DOCKER_LOG.config"
@@ -657,7 +655,7 @@ PINNED_API_INSTALL="$TEST_ROOT/pinned-api-install"
 DOCKER_LOG="$TEST_ROOT/pinned-api-docker.log"
 : > "$DOCKER_LOG"
 make_install "$PINNED_API_INSTALL" 'ghcr.io/example/metrics-ingest:main' \
-  "$(api_settings true "$API_TOKEN_ONE" "$API_PASSWORD" 'ghcr.io/example/avsm-api@sha256:0123456789abcdef')"
+  "$(api_settings true "$API_AUTH_PASSWORD" "$API_PASSWORD" 'ghcr.io/example/avsm-api@sha256:0123456789abcdef')"
 set +e
 pinned_api_output="$(PATH="$MOCK_BIN:$PATH" AVSM_REPOSITORY_URL='https://example.invalid/repository' \
   bash "$PINNED_API_INSTALL/update.sh" 2>&1)"
@@ -686,10 +684,16 @@ grep -qx 'API_PROVISION_TIMEOUT=15m' <(tr -d '\r' < "$SOURCE_DIR/.env.example")
 grep -qx 'TLS_MODE=self-signed' <(tr -d '\r' < "$SOURCE_DIR/.env.example")
 grep -qx 'TLS_HOSTNAMES=' <(tr -d '\r' < "$SOURCE_DIR/.env.example")
 grep -qx 'API_PORT=8443' <(tr -d '\r' < "$SOURCE_DIR/.env.example")
+# API tokens are created with the avsm-api command, so the template has no token list.
+grep -qx 'API_AUTH_DB_PASSWORD=change_me_url_safe_auth_password' <(tr -d '\r' < "$SOURCE_DIR/.env.example")
+grep -qx 'SESSION_IDLE_TIMEOUT=12h' <(tr -d '\r' < "$SOURCE_DIR/.env.example")
+grep -qx 'SESSION_MAX_AGE=7d' <(tr -d '\r' < "$SOURCE_DIR/.env.example")
+refute grep -q 'API_TOKENS=' <(tr -d '\r' < "$SOURCE_DIR/.env.example")
 
 # Installs from before the Analytics API became the API server keep their values
-# under the new names. ANALYTICS_API_IMAGE names the retired image, so it is kept
-# for review instead of being renamed.
+# under the new names. ANALYTICS_API_IMAGE names the retired image and
+# ANALYTICS_API_TOKEN a token list the API server no longer reads, so both are
+# kept for review instead of being renamed.
 RENAMED_INSTALL="$TEST_ROOT/renamed-install"
 DOCKER_LOG="$TEST_ROOT/renamed-docker.log"
 : > "$DOCKER_LOG"
@@ -699,6 +703,7 @@ make_install "$RENAMED_INSTALL" 'ghcr.io/example/metrics-ingest:main' "$(printf 
   'ENABLE_ANALYTICS_API=true' \
   "ANALYTICS_API_TOKEN=$API_TOKEN_ONE" \
   "ANALYTICS_DB_PASSWORD=$API_PASSWORD" \
+  "API_AUTH_DB_PASSWORD=$API_AUTH_PASSWORD" \
   'ANALYTICS_API_IMAGE=ghcr.io/example/analytics-api:main' \
   'TLS_HOSTNAMES=avsm.example.edu')"
 OLD_COMPOSE_FILE='docker-compose.yml:docker-compose.database-expose-${EXPOSE_DATABASE}.yml:docker-compose.analytics-${ENABLE_ANALYTICS_API}.yml'
@@ -721,17 +726,18 @@ COMPOSE_FILE=$OLD_COMPOSE_FILE
 EOF
 renamed_output="$(PATH="$MOCK_BIN:$PATH" AVSM_REPOSITORY_URL='https://example.invalid/repository' \
   bash "$RENAMED_INSTALL/update.sh" 2>&1)"
-grep -q 'Settings renamed (values kept) (3)' <<< "$renamed_output"
+grep -q 'Settings renamed (values kept) (2)' <<< "$renamed_output"
 grep -qx '  - ENABLE_ANALYTICS_API -> ENABLE_API' <<< "$renamed_output"
-grep -qx '  - ANALYTICS_API_TOKEN -> API_TOKENS' <<< "$renamed_output"
 grep -qx '  - ANALYTICS_DB_PASSWORD -> API_DB_PASSWORD' <<< "$renamed_output"
+grep -q 'ANALYTICS_API_TOKEN in .env is not used' <<< "$renamed_output"
 refute grep -q 'changed locally' <<< "$renamed_output"
 grep -qx 'ENABLE_API=true' "$RENAMED_INSTALL/.env"
-grep -qxF "API_TOKENS=$API_TOKEN_ONE" "$RENAMED_INSTALL/.env"
+refute grep -q '^API_TOKENS=' "$RENAMED_INSTALL/.env"
+grep -qxF "ANALYTICS_API_TOKEN=$API_TOKEN_ONE" "$RENAMED_INSTALL/.env"
 grep -qxF "API_DB_PASSWORD=$API_PASSWORD" "$RENAMED_INSTALL/.env"
 grep -qx 'API_IMAGE=ghcr.io/example/avsm-api:main' "$RENAMED_INSTALL/.env"
 grep -qx 'ANALYTICS_API_IMAGE=ghcr.io/example/analytics-api:main' "$RENAMED_INSTALL/.env"
-refute grep -qE '^(ENABLE_ANALYTICS_API|ANALYTICS_API_TOKEN|ANALYTICS_DB_PASSWORD)=' "$RENAMED_INSTALL/.env"
+refute grep -qE '^(ENABLE_ANALYTICS_API|ANALYTICS_DB_PASSWORD)=' "$RENAMED_INSTALL/.env"
 grep -qxF "COMPOSE_FILE=$NEW_COMPOSE_FILE" "$RENAMED_INSTALL/.env"
 grep -q 'api-true.yml config --quiet' "$DOCKER_LOG.config"
 grep -q 'up -d --remove-orphans --wait --wait-timeout 1080' "$DOCKER_LOG"

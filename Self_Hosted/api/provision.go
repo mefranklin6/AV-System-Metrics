@@ -14,9 +14,11 @@ import (
 )
 
 const (
-	// readerRole is the only role the provisioner manages. It is a constant,
+	// readerRole reads event data; authRole reads and writes only the
+	// avsm_auth schema (users, sessions, API tokens). Both are constants,
 	// never taken from input.
 	readerRole = "metrics_reader"
+	authRole   = "avsm_auth"
 
 	minReaderPasswordLen = 16
 	maxReaderPasswordLen = 128
@@ -24,7 +26,7 @@ const (
 	// provisionLockKey serializes concurrent provisioning runs (pg_advisory_lock).
 	provisionLockKey int64 = 0x4156534d_414e4c59 // "AVSMANLY"
 
-	readerRoleAttributes = "NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS"
+	roleAttributes = "NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS"
 )
 
 // Readiness polling for the provisioner; variables so tests can shorten them.
@@ -59,11 +61,10 @@ const (
 	provisionReadySQL = `SELECT to_regclass('public.metric_events') IS NOT NULL
     AND to_regclass('public.heartbeat_purge_status') IS NOT NULL`
 	roleExistsSQL = `SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)`
-	createRoleSQL = `CREATE ROLE ` + readerRole + ` WITH NOLOGIN ` + readerRoleAttributes
 	// Utility statements cannot take bind parameters, so PostgreSQL itself
 	// quotes the identifier (%I) and password literal (%L) from bind values.
 	// The password is never concatenated into SQL text in Go.
-	alterRoleFormatSQL = `SELECT format('ALTER ROLE %I WITH ` + readerRoleAttributes +
+	alterRoleFormatSQL = `SELECT format('ALTER ROLE %I WITH ` + roleAttributes +
 		` LOGIN PASSWORD %L CONNECTION LIMIT 10 VALID UNTIL %L', $1::text, $2::text, $3::text)`
 	grantConnectFormatSQL = `SELECT format('GRANT CONNECT ON DATABASE %I TO %I', current_database(), $1::text)`
 	// PostgreSQL grants TEMPORARY on every database to PUBLIC by default, so
@@ -97,11 +98,68 @@ var protectSessionLogging = []string{
 	`SET LOCAL password_encryption = 'scram-sha-256'`,
 }
 
+// createRoleSQL creates role (a constant name) without a login; the login
+// and password are set by the next statement.
+func createRoleSQL(role string) string {
+	return `CREATE ROLE ` + role + ` WITH NOLOGIN ` + roleAttributes
+}
+
 var roleSettingsSQL = []string{
 	`ALTER ROLE ` + readerRole + ` SET default_transaction_read_only = on`,
 	`ALTER ROLE ` + readerRole + ` SET statement_timeout = '30s'`,
 	`ALTER ROLE ` + readerRole + ` SET idle_in_transaction_session_timeout = '60s'`,
 	`ALTER ROLE ` + readerRole + ` SET lock_timeout = '5s'`,
+}
+
+var authRoleSettingsSQL = []string{
+	`ALTER ROLE ` + authRole + ` SET statement_timeout = '10s'`,
+	`ALTER ROLE ` + authRole + ` SET idle_in_transaction_session_timeout = '60s'`,
+	`ALTER ROLE ` + authRole + ` SET lock_timeout = '5s'`,
+}
+
+// authSchemaSQL creates the avsm_auth schema and tables. The schema is owned
+// by the database owner, so the avsm_auth role can change rows but never the
+// tables. Every statement is idempotent. Secrets are stored only as hashes:
+// passwords as argon2id, session IDs and API tokens as SHA-256 digests.
+var authSchemaSQL = []string{
+	`CREATE SCHEMA IF NOT EXISTS ` + authSchema,
+	`REVOKE ALL ON SCHEMA ` + authSchema + ` FROM PUBLIC`,
+	`CREATE TABLE IF NOT EXISTS avsm_auth.users (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    username text NOT NULL UNIQUE CHECK (username ~ '^[a-z0-9][a-z0-9._@-]{0,63}$'),
+    password_hash text NOT NULL CHECK (password_hash LIKE '$argon2id$%'),
+    disabled boolean NOT NULL DEFAULT false,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    password_changed_at timestamptz NOT NULL DEFAULT now(),
+    last_login_at timestamptz
+)`,
+	`CREATE TABLE IF NOT EXISTS avsm_auth.sessions (
+    id_hash bytea PRIMARY KEY CHECK (octet_length(id_hash) = 32),
+    user_id bigint NOT NULL REFERENCES avsm_auth.users (id) ON DELETE CASCADE,
+    created_at timestamptz NOT NULL,
+    last_seen_at timestamptz NOT NULL,
+    expires_at timestamptz NOT NULL
+)`,
+	`CREATE INDEX IF NOT EXISTS sessions_user_id_idx ON avsm_auth.sessions (user_id)`,
+	`CREATE INDEX IF NOT EXISTS sessions_expires_at_idx ON avsm_auth.sessions (expires_at)`,
+	`CREATE TABLE IF NOT EXISTS avsm_auth.api_tokens (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name text NOT NULL CHECK (char_length(name) BETWEEN 1 AND 64),
+    token_hash bytea NOT NULL UNIQUE CHECK (octet_length(token_hash) = 32),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    last_used_at timestamptz
+)`,
+	`CREATE UNIQUE INDEX IF NOT EXISTS api_tokens_name_key ON avsm_auth.api_tokens (lower(name))`,
+	`REVOKE ALL ON ALL TABLES IN SCHEMA ` + authSchema + ` FROM PUBLIC`,
+}
+
+// lobRevokeSQL removes large-object creation, which no table grant covers;
+// PUBLIC may create them by default. Server-side lo_import/lo_export are
+// already restricted to superusers.
+func lobRevokeSQL(role string) string {
+	return `REVOKE EXECUTE ON FUNCTION pg_catalog.lo_create(oid), pg_catalog.lo_creat(integer), ` +
+		`pg_catalog.lo_from_bytea(oid, bytea), pg_catalog.lo_put(oid, bigint, bytea) FROM PUBLIC, ` + role
 }
 
 // privilegeSQL resets metrics_reader's privileges to exactly what the API needs.
@@ -111,20 +169,46 @@ func privilegeSQL() []string {
 		`REVOKE ALL ON ALL TABLES IN SCHEMA public FROM ` + readerRole,
 		`REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM ` + readerRole,
 		`REVOKE CREATE ON SCHEMA public FROM PUBLIC`,
-		// Large objects are stored in pg_largeobject, outside any table grant;
-		// PUBLIC may create them by default. Server-side lo_import/lo_export
-		// are already restricted to superusers.
-		`REVOKE EXECUTE ON FUNCTION pg_catalog.lo_create(oid), pg_catalog.lo_creat(integer), ` +
-			`pg_catalog.lo_from_bytea(oid, bytea), pg_catalog.lo_put(oid, bigint, bytea) FROM PUBLIC, ` + readerRole,
+		lobRevokeSQL(readerRole),
+		`REVOKE ALL ON ALL TABLES IN SCHEMA ` + authSchema + ` FROM ` + readerRole,
+		`REVOKE ALL ON SCHEMA ` + authSchema + ` FROM ` + readerRole,
 		`GRANT USAGE ON SCHEMA public TO ` + readerRole,
 		`GRANT SELECT (` + strings.Join(readerColumns, ", ") + `) ON public.metric_events TO ` + readerRole,
 		`GRANT SELECT ON public.heartbeat_purge_status TO ` + readerRole,
 	}
 }
 
+// authPrivilegeSQL resets avsm_auth's privileges: rows of the avsm_auth
+// tables only, and nothing in schema public.
+func authPrivilegeSQL() []string {
+	return []string{
+		`REVOKE ALL ON ALL TABLES IN SCHEMA public FROM ` + authRole,
+		`REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM ` + authRole,
+		lobRevokeSQL(authRole),
+		`REVOKE ALL ON ALL TABLES IN SCHEMA ` + authSchema + ` FROM ` + authRole,
+		`GRANT USAGE ON SCHEMA ` + authSchema + ` TO ` + authRole,
+		`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ` + authSchema + ` TO ` + authRole,
+		`GRANT USAGE ON ALL SEQUENCES IN SCHEMA ` + authSchema + ` TO ` + authRole,
+	}
+}
+
+// roleSpec is one database role the provisioner manages.
+type roleSpec struct {
+	name       string
+	setting    string // .env setting that holds the password, for messages
+	settings   []string
+	privileges func() []string
+}
+
+var (
+	readerSpec = roleSpec{name: readerRole, setting: "API_DB_PASSWORD", settings: roleSettingsSQL, privileges: privilegeSQL}
+	authSpec   = roleSpec{name: authRole, setting: "API_AUTH_DB_PASSWORD", settings: authRoleSettingsSQL, privileges: authPrivilegeSQL}
+)
+
 type provisionConfig struct {
 	databaseURL    string
 	readerPassword string
+	authPassword   string
 	timeout        time.Duration
 }
 
@@ -141,7 +225,8 @@ func loadProvisionConfig() (provisionConfig, error) {
 		return cfg, errors.New("POSTGRES_PASSWORD must be changed from the .env.example value")
 	}
 	cfg.readerPassword = os.Getenv("API_DB_PASSWORD")
-	if err := validateReaderPassword(cfg.readerPassword, adminConfig.Password); err != nil {
+	cfg.authPassword = os.Getenv("API_AUTH_DB_PASSWORD")
+	if err := validateRolePasswords(cfg.readerPassword, cfg.authPassword, adminConfig.Password); err != nil {
 		return cfg, err
 	}
 	cfg.timeout = defaultProvision
@@ -155,26 +240,42 @@ func loadProvisionConfig() (provisionConfig, error) {
 	return cfg, nil
 }
 
-// validateReaderPassword enforces the metrics_reader password policy. Error
-// messages never include the password.
-func validateReaderPassword(password, adminPassword string) error {
+// validateRolePasswords applies the password policy to both role passwords
+// and requires all three database passwords to differ. Error messages never
+// include a password. update.sh repeats these rules.
+func validateRolePasswords(readerPassword, authPassword, adminPassword string) error {
+	if err := validateRolePassword("API_DB_PASSWORD", exampleAPIDBPassword, readerPassword); err != nil {
+		return err
+	}
+	if err := validateRolePassword("API_AUTH_DB_PASSWORD", exampleAuthDBPassword, authPassword); err != nil {
+		return err
+	}
+	switch {
+	case adminPassword != "" && readerPassword == adminPassword:
+		return errors.New("API_DB_PASSWORD must be different from POSTGRES_PASSWORD")
+	case adminPassword != "" && authPassword == adminPassword:
+		return errors.New("API_AUTH_DB_PASSWORD must be different from POSTGRES_PASSWORD")
+	case authPassword == readerPassword:
+		return errors.New("API_AUTH_DB_PASSWORD must be different from API_DB_PASSWORD")
+	}
+	return nil
+}
+
+func validateRolePassword(setting, example, password string) error {
 	switch {
 	case password == "":
-		return errors.New("API_DB_PASSWORD is required")
-	case password == exampleAPIDBPassword:
-		return errors.New("API_DB_PASSWORD must be changed from the .env.example value")
+		return fmt.Errorf("%s is required", setting)
+	case password == example:
+		return fmt.Errorf("%s must be changed from the .env.example value", setting)
 	case len(password) < minReaderPasswordLen:
-		return fmt.Errorf("API_DB_PASSWORD must be at least %d characters", minReaderPasswordLen)
+		return fmt.Errorf("%s must be at least %d characters", setting, minReaderPasswordLen)
 	case len(password) > maxReaderPasswordLen:
-		return fmt.Errorf("API_DB_PASSWORD must be at most %d characters", maxReaderPasswordLen)
+		return fmt.Errorf("%s must be at most %d characters", setting, maxReaderPasswordLen)
 	}
 	for i := 0; i < len(password); i++ {
 		if !isURLSafePasswordChar(password[i]) {
-			return errors.New("API_DB_PASSWORD may only contain letters, digits, '.', '_', '~', and '-' (it is embedded in a database URL)")
+			return fmt.Errorf("%s may only contain letters, digits, '.', '_', '~', and '-' (it is embedded in a database URL)", setting)
 		}
-	}
-	if adminPassword != "" && password == adminPassword {
-		return errors.New("API_DB_PASSWORD must be different from POSTGRES_PASSWORD")
 	}
 	return nil
 }
@@ -186,17 +287,20 @@ func isURLSafePasswordChar(c byte) bool {
 
 type provisionSummary struct {
 	roleCreated        bool
+	authRoleCreated    bool
 	membershipsRevoked int
 	indexes            []string // "<name> created|present|rebuilt"
 }
 
 func (s provisionSummary) String() string {
-	role := "updated"
-	if s.roleCreated {
-		role = "created"
+	verb := func(created bool) string {
+		if created {
+			return "created"
+		}
+		return "updated"
 	}
-	return fmt.Sprintf("role %s %s (read-only defaults, column-level SELECT); %d stale role memberships revoked; indexes: %s",
-		readerRole, role, s.membershipsRevoked, strings.Join(s.indexes, ", "))
+	return fmt.Sprintf("role %s %s (read-only defaults, column-level SELECT); role %s %s (schema %s only); %d stale role memberships revoked; indexes: %s",
+		readerRole, verb(s.roleCreated), authRole, verb(s.authRoleCreated), authSchema, s.membershipsRevoked, strings.Join(s.indexes, ", "))
 }
 
 // runProvision is the entry point of the "provision" subcommand.
@@ -217,7 +321,7 @@ func runProvision(ctx context.Context) error {
 	}
 	runCtx, cancel := context.WithTimeout(ctx, cfg.timeout)
 	defer cancel()
-	summary, err := provision(runCtx, db, cfg.readerPassword)
+	summary, err := provision(runCtx, db, cfg.readerPassword, cfg.authPassword)
 	if err != nil {
 		return err
 	}
@@ -257,11 +361,11 @@ func waitForSchema(ctx context.Context, db *sql.DB, timeout, interval time.Durat
 	}
 }
 
-// provision creates or repairs metrics_reader and the read-path indexes.
-// Every step is idempotent.
-func provision(ctx context.Context, db *sql.DB, password string) (provisionSummary, error) {
+// provision creates or repairs the avsm_auth schema, both roles, and the
+// read-path indexes. Every step is idempotent.
+func provision(ctx context.Context, db *sql.DB, readerPassword, authPassword string) (provisionSummary, error) {
 	var summary provisionSummary
-	if err := validateReaderPassword(password, ""); err != nil {
+	if err := validateRolePasswords(readerPassword, authPassword, ""); err != nil {
 		return summary, err
 	}
 	conn, err := db.Conn(ctx)
@@ -279,7 +383,7 @@ func provision(ctx context.Context, db *sql.DB, password string) (provisionSumma
 		_, _ = conn.ExecContext(unlockCtx, `SELECT pg_advisory_unlock($1)`, provisionLockKey)
 	}()
 
-	if err := provisionRole(ctx, conn, password, &summary); err != nil {
+	if err := provisionRoles(ctx, conn, readerPassword, authPassword, &summary); err != nil {
 		return summary, err
 	}
 	if err := provisionIndexesConcurrently(ctx, conn, &summary); err != nil {
@@ -288,7 +392,9 @@ func provision(ctx context.Context, db *sql.DB, password string) (provisionSumma
 	return summary, nil
 }
 
-func provisionRole(ctx context.Context, conn *sql.Conn, password string, summary *provisionSummary) error {
+// provisionRoles applies the auth schema and both roles in one transaction,
+// so a failure leaves the previous state intact.
+func provisionRoles(ctx context.Context, conn *sql.Conn, readerPassword, authPassword string, summary *provisionSummary) error {
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin role transaction: %w", err)
@@ -300,70 +406,84 @@ func provisionRole(ctx context.Context, conn *sql.Conn, password string, summary
 			return fmt.Errorf("prepare session: %w", err)
 		}
 	}
-
-	var exists bool
-	if err := tx.QueryRowContext(ctx, roleExistsSQL, readerRole).Scan(&exists); err != nil {
-		return fmt.Errorf("check role: %w", err)
-	}
-	if !exists {
-		if _, err := tx.ExecContext(ctx, createRoleSQL); err != nil {
-			return fmt.Errorf("create role %s: %w", readerRole, err)
-		}
-		summary.roleCreated = true
-	}
-
-	var alterRole string
-	if err := tx.QueryRowContext(ctx, alterRoleFormatSQL, readerRole, password, "infinity").Scan(&alterRole); err != nil {
-		return fmt.Errorf("build role password statement: %w", err)
-	}
-	if _, err := tx.ExecContext(ctx, alterRole); err != nil {
-		// Never include the statement: it contains the password.
-		return fmt.Errorf("set %s login and password: %w", readerRole, err)
-	}
-
-	for _, stmt := range roleSettingsSQL {
+	for _, stmt := range authSchemaSQL {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("set %s defaults: %w", readerRole, err)
+			return fmt.Errorf("create schema %s: %w", authSchema, err)
 		}
 	}
-
-	revokes, err := queryStrings(ctx, tx, memberOfFormatSQL, readerRole)
-	if err != nil {
-		return fmt.Errorf("list role memberships: %w", err)
+	if summary.roleCreated, err = provisionRole(ctx, tx, readerSpec, readerPassword, summary); err != nil {
+		return err
 	}
-	for _, stmt := range revokes {
-		if _, err := tx.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("revoke role membership: %w", err)
-		}
+	if summary.authRoleCreated, err = provisionRole(ctx, tx, authSpec, authPassword, summary); err != nil {
+		return err
 	}
-	summary.membershipsRevoked = len(revokes)
-	var remaining int
-	if err := tx.QueryRowContext(ctx, remainingMembershipsSQL, readerRole).Scan(&remaining); err != nil {
-		return fmt.Errorf("verify role memberships: %w", err)
-	}
-	if remaining != 0 {
-		return fmt.Errorf("%s is still a member of %d roles; remove those memberships manually", readerRole, remaining)
-	}
-
-	var grantConnect string
-	if err := tx.QueryRowContext(ctx, grantConnectFormatSQL, readerRole).Scan(&grantConnect); err != nil {
-		return fmt.Errorf("build connect grant: %w", err)
-	}
-	var revokeDatabase, revokeTemporary string
-	if err := tx.QueryRowContext(ctx, databaseRevokeFormatSQL, readerRole).Scan(&revokeDatabase, &revokeTemporary); err != nil {
-		return fmt.Errorf("build database privilege statements: %w", err)
-	}
-	statements := append([]string{revokeDatabase, revokeTemporary}, privilegeSQL()...)
-	for _, stmt := range append(statements, grantConnect) {
-		if _, err := tx.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("set %s privileges: %w", readerRole, err)
-		}
-	}
-
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit role changes: %w", err)
 	}
 	return nil
+}
+
+// provisionRole creates or repairs one role inside tx and reports whether it
+// was created.
+func provisionRole(ctx context.Context, tx *sql.Tx, spec roleSpec, password string, summary *provisionSummary) (bool, error) {
+	var exists bool
+	if err := tx.QueryRowContext(ctx, roleExistsSQL, spec.name).Scan(&exists); err != nil {
+		return false, fmt.Errorf("check role %s: %w", spec.name, err)
+	}
+	if !exists {
+		if _, err := tx.ExecContext(ctx, createRoleSQL(spec.name)); err != nil {
+			return false, fmt.Errorf("create role %s: %w", spec.name, err)
+		}
+	}
+
+	var alterRole string
+	if err := tx.QueryRowContext(ctx, alterRoleFormatSQL, spec.name, password, "infinity").Scan(&alterRole); err != nil {
+		return false, fmt.Errorf("build %s password statement: %w", spec.name, err)
+	}
+	if _, err := tx.ExecContext(ctx, alterRole); err != nil {
+		// Never include the statement: it contains the password.
+		return false, fmt.Errorf("set %s login and password (%s): %w", spec.name, spec.setting, err)
+	}
+
+	for _, stmt := range spec.settings {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return false, fmt.Errorf("set %s defaults: %w", spec.name, err)
+		}
+	}
+
+	revokes, err := queryStrings(ctx, tx, memberOfFormatSQL, spec.name)
+	if err != nil {
+		return false, fmt.Errorf("list role memberships: %w", err)
+	}
+	for _, stmt := range revokes {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return false, fmt.Errorf("revoke role membership: %w", err)
+		}
+	}
+	summary.membershipsRevoked += len(revokes)
+	var remaining int
+	if err := tx.QueryRowContext(ctx, remainingMembershipsSQL, spec.name).Scan(&remaining); err != nil {
+		return false, fmt.Errorf("verify role memberships: %w", err)
+	}
+	if remaining != 0 {
+		return false, fmt.Errorf("%s is still a member of %d roles; remove those memberships manually", spec.name, remaining)
+	}
+
+	var grantConnect string
+	if err := tx.QueryRowContext(ctx, grantConnectFormatSQL, spec.name).Scan(&grantConnect); err != nil {
+		return false, fmt.Errorf("build connect grant: %w", err)
+	}
+	var revokeDatabase, revokeTemporary string
+	if err := tx.QueryRowContext(ctx, databaseRevokeFormatSQL, spec.name).Scan(&revokeDatabase, &revokeTemporary); err != nil {
+		return false, fmt.Errorf("build database privilege statements: %w", err)
+	}
+	statements := append([]string{revokeDatabase, revokeTemporary}, spec.privileges()...)
+	for _, stmt := range append(statements, grantConnect) {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return false, fmt.Errorf("set %s privileges: %w", spec.name, err)
+		}
+	}
+	return !exists, nil
 }
 
 type queryer interface {

@@ -6,7 +6,9 @@
 //
 //	avsm-api              run the HTTP API (default)
 //	avsm-api healthcheck  GET the local /health endpoint; exit 0 when healthy
-//	avsm-api provision    create/repair the metrics_reader role, grants, and indexes
+//	avsm-api provision    create/repair the database roles, auth schema, grants, and indexes
+//	avsm-api user ...     manage dashboard users (add, passwd, disable, enable, list)
+//	avsm-api token ...    manage API tokens (create, revoke, list)
 package main
 
 import (
@@ -59,8 +61,13 @@ func main() {
 			stop()
 			log.Fatalf("api provisioning failed: %v", err)
 		}
+	case "user", "token":
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		code := runAdminCommand(ctx, os.Args)
+		stop()
+		os.Exit(code)
 	default:
-		fmt.Fprintln(os.Stderr, "usage: avsm-api [healthcheck|provision]")
+		fmt.Fprintln(os.Stderr, "usage: avsm-api [healthcheck|provision|user|token]")
 		os.Exit(2)
 	}
 }
@@ -75,7 +82,7 @@ func runServer() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	db, err := openReaderDB(ctx, cfg.databaseURL)
+	db, err := openDB(ctx, cfg.databaseURL, configurePool)
 	if err != nil {
 		return fmt.Errorf("database error: %w", err)
 	}
@@ -89,13 +96,28 @@ func runServer() error {
 	}
 	log.Printf("avsm-api: database role %q passed the read-only self-check", result.User)
 
+	authDB, err := openDB(ctx, cfg.authDatabaseURL, configureAuthPool)
+	if err != nil {
+		return fmt.Errorf("sign-in database error: %w", err)
+	}
+	defer authDB.Close()
+	checkCtx, cancel = context.WithTimeout(ctx, 10*time.Second)
+	authResult, err := runAuthSelfCheck(checkCtx, authDB)
+	cancel()
+	if err != nil {
+		return fmt.Errorf("refusing to start: %w", err)
+	}
+	log.Printf("avsm-api: database role %q passed the sign-in data self-check", authResult.User)
+
 	certs, err := newCertSource(cfg, time.Now, log.Printf)
 	if err != nil {
 		return fmt.Errorf("TLS error: %w", err)
 	}
 
-	srv := newServer(cfg, newPGStore(db))
+	authStore := newPGAuthStore(authDB)
+	srv := newServer(cfg, newPGStore(db), authStore)
 	srv.setCertSource(certs)
+	go srv.auth.run(ctx)
 	httpServer := newHTTPServer(cfg, srv)
 	if certs != nil {
 		httpServer.TLSConfig.GetCertificate = certs.getCertificate
@@ -193,13 +215,13 @@ func (f handshakeNoiseFilter) Write(p []byte) (int, error) {
 	return f.w.Write(p)
 }
 
-// openReaderDB opens the pool and waits (bounded) for the database.
-func openReaderDB(ctx context.Context, dsn string) (*sql.DB, error) {
+// openDB opens a pool and waits (bounded) for the database.
+func openDB(ctx context.Context, dsn string, configure func(*sql.DB)) (*sql.DB, error) {
 	db, err := sql.Open("pgx", dsn)
 	if err != nil {
 		return nil, errors.New("could not configure the database connection")
 	}
-	configurePool(db)
+	configure(db)
 	deadline := time.Now().Add(startupDBTimeout)
 	for {
 		pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)

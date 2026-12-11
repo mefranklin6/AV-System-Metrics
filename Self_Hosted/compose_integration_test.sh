@@ -7,9 +7,10 @@ set -Eeuo pipefail
 # update.sh runs it. It checks, in order:
 #   1. the default install (ENABLE_API=false) becomes healthy and the
 #      one-shot api-db-disable job exits 0,
-#   2. enabling the API server provisions metrics_reader and serves requests
+#   2. enabling the API server provisions metrics_reader and avsm_auth, the
+#      admin commands create a token and a user, and the server answers both
 #      over HTTPS with a generated certificate that survives re-creation,
-#   3. disabling it removes the API containers and disables the database login,
+#   3. disabling it removes the API containers and disables the database logins,
 #   4. stopping ingestion and restarting it by container ID (as maintenance.sh
 #      does) works even after the exited one-shot job has been pruned.
 # Step 1 also sends a heartbeat status snapshot and checks client_status.
@@ -31,8 +32,9 @@ step() { printf '==> %s\n' "$*"; }
 
 BEARER="ingest-$(random_hex)$(random_hex)"
 DATABASE_PASSWORD="db_$(random_hex)"
-API_TOKEN="api-$(random_hex)$(random_hex)"
 READER_PASSWORD="reader_$(random_hex)"
+AUTH_PASSWORD="auth_$(random_hex)"
+USER_PASSWORD="user pass $(random_hex)"
 
 cleanup() {
   local status=$?
@@ -70,8 +72,8 @@ set_env METRICS_INGEST_PULL_POLICY never
 set_env API_IMAGE "$API_IMAGE_TAG"
 set_env API_PULL_POLICY never
 set_env API_PORT "$API_PORT"
-set_env API_TOKENS "$API_TOKEN"
 set_env API_DB_PASSWORD "$READER_PASSWORD"
+set_env API_AUTH_DB_PASSWORD "$AUTH_PASSWORD"
 set_env TLS_HOSTNAMES localhost,127.0.0.1
 
 # The same command update.sh runs after installing the files.
@@ -93,9 +95,11 @@ expect_exited_zero() {
   [[ "$state" == 'exited 0' ]] || fail "$1 finished as '$state', want 'exited 0'"
 }
 
+# reader_can_login prints true, false, or missing for both API roles, which
+# are always enabled and disabled together.
 reader_can_login() {
   docker compose exec -T postgres psql -X -U metrics_user -d metrics -Atc \
-    "SELECT COALESCE((SELECT rolcanlogin::text FROM pg_roles WHERE rolname = 'metrics_reader'), 'missing')"
+    "SELECT COALESCE((SELECT string_agg(DISTINCT rolcanlogin::text, ',') FROM pg_roles WHERE rolname IN ('metrics_reader', 'avsm_auth')), 'missing')"
 }
 
 expect_ingest_healthy() {
@@ -133,7 +137,10 @@ compose_up
 expect_ingest_healthy
 expect_exited_zero api-db-provision
 [[ -z "$(service_containers api-db-disable)" ]] || fail "--remove-orphans kept api-db-disable"
-[[ "$(reader_can_login)" == true ]] || fail "metrics_reader cannot log in after enabling"
+[[ "$(reader_can_login)" == true ]] || fail "metrics_reader or avsm_auth cannot log in after enabling"
+API_TOKEN="$(docker compose exec -T avsm-api /app/avsm-api token create --name "Compose test")" || fail "token create failed"
+printf '%s\n' "$USER_PASSWORD" | docker compose exec -T avsm-api /app/avsm-api user add tester --password-stdin >/dev/null \
+  || fail "user add failed"
 # TLS_MODE defaults to self-signed: fetch the generated CA, then verify with it.
 API_URL="https://127.0.0.1:$API_PORT"
 curl -fsS --insecure "$API_URL/ca.crt" -o ca.crt || fail "could not download /ca.crt"
@@ -144,14 +151,26 @@ curl -fsS --cacert ca.crt -H "Authorization: Bearer $API_TOKEN" "$API_URL/api/v1
   || fail "authenticated /api/v1/info failed or lacks the TLS status"
 [[ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$API_PORT/health")" == 400 ]] \
   || fail "plain HTTP to the HTTPS port was not refused"
+# Dashboard sign-in: curl keeps the __Host- cookie only over HTTPS.
+curl -fsS --cacert ca.crt -c cookies.txt -H 'Content-Type: application/json' \
+  --data "{\"username\":\"tester\",\"password\":\"$USER_PASSWORD\"}" "$API_URL/auth/login" >/dev/null \
+  || fail "dashboard sign-in failed"
+grep -q '__Host-avsm_session' cookies.txt || fail "no session cookie after sign-in"
+curl -fsS --cacert ca.crt -b cookies.txt "$API_URL/api/v1/clients" | grep -q '"clients"' \
+  || fail "the session cookie does not authenticate API requests"
 docker compose up -d --no-deps --force-recreate --wait --wait-timeout 120 avsm-api >/dev/null
 curl -fsS --cacert ca.crt "$API_URL/ca.crt" | cmp -s - ca.crt || fail "re-creating the API container replaced the CA"
+curl -fsS --cacert ca.crt -H "Authorization: Bearer $API_TOKEN" "$API_URL/api/v1/info" >/dev/null \
+  || fail "the API token stopped working after re-creating the container"
+curl -fsS --cacert ca.crt -b cookies.txt "$API_URL/auth/session" | grep -q '"username":"tester"' \
+  || fail "the session ended when the container was re-created"
 status="$(curl -s --cacert ca.crt -o /dev/null -w '%{http_code} %{content_type}' -H 'Authorization: Bearer wrong-token-wrong-token-wrong-token-0' \
   "$API_URL/api/v1/info")"
 [[ "$status" == '403 application/problem+json'* ]] || fail "wrong token returned '$status', want 403 application/problem+json"
 api_logs="$(docker compose logs api-db-provision avsm-api 2>&1)"
-[[ "$api_logs" != *"$API_TOKEN"* && "$api_logs" != *"$READER_PASSWORD"* && "$api_logs" != *"$DATABASE_PASSWORD"* ]] \
-  || fail "API server logs contain a secret"
+for secret in "$API_TOKEN" "$READER_PASSWORD" "$AUTH_PASSWORD" "$USER_PASSWORD" "$DATABASE_PASSWORD"; do
+  [[ "$api_logs" != *"$secret"* ]] || fail "API server logs contain a secret"
+done
 
 step "Disabling the API server"
 set_env ENABLE_API false
@@ -160,7 +179,7 @@ expect_ingest_healthy
 expect_exited_zero api-db-disable
 [[ -z "$(service_containers avsm-api)" && -z "$(service_containers api-db-provision)" ]] \
   || fail "API server containers remain after disabling"
-[[ "$(reader_can_login)" == false ]] || fail "metrics_reader can still log in after disabling"
+[[ "$(reader_can_login)" == false ]] || fail "metrics_reader or avsm_auth can still log in after disabling"
 
 step "Restarting ingestion by container ID after pruning the one-shot job"
 docker rm "$(service_containers api-db-disable)" >/dev/null

@@ -5,8 +5,8 @@
 # docker-compose.yml is repeated here for each service.
 
 services:
-  # One-shot job: creates/updates the restricted database roles, their grants,
-  # and supporting indexes. It runs with the database owner's credentials only
+  # One-shot job: creates/updates the restricted database roles (metrics_reader,
+  # avsm_auth), the avsm_auth schema, their grants, and supporting indexes. It runs with the database owner's credentials only
   # on the internal database network and exits; the long-running API never
   # receives those credentials.
   api-db-provision:
@@ -33,6 +33,7 @@ services:
     environment:
       PROVISION_DATABASE_URL: "postgres://metrics_user:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/metrics?sslmode=disable&connect_timeout=5"
       API_DB_PASSWORD: "${API_DB_PASSWORD:?Set API_DB_PASSWORD in .env when ENABLE_API=true}"
+      API_AUTH_DB_PASSWORD: "${API_AUTH_DB_PASSWORD:?Set API_AUTH_DB_PASSWORD in .env when ENABLE_API=true}"
       API_PROVISION_TIMEOUT: "${API_PROVISION_TIMEOUT:-15m}"
     networks:
       - db_net
@@ -71,9 +72,15 @@ services:
       # directory, readable by UID 65532. off: plain HTTP behind a TLS proxy.
       TLS_MODE: "${TLS_MODE:-self-signed}"
       TLS_HOSTNAMES: "${TLS_HOSTNAMES:-}"
-      API_TOKENS: "${API_TOKENS:?Set API_TOKENS in .env when ENABLE_API=true}"
       API_DATABASE_URL: "postgres://metrics_reader:${API_DB_PASSWORD:?Set API_DB_PASSWORD in .env when ENABLE_API=true}@postgres:5432/metrics?sslmode=disable&connect_timeout=5"
+      # Users, sessions, and API token hashes. The admin commands
+      # (docker compose exec avsm-api /app/avsm-api user|token ...) use it too.
+      API_AUTH_DATABASE_URL: "postgres://avsm_auth:${API_AUTH_DB_PASSWORD:?Set API_AUTH_DB_PASSWORD in .env when ENABLE_API=true}@postgres:5432/metrics?sslmode=disable&connect_timeout=5"
       API_ALLOWED_NET: "${API_ALLOWED_NET:-}"
+      DASHBOARD_ALLOWED_NET: "${DASHBOARD_ALLOWED_NET:-}"
+      TRUSTED_PROXY_NET: "${TRUSTED_PROXY_NET:-}"
+      SESSION_IDLE_TIMEOUT: "${SESSION_IDLE_TIMEOUT:-12h}"
+      SESSION_MAX_AGE: "${SESSION_MAX_AGE:-7d}"
       API_CORS_ORIGINS: "${API_CORS_ORIGINS:-}"
     ports:
       - "${API_HOST:-127.0.0.1}:${API_PORT:-8443}:8443"

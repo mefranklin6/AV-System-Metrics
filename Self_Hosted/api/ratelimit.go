@@ -14,8 +14,8 @@ const (
 	authFailureLimit    = 10
 	authFailureWindow   = 5 * time.Minute
 	authLockoutDuration = 15 * time.Minute
-	// maxInFlightPerKey caps concurrent /api requests per (token, client
-	// address), so one token holder cannot occupy every database connection
+	// maxInFlightPerKey caps concurrent /api requests per (token or user,
+	// client address), so one caller cannot occupy every database connection
 	// (maxOpenConns). The Metrics Visualizer sends one request at a time.
 	maxInFlightPerKey = 3
 	maxTrackedPeers   = 10_000
@@ -24,21 +24,21 @@ const (
 )
 
 // limitKey identifies one rate-limit bucket. Requests that are not
-// authenticated with a valid token (health probes, preflights, failed
-// sign-ins) are keyed on the client address alone (token 0). Requests with a
-// valid token are keyed on the token (its 1-based position in
-// API_TOKENS) plus the client address, so failed or tokenless
-// requests from the same address, such as a shared reverse proxy, can never
-// use up the budget of authenticated users.
+// authenticated (health probes, preflights, sign-in attempts, failed
+// authentication) are keyed on the client address alone. Authenticated
+// requests are keyed on the API token or user plus the client address, so
+// failed or anonymous requests from the same address, such as a shared
+// reverse proxy, can never use up the budget of authenticated users.
 type limitKey struct {
 	addr  netip.Addr
-	token int
+	kind  string // "" for the address alone, "t" for a token, "u" for a user
+	owner int64
 }
 
 func peerKey(addr netip.Addr) limitKey { return limitKey{addr: limiterKey(addr)} }
 
-func tokenKey(addr netip.Addr, token int) limitKey {
-	return limitKey{addr: limiterKey(addr), token: token}
+func principalKey(addr netip.Addr, kind string, owner int64) limitKey {
+	return limitKey{addr: limiterKey(addr), kind: kind, owner: owner}
 }
 
 // peerState is the per-key bookkeeping kept by the limiter.

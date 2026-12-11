@@ -58,26 +58,28 @@ enabled the API.
 
    The updater adds the new `API_*` settings to `.env` with the API
    turned off.
-5. **Generate secrets**: one token per person or app for
-   `API_TOKENS` (`openssl rand -hex 32` each) and one
-   `API_DB_PASSWORD` (`openssl rand -hex 24`).
-6. **Enable the API** in `.env` (`ENABLE_API=true`, the token list,
-   the database password, `TLS_MODE` and `TLS_HOSTNAMES`, and
+5. **Generate secrets**: `API_DB_PASSWORD` and `API_AUTH_DB_PASSWORD`
+   (`openssl rand -hex 24` each, different from each other).
+6. **Enable the API** in `.env` (`ENABLE_API=true`, both database
+   passwords, `TLS_MODE` and `TLS_HOSTNAMES`, and
    `API_CORS_ORIGINS` if the web Visualizer will be used), then apply it
    with the updater or
    `docker compose up -d --remove-orphans`. See
    [Enabling](../README.md#enabling).
 7. **Check the API on the server** with the `curl` commands in
    [Enable the API](README.md#enable-the-api), and confirm the logs show
-   `api provisioning complete` and `passed the read-only self-check`.
+   `api provisioning complete`, `passed the read-only self-check`, and
+   `passed the sign-in data self-check`.
 8. **Set up certificates and the firewall.** With a self-signed certificate,
    install its certificate authority on each device after checking the
    fingerprint; with a campus certificate, place it in `tls/` (see
    [Certificates](README.md#certificates)). Allow only trusted reporting
    workstations, or your reverse proxy, to reach the API. Control
    processors never need it.
-9. **Distribute tokens**: give each person the API's HTTPS address and
-   their own token, through a channel suitable for passwords.
+9. **Create and distribute tokens**: create one token per person or app with
+   `docker compose exec avsm-api /app/avsm-api token create --name "<name>"`,
+   and give each person the API's HTTPS address and their own token, through
+   a channel suitable for passwords.
 10. **Connect the app**: in the Metrics Visualizer, **Data source > Connect
     to the Analytics API**, enter the address and token, then **Test
     connection** and **Load data**. For the web build, host it as described
@@ -87,6 +89,7 @@ enabled the API.
     `Authorization` header, a wrong token gets `401` or `403`, and the API is
     not reachable from a network that should not have access.
 
-To revoke one person's access, remove their token from `API_TOKENS`
-and run `docker compose up -d --remove-orphans`. To turn the API off, see
+To revoke one person's access, run
+`docker compose exec avsm-api /app/avsm-api token revoke "<name>"`; it takes
+effect within 30 seconds. To turn the API off, see
 [Disabling](../README.md#disabling).

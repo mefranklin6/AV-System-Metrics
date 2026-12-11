@@ -572,9 +572,10 @@ merge_env() {
 # (avsm-api), as OLD=NEW pairs. They are renamed in both the previous template
 # and the local .env before the merge, so local values carry over under the
 # new names. ANALYTICS_API_IMAGE is not renamed: it names the retired image.
+# ANALYTICS_API_TOKEN is not renamed either: API tokens are created with the
+# avsm-api command and stored as hashes in the database.
 readonly -a RENAMED_SETTINGS=(
   ENABLE_ANALYTICS_API=ENABLE_API
-  ANALYTICS_API_TOKEN=API_TOKENS
   ANALYTICS_DB_PASSWORD=API_DB_PASSWORD
   ANALYTICS_HOST=API_HOST
   ANALYTICS_PORT=API_PORT
@@ -735,41 +736,30 @@ compose_file_arguments() {
 
 # Fail before any downtime when the optional API server would refuse to start.
 # These rules mirror Self_Hosted/api (config.go and provision.go); change both
-# together. Only setting names and positions are reported; values are never
-# printed.
+# together. Only setting names are reported; values are never printed.
 validate_api_settings() {
   local env_file="$1"
   local LC_ALL=C
-  local token_setting remaining password bearer_token database_password token provision_timeout
-  local token_position=0
-  token_setting="$(env_value "$env_file" API_TOKENS)"
-  password="$(env_value "$env_file" API_DB_PASSWORD)"
-  bearer_token="$(env_value "$env_file" BEARER_TOKEN)"
+  local reader_password auth_password database_password provision_timeout setting password
+  reader_password="$(env_value "$env_file" API_DB_PASSWORD)"
+  auth_password="$(env_value "$env_file" API_AUTH_DB_PASSWORD)"
   database_password="$(env_value "$env_file" POSTGRES_PASSWORD)"
 
-  [[ "$token_setting" == *[![:space:]]* ]] || die "API_TOKENS is required when ENABLE_API=true"
-  # Split on every comma, keeping empty entries so stray commas are reported.
-  remaining="$token_setting,"
-  while [[ -n "$remaining" ]]; do
-    token="${remaining%%,*}"
-    remaining="${remaining#*,}"
-    token_position=$((token_position + 1))
-    ((token_position <= 64)) || die "API_TOKENS may list at most 64 tokens"
-    token="${token#"${token%%[![:space:]]*}"}"
-    token="${token%"${token##*[![:space:]]}"}"
-    [[ -n "$token" ]] || die "API_TOKENS entry $token_position is empty (remove extra commas)"
-    [[ "$token" != 'change-me-long-random-api-token' ]] || die "API_TOKENS must be changed from the .env.example value when ENABLE_API=true"
-    ((${#token} >= 32 && ${#token} <= 512)) || die "API_TOKENS entry $token_position must be 32 to 512 characters"
-    # Compose interpolates $ and treats quotes, backslashes, and # specially in
-    # .env, so only characters it passes through unchanged are allowed.
-    [[ "$token" =~ ^[A-Za-z0-9._~+/=-]+$ ]] || die "API_TOKENS entry $token_position may only contain letters, digits, and . _ ~ + / = - (for example from openssl rand -hex 32)"
-    [[ "$token" != "$bearer_token" ]] || die "API_TOKENS entry $token_position must not reuse BEARER_TOKEN"
+  for setting in API_DB_PASSWORD API_AUTH_DB_PASSWORD; do
+    password="$reader_password"
+    [[ "$setting" == API_DB_PASSWORD ]] || password="$auth_password"
+    [[ -n "$password" ]] || die "$setting is required when ENABLE_API=true"
+    [[ "$password" != 'change_me_url_safe_api_password' && "$password" != 'change_me_url_safe_auth_password' ]] \
+      || die "$setting must be changed from the .env.example value when ENABLE_API=true"
+    [[ "$password" =~ ^[A-Za-z0-9._~-]{16,128}$ ]] || die "$setting must be 16 to 128 characters using only A-Z a-z 0-9 . _ ~ -"
+    [[ "$password" != "$database_password" ]] || die "$setting must not reuse POSTGRES_PASSWORD"
   done
+  [[ "$auth_password" != "$reader_password" ]] || die "API_AUTH_DB_PASSWORD must be different from API_DB_PASSWORD"
 
-  [[ -n "$password" ]] || die "API_DB_PASSWORD is required when ENABLE_API=true"
-  [[ "$password" != 'change_me_url_safe_api_password' ]] || die "API_DB_PASSWORD must be changed from the .env.example value when ENABLE_API=true"
-  [[ "$password" =~ ^[A-Za-z0-9._~-]{16,128}$ ]] || die "API_DB_PASSWORD must be 16 to 128 characters using only A-Z a-z 0-9 . _ ~ -"
-  [[ "$password" != "$database_password" ]] || die "API_DB_PASSWORD must not reuse POSTGRES_PASSWORD"
+  validate_session_duration "$env_file" SESSION_IDLE_TIMEOUT 12h 300 2592000 5m 30d
+  local idle_seconds="$SESSION_SECONDS"
+  validate_session_duration "$env_file" SESSION_MAX_AGE 7d 3600 7776000 1h 90d
+  ((idle_seconds <= SESSION_SECONDS)) || die "SESSION_IDLE_TIMEOUT must not be longer than SESSION_MAX_AGE"
 
   # The updater waits for provisioning, so it needs the limit in seconds. Only
   # whole hours, minutes, and seconds are accepted (Go accepts more forms).
@@ -780,6 +770,23 @@ validate_api_settings() {
   ((API_PROVISION_SECONDS > 0)) || die "API_PROVISION_TIMEOUT must be longer than zero"
 
   validate_tls_settings "$env_file"
+}
+
+# validate_session_duration ENV NAME DEFAULT MIN_SECONDS MAX_SECONDS MIN_TEXT MAX_TEXT
+# accepts whole days (7d) or whole hours, minutes, and seconds (12h, 1h30m),
+# as parseLongDuration in Self_Hosted/api/config.go, and sets SESSION_SECONDS.
+validate_session_duration() {
+  local env_file="$1" name="$2" value
+  value="$(env_value "$env_file" "$name")"
+  value="${value:-$3}"
+  if [[ "$value" =~ ^([0-9]{1,4})d$ ]]; then
+    SESSION_SECONDS=$((10#${BASH_REMATCH[1]} * 86400))
+  elif [[ -n "$value" && "$value" =~ ^(([0-9]{1,5})h)?(([0-9]{1,6})m)?(([0-9]{1,7})s)?$ ]]; then
+    SESSION_SECONDS=$((10#${BASH_REMATCH[2]:-0} * 3600 + 10#${BASH_REMATCH[4]:-0} * 60 + 10#${BASH_REMATCH[6]:-0}))
+  else
+    die "$name must be a duration such as 12h, 90m, or 7d"
+  fi
+  ((SESSION_SECONDS >= $4 && SESSION_SECONDS <= $5)) || die "$name must be between $6 and $7"
 }
 
 # TLS_MODE and TLS_HOSTNAMES, as in Self_Hosted/api (loadTLSConfig and
@@ -847,6 +854,14 @@ API_PROVISION_SECONDS=900
 if [[ "$NEW_ENABLE_API" == true ]]; then
   validate_api_settings "$MERGED_ENV"
 fi
+# API tokens live in the database (avsm-api token create); a token list left in
+# .env from an earlier version is never read.
+for retired_token_setting in API_TOKENS ANALYTICS_API_TOKEN; do
+  case "$(env_value "$MERGED_ENV" "$retired_token_setting")" in
+    '' | change-me-long-random-api-token | change-me-long-random-analytics-token) ;;
+    *) warn "$retired_token_setting in .env is not used: create a token for each app with: docker compose exec avsm-api /app/avsm-api token create --name \"<app name>\", then remove $retired_token_setting from .env" ;;
+  esac
+done
 
 printf 'Validating the downloaded Compose configuration...\n'
 docker compose \
@@ -1068,7 +1083,7 @@ if ((${#PINNED_IMAGE_SETTINGS[@]} > 0)); then
   done
   warn "stack files and .env were updated, but containers were not pulled or restarted"
   if [[ -n "$RUNNING_API_SERVICE" ]]; then
-    warn "the running API server ($RUNNING_API_SERVICE) was not restarted: changes to ENABLE_API or API_TOKENS are NOT applied, so no access was revoked"
+    warn "the running API server ($RUNNING_API_SERVICE) was not restarted: changes to ENABLE_API are NOT applied, so no access was revoked"
     warn "to revoke API access now without changing ingestion, run: docker compose stop $RUNNING_API_SERVICE"
   fi
   warn "review $SCRIPT_DIR/.env, select the intended image, and run this updater again (or run docker compose up -d --remove-orphans)"

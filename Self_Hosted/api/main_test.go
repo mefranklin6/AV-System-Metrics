@@ -13,8 +13,12 @@ import (
 	"testing"
 )
 
-// TestMain keeps expected error logs out of non-verbose test output.
+// TestMain keeps expected error logs out of non-verbose test output, and
+// uses cheap argon2id parameters so the many sign-ins in the tests stay fast
+// under the race detector (TestPasswordHashRoundTrip checks the production
+// parameters).
 func TestMain(m *testing.M) {
+	currentArgonParams = argonParams{memory: 64, time: 1, threads: 1}
 	flag.Parse()
 	if !testing.Verbose() {
 		log.SetOutput(io.Discard)

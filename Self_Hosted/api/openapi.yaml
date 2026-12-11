@@ -8,7 +8,10 @@ info:
     self-hosted ingest service. It powers the Metrics Visualizer app and can be used
     to build your own reporting tools.
 
-    * Every `/api/v1` route requires `Authorization: Bearer <token>`.
+    * Every `/api/v1` route requires `Authorization: Bearer <token>`, using an
+      API token the server administrator creates with `avsm-api token create`.
+      Browser apps served by this server may use the sign-in session cookie
+      from `POST /auth/login` instead.
     * All timestamps in responses are RFC 3339 in UTC with exactly six fractional
       digits, for example `2026-11-11T00:22:09.709041Z`.
     * Time ranges are half-open: `[from, to)`. When omitted, `to` defaults to the
@@ -27,18 +30,23 @@ info:
     Every limit below answers `429 too_many_requests` with a `Retry-After` header
     in whole seconds. IPv6 addresses are grouped by /64.
 
-    * **Rate limit.** Requests with a valid token are limited per token and
-      client IP address to about 10 requests per second with bursts of up to 40.
-      Requests without a valid token, `/health`, `/openapi.yaml`, and CORS
-      preflights share a separate budget of the same size per client IP address.
-      `Retry-After` is usually `1`.
+    * **Rate limit.** Requests with a valid token or session are limited per
+      token or user and client IP address to
+      about 10 requests per second with bursts of up to 40. Requests without valid credentials, `/auth/` requests,
+      `/health`, `/openapi.yaml`, and CORS preflights share a separate budget of
+      the same size per client IP address. `Retry-After` is usually `1`.
     * **Concurrency cap.** At most 3 requests per token and client IP address may
-      be in progress at once. Another request gets `429` with `Retry-After: 1`.
+      be in progress at once (per user for sessions). Another request gets `429`
+      with `Retry-After: 1`.
     * **Failed-authentication lockout.** Ten failed authentication attempts (`401`
-      or `403` for the token) within five minutes block further *failing* requests
-      from that address for fifteen minutes (`Retry-After` up to `900`). A request
-      with a valid token is never blocked by it, so this `429` means the token
-      being sent is missing or not valid.
+      or `403` for the token, or a wrong username or password) within five
+      minutes block further *failing* requests from that address for fifteen
+      minutes (`Retry-After` up to `900`). A request with a valid token or
+      session is never blocked by it, so this `429` means the credentials being
+      sent are missing or not valid.
+    * **Username lockout.** Five failed sign-ins for one username within fifteen
+      minutes block sign-in with that username from every address for fifteen
+      minutes (`Retry-After` up to `900`).
 
     Recommended client behaviour: send one request at a time. On `429` with a
     `Retry-After` of 60 seconds or less, wait that long and retry the same request,
@@ -78,9 +86,17 @@ servers:
     description: Example address behind a TLS reverse proxy (TLS_MODE=off)
 security:
   - bearerAuth: []
+  - sessionCookie: []
 tags:
   - name: Service
     description: Unauthenticated service endpoints
+  - name: Sign-in
+    description: |
+      Username and password sign-in for apps served by this server, such as the
+      Monitoring Dashboard. These endpoints never send CORS headers. `POST`
+      requests must carry `Content-Type: application/json`, a body of at most
+      4 KiB, and, from a browser, an `Origin` of this server. Integrations
+      should use an API token instead.
   - name: Analytics
     description: Authenticated read-only analytics endpoints
 paths:
@@ -90,9 +106,9 @@ paths:
       operationId: getHealth
       summary: Service and database health
       description: |
-        Unauthenticated liveness probe. Returns `200` when the database is reachable,
-        `503` otherwise. Not subject to `API_ALLOWED_NET`, so container and
-        load-balancer probes keep working; it reveals nothing beyond up/down.
+        Unauthenticated liveness probe. Returns `200` when both database connections (event
+        data and sign-in data) are reachable, `503` otherwise. Not subject to the
+        allow-lists, so container and load-balancer probes keep working; it reveals nothing beyond up/down.
       security: []
       responses:
         "200":
@@ -149,6 +165,115 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
         "429": { $ref: "#/components/responses/TooManyRequests" }
+  /auth/login:
+    post:
+      tags: [Sign-in]
+      operationId: signIn
+      summary: Sign in with a username and password
+      description: |
+        On success, sets the `__Host-avsm_session` cookie (`Secure`, `HttpOnly`,
+        `SameSite=Strict`, `Path=/`). A wrong username, a wrong password, and a
+        disabled account all get the same `401 invalid_credentials`. Five failed
+        sign-ins for one username within fifteen minutes lock that username for
+        fifteen minutes.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/LoginRequest" }
+      responses:
+        "200":
+          description: Signed in
+          headers:
+            Set-Cookie:
+              description: The session cookie.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Session" }
+              example: { username: alice, expires_at: "2026-12-18T14:05:00.000000Z", idle_timeout_seconds: 43200 }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/InvalidCredentials" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "405": { $ref: "#/components/responses/MethodNotAllowed" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /auth/logout:
+    post:
+      tags: [Sign-in]
+      operationId: signOut
+      summary: End the current session
+      description: Ends the session, if any, and clears the cookie. Send an empty JSON object as the body.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "204": { description: Signed out }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "405": { $ref: "#/components/responses/MethodNotAllowed" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /auth/session:
+    get:
+      tags: [Sign-in]
+      operationId: getSession
+      summary: The signed-in user
+      description: |
+        Returns the session's user while it is valid. A session ends after the
+        idle timeout without a request, at `expires_at`, at sign-out, or when
+        the user is disabled or their password is reset.
+      security:
+        - sessionCookie: []
+      responses:
+        "200":
+          description: Signed in
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Session" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "405": { $ref: "#/components/responses/MethodNotAllowed" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /auth/password:
+    post:
+      tags: [Sign-in]
+      operationId: changePassword
+      summary: Change your own password
+      description: |
+        The new password must be 12 to 256 characters and differ from the
+        username and the current password. Ends the user's other sessions; this
+        one stays signed in.
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PasswordChangeRequest" }
+      responses:
+        "204": { description: Password changed }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: |
+            The current password is wrong (`invalid_credentials`), or the request
+            came from another site or an address outside the allow-list
+            (`forbidden`).
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+              example: { type: "about:blank", title: "Forbidden", status: 403, detail: "The current password is incorrect.", code: invalid_credentials }
+        "405": { $ref: "#/components/responses/MethodNotAllowed" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
   /api/v1/info:
     get:
       tags: [Analytics]
@@ -406,8 +531,16 @@ components:
       type: http
       scheme: bearer
       description: |
-        One of the tokens configured in `API_TOKENS` on the server
-        (comma-separated to allow rotation or per-person tokens).
+        An API token created on the server with
+        `avsm-api token create --name "<app>"`. Tokens can be revoked one at a
+        time; a revoked token stops working within 30 seconds.
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: __Host-avsm_session
+      description: |
+        Session cookie set by `POST /auth/login`, for apps served by this server.
+        Not available to other origins.
   headers:
     CacheControl:
       description: Always `no-store`.
@@ -416,7 +549,7 @@ components:
       description: |
         Whole seconds to wait before retrying. Usually `1` for the rate limit and
         always `1` for the concurrency cap; up to `900` for the
-        failed-authentication lockout.
+        failed-authentication and username lockouts.
       schema: { type: integer, minimum: 1 }
     WWWAuthenticate:
       description: Always `Bearer realm="avsm-api"`.
@@ -472,15 +605,24 @@ components:
           schema: { $ref: "#/components/schemas/Problem" }
           example: { type: "about:blank", title: "Bad Request", status: 400, detail: "Parameter 'from' must be earlier than 'to' (the range is [from, to)).", code: bad_request }
     Unauthorized:
-      description: The Authorization header is missing or malformed.
+      description: |
+        The Authorization header is missing or malformed (comes with
+        `WWW-Authenticate`), or the session has ended (no `WWW-Authenticate`;
+        the cookie is cleared).
       headers:
         WWW-Authenticate: { $ref: "#/components/headers/WWWAuthenticate" }
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
           example: { type: "about:blank", title: "Unauthorized", status: 401, detail: "Missing Authorization header. Send: Authorization: Bearer <token>.", code: unauthorized }
+    InvalidCredentials:
+      description: The username or password is wrong, or the account is disabled.
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+          example: { type: "about:blank", title: "Unauthorized", status: 401, detail: "The username or password is incorrect.", code: invalid_credentials }
     Forbidden:
-      description: The token is not valid, the caller's IP address is outside `API_ALLOWED_NET`, or a CORS preflight came from a disallowed origin.
+      description: The token is not valid, the caller's IP address is outside `API_ALLOWED_NET` (or `DASHBOARD_ALLOWED_NET` for sign-in and sessions), a CORS preflight came from a disallowed origin, or a sign-in request came from another site.
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
@@ -492,23 +634,25 @@ components:
           schema: { $ref: "#/components/schemas/Problem" }
           example: { type: "about:blank", title: "Not Found", status: 404, detail: "Not found.", code: not_found }
     MethodNotAllowed:
-      description: Only GET, HEAD, and OPTIONS are supported.
+      description: The method is not supported for this path. `/api/` paths support GET, HEAD, and OPTIONS.
       headers:
         Allow:
-          schema: { type: string, const: "GET, HEAD, OPTIONS" }
+          description: The supported methods, such as `GET, HEAD, OPTIONS` or `POST`.
+          schema: { type: string }
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
           example: { type: "about:blank", title: "Method Not Allowed", status: 405, detail: "Only GET, HEAD, and OPTIONS are supported.", code: method_not_allowed }
     TooManyRequests:
       description: |
-        One of three limits applies (see the API description): the rate limit
+        One of four limits applies (see the API description): the rate limit
         (about 10 requests per second, bursts of 40; `Retry-After` usually 1),
         the concurrency cap (more than 3 requests in progress for the same token
-        and client address; `Retry-After: 1`), or the failed-authentication
-        lockout (only for requests whose token is missing or not valid;
+        and client address; `Retry-After: 1`), the failed-authentication
+        lockout (only for requests whose credentials are missing or not valid;
+        `Retry-After` up to 900), or the username lockout (sign-in only;
         `Retry-After` up to 900). Wait `Retry-After` seconds and retry when it is
-        60 or less; otherwise stop and check the token.
+        60 or less; otherwise stop and check the credentials.
       headers:
         Retry-After: { $ref: "#/components/headers/RetryAfter" }
       content:
@@ -546,7 +690,7 @@ components:
           schema: { $ref: "#/components/schemas/Problem" }
           example: { type: "about:blank", title: "Internal Server Error", status: 500, detail: "Internal server error.", code: internal }
     Unavailable:
-      description: The database is unreachable or the query exceeded its time limit (20 s).
+      description: The database is unreachable, the sign-in database is unreachable, or the query exceeded its time limit (20 s).
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
@@ -582,7 +726,31 @@ components:
           description: Human-readable explanation with a suggested fix. Never echoes request values.
         code:
           type: string
-          enum: [bad_request, unauthorized, forbidden, not_found, method_not_allowed, too_many_requests, internal, unavailable]
+          enum: [bad_request, unauthorized, invalid_credentials, forbidden, not_found, method_not_allowed, too_many_requests, internal, unavailable]
+    LoginRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username: { type: string, minLength: 1, maxLength: 64, description: Not case-sensitive. }
+        password: { type: string, minLength: 1, maxLength: 256 }
+    PasswordChangeRequest:
+      type: object
+      required: [current_password, new_password]
+      properties:
+        current_password: { type: string }
+        new_password: { type: string, minLength: 12, maxLength: 256 }
+    Session:
+      type: object
+      additionalProperties: false
+      required: [username, expires_at, idle_timeout_seconds]
+      properties:
+        username: { type: string }
+        expires_at:
+          $ref: "#/components/schemas/Timestamp"
+          description: When the session ends at the latest (`SESSION_MAX_AGE` after sign-in).
+        idle_timeout_seconds:
+          type: integer
+          description: The session ends after this many seconds without a request (`SESSION_IDLE_TIMEOUT`).
     Health:
       type: object
       additionalProperties: false

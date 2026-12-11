@@ -9,36 +9,60 @@ import (
 	"time"
 )
 
-const testReaderPassword = "Reader-password_123.456~xyz"
+const (
+	testReaderPassword = "Reader-password_123.456~xyz"
+	testAuthPassword   = "Auth-password_987.654~abc"
+)
 
-func TestValidateReaderPassword(t *testing.T) {
+func TestValidateRolePasswords(t *testing.T) {
+	const admin = "same_as_admin_password_123456789"
 	good := []string{testReaderPassword, strings.Repeat("a", 16), strings.Repeat("Z9._~-", 21)[:126]}
 	for _, pw := range good {
-		if err := validateReaderPassword(pw, "admin_password_value"); err != nil {
-			t.Fatalf("validateReaderPassword(%q) = %v", pw, err)
+		if err := validateRolePasswords(pw, testAuthPassword, admin); err != nil {
+			t.Fatalf("reader password %q: %v", pw, err)
+		}
+		if err := validateRolePasswords(testReaderPassword, pw+"x", admin); err != nil && !strings.Contains(err.Error(), "at most") {
+			t.Fatalf("auth password %q: %v", pw, err)
 		}
 	}
 	bad := map[string]string{
-		"":                                 "is required",
-		exampleAPIDBPassword:               "must be changed from the .env.example value",
-		strings.Repeat("a", 15):            "at least 16",
-		strings.Repeat("a", 129):           "at most 128",
-		"has space in the password":        "may only contain",
-		"quote'injection--xxxxxxx":         "may only contain",
-		"percent%encoded_password":         "may only contain",
-		"semicolon;drop_role_xxxx":         "may only contain",
-		"unicode_ü_password_xxxxx":         "may only contain",
-		"slash/and@at_password_xx":         "may only contain",
-		"same_as_admin_password_123456789": "must be different from POSTGRES_PASSWORD",
+		"":                          "is required",
+		strings.Repeat("a", 15):     "at least 16",
+		strings.Repeat("a", 129):    "at most 128",
+		"has space in the password": "may only contain",
+		"quote'injection--xxxxxxx":  "may only contain",
+		"percent%encoded_password":  "may only contain",
+		"semicolon;drop_role_xxxx":  "may only contain",
+		"unicode_ü_password_xxxxx":  "may only contain",
+		"slash/and@at_password_xx":  "may only contain",
+		admin:                       "must be different from POSTGRES_PASSWORD",
 	}
 	for pw, want := range bad {
-		err := validateReaderPassword(pw, "same_as_admin_password_123456789")
-		if err == nil || !strings.Contains(err.Error(), want) {
-			t.Fatalf("validateReaderPassword(%q) = %v, want %q", pw, err, want)
+		for _, tc := range []struct {
+			setting         string
+			reader, auth    string
+			examplePassword string
+		}{
+			{"API_DB_PASSWORD", pw, testAuthPassword, exampleAPIDBPassword},
+			{"API_AUTH_DB_PASSWORD", testReaderPassword, pw, exampleAuthDBPassword},
+		} {
+			err := validateRolePasswords(tc.reader, tc.auth, admin)
+			if err == nil || !strings.Contains(err.Error(), want) || !strings.HasPrefix(err.Error(), tc.setting+" ") {
+				t.Fatalf("%s %q: %v, want %q", tc.setting, pw, err, want)
+			}
+			if pw != "" && strings.Contains(err.Error(), pw) {
+				t.Fatalf("error leaks the password: %v", err)
+			}
+			if err := validateRolePasswords(tc.examplePassword, testAuthPassword, admin); tc.setting == "API_DB_PASSWORD" && (err == nil || !strings.Contains(err.Error(), "must be changed from the .env.example value")) {
+				t.Fatalf("example reader password: %v", err)
+			}
+			if err := validateRolePasswords(testReaderPassword, tc.examplePassword, admin); tc.setting == "API_AUTH_DB_PASSWORD" && (err == nil || !strings.Contains(err.Error(), "API_AUTH_DB_PASSWORD must be changed from the .env.example value")) {
+				t.Fatalf("example auth password: %v", err)
+			}
 		}
-		if pw != "" && strings.Contains(err.Error(), pw) {
-			t.Fatalf("error leaks the password: %v", err)
-		}
+	}
+	if err := validateRolePasswords(testReaderPassword, testReaderPassword, admin); err == nil || !strings.Contains(err.Error(), "API_AUTH_DB_PASSWORD must be different from API_DB_PASSWORD") {
+		t.Fatalf("shared role password: %v", err)
 	}
 }
 
@@ -46,13 +70,14 @@ func TestLoadProvisionConfig(t *testing.T) {
 	set := func(dbURL, pw, timeout string) {
 		t.Setenv("PROVISION_DATABASE_URL", dbURL)
 		t.Setenv("API_DB_PASSWORD", pw)
+		t.Setenv("API_AUTH_DB_PASSWORD", testAuthPassword)
 		t.Setenv("API_PROVISION_TIMEOUT", timeout)
 	}
 	admin := "postgres://metrics_user:admin_password_value_1@postgres:5432/metrics?sslmode=disable"
 
 	set(admin, testReaderPassword, "")
 	cfg, err := loadProvisionConfig()
-	if err != nil || cfg.timeout != 15*time.Minute || cfg.readerPassword != testReaderPassword {
+	if err != nil || cfg.timeout != 15*time.Minute || cfg.readerPassword != testReaderPassword || cfg.authPassword != testAuthPassword {
 		t.Fatalf("defaults: %+v %v", cfg.timeout, err)
 	}
 	set(admin, testReaderPassword, "1h")
@@ -106,7 +131,7 @@ func TestProvisionStatementText(t *testing.T) {
 	}
 
 	for _, attr := range []string{"NOSUPERUSER", "NOCREATEDB", "NOCREATEROLE", "NOINHERIT", "NOREPLICATION", "NOBYPASSRLS"} {
-		if !strings.Contains(createRoleSQL, attr) || !strings.Contains(alterRoleFormatSQL, attr) {
+		if !strings.Contains(createRoleSQL(readerRole), attr) || !strings.Contains(createRoleSQL(authRole), attr) || !strings.Contains(alterRoleFormatSQL, attr) {
 			t.Fatalf("role statements missing %s", attr)
 		}
 	}
@@ -120,6 +145,36 @@ func TestProvisionStatementText(t *testing.T) {
 			t.Fatalf("role setting %d = %q, want suffix %q", i, roleSettingsSQL[i], want)
 		}
 	}
+	if !strings.Contains(grants, "REVOKE ALL ON SCHEMA avsm_auth FROM metrics_reader") ||
+		!strings.Contains(grants, "REVOKE ALL ON ALL TABLES IN SCHEMA avsm_auth FROM metrics_reader") {
+		t.Fatalf("metrics_reader must lose any access to avsm_auth:\n%s", grants)
+	}
+
+	auth := strings.Join(authPrivilegeSQL(), "\n")
+	if !strings.HasPrefix(auth, "REVOKE ALL ON ALL TABLES IN SCHEMA public FROM avsm_auth") ||
+		!strings.Contains(auth, "lo_put(oid, bigint, bytea) FROM PUBLIC, avsm_auth") ||
+		!strings.Contains(auth, "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA avsm_auth TO avsm_auth") {
+		t.Fatalf("avsm_auth privileges:\n%s", auth)
+	}
+	for _, forbidden := range []string{"public.", "ON SCHEMA public TO", "TRUNCATE", "CREATE ON", "ALL PRIVILEGES"} {
+		if strings.Contains(auth, forbidden) {
+			t.Fatalf("avsm_auth privileges contain %q:\n%s", forbidden, auth)
+		}
+	}
+	schema := strings.Join(authSchemaSQL, "\n")
+	for _, want := range []string{"CREATE SCHEMA IF NOT EXISTS avsm_auth", "REVOKE ALL ON SCHEMA avsm_auth FROM PUBLIC",
+		"CREATE TABLE IF NOT EXISTS avsm_auth.users", "CREATE TABLE IF NOT EXISTS avsm_auth.sessions", "CREATE TABLE IF NOT EXISTS avsm_auth.api_tokens",
+		"ON DELETE CASCADE", "api_tokens (lower(name))"} {
+		if !strings.Contains(schema, want) {
+			t.Fatalf("auth schema lacks %q", want)
+		}
+	}
+	for _, stmt := range authSchemaSQL {
+		if strings.HasPrefix(stmt, "CREATE") && !strings.Contains(stmt, "IF NOT EXISTS") {
+			t.Fatalf("auth schema statement is not idempotent: %s", stmt)
+		}
+	}
+
 	for _, idx := range provisionIndexes {
 		if !strings.HasPrefix(idx.createSQL, "CREATE INDEX CONCURRENTLY IF NOT EXISTS "+idx.name+" ON public.metric_events") {
 			t.Fatalf("index statement = %q", idx.createSQL)
@@ -150,19 +205,21 @@ func (p *provisionResponder) respond(c fakeCall) fakeResult {
 		return one(p.roleExists)
 	case c.query == alterRoleFormatSQL:
 		pw := c.args[1].(string)
-		return one("ALTER ROLE metrics_reader WITH LOGIN PASSWORD '" + pw + "'")
+		return one("ALTER ROLE " + c.args[0].(string) + " WITH LOGIN PASSWORD '" + pw + "'")
 	case c.query == memberOfFormatSQL:
 		res := noRows(1)
-		for _, m := range p.memberships {
-			res.rows = append(res.rows, []driver.Value{m})
+		if c.args[0] == readerRole {
+			for _, m := range p.memberships {
+				res.rows = append(res.rows, []driver.Value{m})
+			}
 		}
 		return res
 	case c.query == remainingMembershipsSQL:
 		return one(int64(0))
 	case c.query == grantConnectFormatSQL:
-		return one("GRANT CONNECT ON DATABASE metrics TO metrics_reader")
+		return one("GRANT CONNECT ON DATABASE metrics TO " + c.args[0].(string))
 	case c.query == databaseRevokeFormatSQL:
-		return one("REVOKE ALL ON DATABASE metrics FROM metrics_reader", "REVOKE TEMPORARY ON DATABASE metrics FROM PUBLIC")
+		return one("REVOKE ALL ON DATABASE metrics FROM "+c.args[0].(string), "REVOKE TEMPORARY ON DATABASE metrics FROM PUBLIC")
 	case c.query == indexValiditySQL:
 		name := c.args[0].(string)
 		states := p.indexStates[name]
@@ -188,16 +245,19 @@ func TestProvisionFlowCreatesRoleGrantsAndIndexes(t *testing.T) {
 		},
 	}
 	db, fake := newFakeDB(t, resp.respond)
-	summary, err := provision(context.Background(), db, testReaderPassword)
+	summary, err := provision(context.Background(), db, testReaderPassword, testAuthPassword)
 	if err != nil {
 		t.Fatalf("provision: %v", err)
 	}
-	if !summary.roleCreated || summary.membershipsRevoked != 1 ||
+	if !summary.roleCreated || !summary.authRoleCreated || summary.membershipsRevoked != 1 ||
 		strings.Join(summary.indexes, ";") != "idx_metric_events_activity_ts created;idx_metric_events_heartbeat_client_ts rebuilt" {
 		t.Fatalf("summary = %+v", summary)
 	}
-	if strings.Contains(summary.String(), testReaderPassword) {
-		t.Fatal("summary leaks the password")
+	if strings.Contains(summary.String(), testReaderPassword) || strings.Contains(summary.String(), testAuthPassword) {
+		t.Fatal("summary leaks a password")
+	}
+	if !strings.Contains(summary.String(), "role metrics_reader created") || !strings.Contains(summary.String(), "role avsm_auth created") {
+		t.Fatalf("summary = %s", summary)
 	}
 
 	calls := fake.recorded()
@@ -206,8 +266,10 @@ func TestProvisionFlowCreatesRoleGrantsAndIndexes(t *testing.T) {
 		"BEGIN",
 		"SET LOCAL log_statement = 'none'",
 		"SET LOCAL log_min_error_statement = 'panic'",
+		"CREATE SCHEMA IF NOT EXISTS avsm_auth",
+		"CREATE TABLE IF NOT EXISTS avsm_auth.api_tokens",
 		roleExistsSQL,
-		createRoleSQL,
+		createRoleSQL(readerRole),
 		alterRoleFormatSQL,
 		"ALTER ROLE metrics_reader WITH LOGIN PASSWORD",
 		roleSettingsSQL[0],
@@ -219,6 +281,12 @@ func TestProvisionFlowCreatesRoleGrantsAndIndexes(t *testing.T) {
 		"REVOKE EXECUTE ON FUNCTION pg_catalog.lo_create(oid)",
 		"GRANT SELECT (id, clientname",
 		"GRANT CONNECT ON DATABASE metrics TO metrics_reader",
+		createRoleSQL(authRole),
+		"ALTER ROLE avsm_auth WITH LOGIN PASSWORD",
+		authRoleSettingsSQL[0],
+		"REVOKE ALL ON DATABASE metrics FROM avsm_auth",
+		"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA avsm_auth TO avsm_auth",
+		"GRANT CONNECT ON DATABASE metrics TO avsm_auth",
 		"COMMIT",
 		"SET statement_timeout = 0",
 		provisionIndexes[0].createSQL,
@@ -241,12 +309,19 @@ func TestProvisionFlowCreatesRoleGrantsAndIndexes(t *testing.T) {
 	}
 
 	for _, c := range calls {
-		// The password must only ever travel as a bind argument to format().
+		// The passwords must only ever travel as bind arguments to format().
 		if c.query != "ALTER ROLE metrics_reader WITH LOGIN PASSWORD '"+testReaderPassword+"'" && strings.Contains(c.query, testReaderPassword) {
 			t.Fatalf("password concatenated into SQL text: %q", c.query)
 		}
-		if c.query == alterRoleFormatSQL && (len(c.args) != 3 || c.args[0] != readerRole || c.args[1] != testReaderPassword || c.args[2] != "infinity") {
-			t.Fatalf("format args = %v", c.args)
+		if c.query != "ALTER ROLE avsm_auth WITH LOGIN PASSWORD '"+testAuthPassword+"'" && strings.Contains(c.query, testAuthPassword) {
+			t.Fatalf("password concatenated into SQL text: %q", c.query)
+		}
+		if c.query == alterRoleFormatSQL {
+			ok := len(c.args) == 3 && c.args[2] == "infinity" &&
+				((c.args[0] == readerRole && c.args[1] == testReaderPassword) || (c.args[0] == authRole && c.args[1] == testAuthPassword))
+			if !ok {
+				t.Fatalf("format args = %v", c.args)
+			}
 		}
 		if strings.Contains(c.query, "CONCURRENTLY") && c.inTx {
 			t.Fatalf("concurrent index statement ran inside a transaction: %q", c.query)
@@ -263,16 +338,16 @@ func TestProvisionFlowCreatesRoleGrantsAndIndexes(t *testing.T) {
 func TestProvisionExistingRoleAndValidIndexes(t *testing.T) {
 	resp := &provisionResponder{roleExists: true}
 	db, fake := newFakeDB(t, resp.respond)
-	summary, err := provision(context.Background(), db, testReaderPassword)
+	summary, err := provision(context.Background(), db, testReaderPassword, testAuthPassword)
 	if err != nil {
 		t.Fatalf("provision: %v", err)
 	}
-	if summary.roleCreated || summary.membershipsRevoked != 0 ||
+	if summary.roleCreated || summary.authRoleCreated || summary.membershipsRevoked != 0 ||
 		strings.Join(summary.indexes, ";") != "idx_metric_events_activity_ts present;idx_metric_events_heartbeat_client_ts present" {
 		t.Fatalf("summary = %+v", summary)
 	}
 	calls := fake.recorded()
-	if containsQuery(calls, "CREATE ROLE") || containsQuery(calls, "CREATE INDEX") || containsQuery(calls, "DROP INDEX") {
+	if containsQuery(calls, "CREATE ROLE") || containsQuery(calls, "CREATE INDEX CONCURRENTLY") || containsQuery(calls, "DROP INDEX") {
 		t.Fatal("idempotent run must not recreate the role or valid indexes")
 	}
 	if !containsQuery(calls, "ALTER ROLE metrics_reader WITH LOGIN PASSWORD") {
@@ -281,14 +356,14 @@ func TestProvisionExistingRoleAndValidIndexes(t *testing.T) {
 }
 
 func TestProvisionErrorsRollBackAndNeverLeakPassword(t *testing.T) {
-	for _, failOn := range []string{"ALTER ROLE metrics_reader WITH LOGIN", "GRANT SELECT (", provisionIndexes[0].createSQL} {
+	for _, failOn := range []string{"ALTER ROLE metrics_reader WITH LOGIN", "GRANT SELECT (", "CREATE TABLE IF NOT EXISTS avsm_auth.users", "ALTER ROLE avsm_auth WITH LOGIN", provisionIndexes[0].createSQL} {
 		resp := &provisionResponder{failOn: failOn, indexStates: map[string][]driver.Value{"idx_metric_events_activity_ts": {nil}}}
 		db, fake := newFakeDB(t, resp.respond)
-		_, err := provision(context.Background(), db, testReaderPassword)
+		_, err := provision(context.Background(), db, testReaderPassword, testAuthPassword)
 		if err == nil {
 			t.Fatalf("failure on %q not reported", failOn)
 		}
-		if strings.Contains(err.Error(), testReaderPassword) {
+		if strings.Contains(err.Error(), testReaderPassword) || strings.Contains(err.Error(), testAuthPassword) {
 			t.Fatalf("error leaks password: %v", err)
 		}
 		calls := fake.recorded()
@@ -305,8 +380,11 @@ func TestProvisionErrorsRollBackAndNeverLeakPassword(t *testing.T) {
 
 func TestProvisionRejectsBadPasswordBeforeConnecting(t *testing.T) {
 	db, fake := newFakeDB(t, nil)
-	if _, err := provision(context.Background(), db, "short"); err == nil {
+	if _, err := provision(context.Background(), db, "short", testAuthPassword); err == nil {
 		t.Fatal("short password accepted")
+	}
+	if _, err := provision(context.Background(), db, testReaderPassword, testReaderPassword); err == nil {
+		t.Fatal("shared role password accepted")
 	}
 	if len(fake.recorded()) != 0 {
 		t.Fatal("no SQL may run with an invalid password")

@@ -1,12 +1,12 @@
 package main
 
 import (
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/netip"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,31 +17,39 @@ const (
 	defaultAddr = ":8443"
 
 	// Example values shipped in .env.example. The service refuses to run with them.
-	exampleAPIToken         = "change-me-long-random-api-token"
 	exampleAPIDBPassword    = "change_me_url_safe_api_password"
+	exampleAuthDBPassword   = "change_me_url_safe_auth_password"
 	examplePostgresPassword = "change_me_url_safe_database_password"
 
-	minTokenLength   = 32
+	// maxTokenLength bounds the bearer value read from a request.
 	maxTokenLength   = 512
-	maxTokens        = 64
 	maxAllowedNets   = 256
 	maxCORSOrigins   = 32
 	defaultProvision = 15 * time.Minute
+
+	defaultSessionIdle   = 12 * time.Hour
+	defaultSessionMaxAge = 7 * 24 * time.Hour
+	day                  = 24 * time.Hour
 )
 
 // config is the validated runtime configuration of the API server.
-// It deliberately keeps only SHA-256 digests of the API tokens.
 type config struct {
-	addr         string
-	tokenDigests [][sha256.Size]byte
-	databaseURL  string
-	allowedNets  []netip.Prefix
-	corsOrigins  map[string]struct{}
-	tlsMode      string
-	tlsHostnames []string
-	tlsDir       string
-	tlsCertFile  string
-	tlsKeyFile   string
+	addr            string
+	databaseURL     string // metrics_reader: event data, read-only
+	authDatabaseURL string // avsm_auth: users, sessions, API tokens
+	// allowedNets applies to requests with a bearer token; dashboardNets to
+	// sign-in and session requests. Empty means any address.
+	allowedNets    []netip.Prefix
+	dashboardNets  []netip.Prefix
+	trustedProxies []netip.Prefix
+	corsOrigins    map[string]struct{}
+	sessionIdle    time.Duration
+	sessionMaxAge  time.Duration
+	tlsMode        string
+	tlsHostnames   []string
+	tlsDir         string
+	tlsCertFile    string
+	tlsKeyFile     string
 }
 
 func (c config) tlsEnabled() bool { return c.tlsMode != tlsModeOff }
@@ -49,35 +57,86 @@ func (c config) tlsEnabled() bool { return c.tlsMode != tlsModeOff }
 // loadConfig reads and validates the API server configuration from the environment.
 func loadConfig() (config, error) {
 	cfg := config{addr: getenvDefault("ADDR", defaultAddr)}
+	var err error
 
-	tokens, err := parseTokens(os.Getenv("API_TOKENS"))
-	if err != nil {
+	for _, db := range []struct {
+		name string
+		dst  *string
+	}{{"API_DATABASE_URL", &cfg.databaseURL}, {"API_AUTH_DATABASE_URL", &cfg.authDatabaseURL}} {
+		*db.dst = strings.TrimSpace(os.Getenv(db.name))
+		if *db.dst == "" {
+			return cfg, fmt.Errorf("%s is required", db.name)
+		}
+		if err := validateDatabaseURL(db.name, *db.dst); err != nil {
+			return cfg, err
+		}
+	}
+
+	if cfg.allowedNets, err = parseNetList("API_ALLOWED_NET", os.Getenv("API_ALLOWED_NET")); err != nil {
 		return cfg, err
 	}
-	cfg.tokenDigests = make([][sha256.Size]byte, 0, len(tokens))
-	for _, token := range tokens {
-		cfg.tokenDigests = append(cfg.tokenDigests, sha256.Sum256([]byte(token)))
-	}
-
-	cfg.databaseURL = strings.TrimSpace(os.Getenv("API_DATABASE_URL"))
-	if cfg.databaseURL == "" {
-		return cfg, errors.New("API_DATABASE_URL is required")
-	}
-	if err := validateDatabaseURL("API_DATABASE_URL", cfg.databaseURL); err != nil {
+	if cfg.dashboardNets, err = parseNetList("DASHBOARD_ALLOWED_NET", os.Getenv("DASHBOARD_ALLOWED_NET")); err != nil {
 		return cfg, err
 	}
-
-	if cfg.allowedNets, err = parseAllowedNets(os.Getenv("API_ALLOWED_NET")); err != nil {
+	if cfg.trustedProxies, err = parseNetList("TRUSTED_PROXY_NET", os.Getenv("TRUSTED_PROXY_NET")); err != nil {
 		return cfg, err
 	}
 	if cfg.corsOrigins, err = parseCORSOrigins(os.Getenv("API_CORS_ORIGINS")); err != nil {
 		return cfg, err
 	}
 
+	if cfg.sessionIdle, err = parseLongDuration("SESSION_IDLE_TIMEOUT", os.Getenv("SESSION_IDLE_TIMEOUT"), defaultSessionIdle, 5*time.Minute, 30*day); err != nil {
+		return cfg, err
+	}
+	if cfg.sessionMaxAge, err = parseLongDuration("SESSION_MAX_AGE", os.Getenv("SESSION_MAX_AGE"), defaultSessionMaxAge, time.Hour, 90*day); err != nil {
+		return cfg, err
+	}
+	if cfg.sessionIdle > cfg.sessionMaxAge {
+		return cfg, errors.New("SESSION_IDLE_TIMEOUT must not be longer than SESSION_MAX_AGE")
+	}
+
 	if err := loadTLSConfig(&cfg); err != nil {
 		return cfg, err
 	}
 	return cfg, nil
+}
+
+// parseLongDuration accepts whole days ("7d") or a Go duration ("12h",
+// "90m", "1h30m") within [min, max]. update.sh applies the same rules.
+func parseLongDuration(name, raw string, fallback, min, max time.Duration) (time.Duration, error) {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return fallback, nil
+	}
+	var d time.Duration
+	if days, ok := strings.CutSuffix(value, "d"); ok {
+		n, err := strconv.Atoi(days)
+		if err != nil || n < 0 || n > 3650 {
+			return 0, fmt.Errorf("%s must be a duration such as 12h, 90m, or 7d", name)
+		}
+		d = time.Duration(n) * day
+	} else {
+		parsed, err := time.ParseDuration(value)
+		if err != nil {
+			return 0, fmt.Errorf("%s must be a duration such as 12h, 90m, or 7d", name)
+		}
+		d = parsed
+	}
+	if d < min || d > max {
+		return 0, fmt.Errorf("%s must be between %s and %s", name, formatLongDuration(min), formatLongDuration(max))
+	}
+	return d, nil
+}
+
+func formatLongDuration(d time.Duration) string {
+	switch {
+	case d%day == 0:
+		return strconv.Itoa(int(d/day)) + "d"
+	case d%time.Hour == 0:
+		return strconv.Itoa(int(d/time.Hour)) + "h"
+	default:
+		return strconv.Itoa(int(d/time.Minute)) + "m"
+	}
 }
 
 // loadTLSConfig reads TLS_MODE and the settings of the selected mode.
@@ -126,42 +185,11 @@ func loadTLSConfig(cfg *config) error {
 	return nil
 }
 
-// parseTokens validates the comma-separated API_TOKENS list.
-// Error messages never include token values.
-func parseTokens(raw string) ([]string, error) {
-	if strings.TrimSpace(raw) == "" {
-		return nil, errors.New("API_TOKENS is required")
-	}
-	parts := strings.Split(raw, ",")
-	if len(parts) > maxTokens {
-		return nil, fmt.Errorf("API_TOKENS may list at most %d tokens", maxTokens)
-	}
-	tokens := make([]string, 0, len(parts))
-	for i, part := range parts {
-		token := strings.TrimSpace(part)
-		position := i + 1
-		switch {
-		case token == "":
-			return nil, fmt.Errorf("API_TOKENS entry %d is empty (remove extra commas)", position)
-		case token == exampleAPIToken:
-			return nil, errors.New("API_TOKENS must be changed from the .env.example value")
-		case len(token) < minTokenLength:
-			return nil, fmt.Errorf("API_TOKENS entry %d must be at least %d characters", position, minTokenLength)
-		case len(token) > maxTokenLength:
-			return nil, fmt.Errorf("API_TOKENS entry %d must be at most %d characters", position, maxTokenLength)
-		case !isTokenCharset(token):
-			return nil, fmt.Errorf("API_TOKENS entry %d may only contain letters, digits, and . _ ~ + / = - (for example from openssl rand -hex 32)", position)
-		}
-		tokens = append(tokens, token)
-	}
-	return tokens, nil
-}
-
 // isTokenCharset accepts letters, digits, and the URL-safe and base64
 // punctuation . _ ~ + / = -. Characters such as $, quotes, backslash, and #
 // are rejected because Docker Compose interpolates or strips them in .env, so
-// the API would silently receive a different token than the one handed out.
-// update.sh applies the same rule.
+// a token kept in .env or a shell variable would silently change. Generated
+// tokens use only letters, digits, '_' and '-'.
 func isTokenCharset(token string) bool {
 	for i := 0; i < len(token); i++ {
 		c := token[i]
@@ -186,26 +214,29 @@ func validateDatabaseURL(name, databaseURL string) error {
 	switch pgConfig.Password {
 	case exampleAPIDBPassword:
 		return fmt.Errorf("%s uses the .env.example API_DB_PASSWORD; change API_DB_PASSWORD", name)
+	case exampleAuthDBPassword:
+		return fmt.Errorf("%s uses the .env.example API_AUTH_DB_PASSWORD; change API_AUTH_DB_PASSWORD", name)
 	case examplePostgresPassword:
 		return fmt.Errorf("%s uses the .env.example POSTGRES_PASSWORD; change POSTGRES_PASSWORD", name)
 	}
 	return nil
 }
 
-func parseAllowedNets(raw string) ([]netip.Prefix, error) {
+// parseNetList reads a comma-separated list of CIDR networks.
+func parseNetList(name, raw string) ([]netip.Prefix, error) {
 	if strings.TrimSpace(raw) == "" {
 		return nil, nil
 	}
 	parts := strings.Split(raw, ",")
 	if len(parts) > maxAllowedNets {
-		return nil, fmt.Errorf("API_ALLOWED_NET may list at most %d networks", maxAllowedNets)
+		return nil, fmt.Errorf("%s may list at most %d networks", name, maxAllowedNets)
 	}
 	nets := make([]netip.Prefix, 0, len(parts))
 	for i, part := range parts {
 		value := strings.TrimSpace(part)
 		prefix, err := netip.ParsePrefix(value)
 		if err != nil {
-			return nil, fmt.Errorf("API_ALLOWED_NET entry %d must be a CIDR such as 10.20.0.0/16 or 192.0.2.10/32", i+1)
+			return nil, fmt.Errorf("%s entry %d must be a CIDR such as 10.20.0.0/16 or 192.0.2.10/32", name, i+1)
 		}
 		nets = append(nets, prefix.Masked())
 	}

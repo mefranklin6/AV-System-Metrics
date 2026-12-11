@@ -1,25 +1,30 @@
 package main
 
 import (
-	"crypto/sha256"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const (
 	testToken  = "test-token-0123456789abcdefghijklmnopqrstuv"
 	testToken2 = "rotated-token-ZYXWVUTSRQPONMLKJIHGFEDCBA9876543210"
 	testDBURL  = "postgres://metrics_reader:reader_password_1234567@postgres:5432/metrics?sslmode=disable"
+	testAuthDB = "postgres://avsm_auth:auth_password_12345678@postgres:5432/metrics?sslmode=disable"
 )
 
 func setValidEnv(t *testing.T) {
 	t.Helper()
 	t.Setenv("ADDR", "")
-	t.Setenv("API_TOKENS", testToken)
 	t.Setenv("API_DATABASE_URL", testDBURL)
+	t.Setenv("API_AUTH_DATABASE_URL", testAuthDB)
 	t.Setenv("API_ALLOWED_NET", "")
+	t.Setenv("DASHBOARD_ALLOWED_NET", "")
+	t.Setenv("TRUSTED_PROXY_NET", "")
+	t.Setenv("SESSION_IDLE_TIMEOUT", "")
+	t.Setenv("SESSION_MAX_AGE", "")
 	t.Setenv("API_CORS_ORIGINS", "")
 	t.Setenv("TLS_MODE", "")
 	t.Setenv("TLS_HOSTNAMES", "")
@@ -40,15 +45,18 @@ func TestLoadConfigDefaults(t *testing.T) {
 	if cfg.tlsMode != tlsModeOff {
 		t.Fatalf("tlsMode = %q, want off when TLS_MODE is unset", cfg.tlsMode)
 	}
-	if len(cfg.tokenDigests) != 1 || cfg.tokenDigests[0] != sha256.Sum256([]byte(testToken)) {
-		t.Fatal("token digest not stored")
+	if cfg.databaseURL != testDBURL || cfg.authDatabaseURL != testAuthDB {
+		t.Fatal("database URLs not stored")
 	}
-	if cfg.allowedNets != nil || len(cfg.corsOrigins) != 0 || cfg.tlsEnabled() {
+	if cfg.sessionIdle != 12*time.Hour || cfg.sessionMaxAge != 7*24*time.Hour {
+		t.Fatalf("session defaults = %s, %s", cfg.sessionIdle, cfg.sessionMaxAge)
+	}
+	if cfg.allowedNets != nil || cfg.dashboardNets != nil || cfg.trustedProxies != nil || len(cfg.corsOrigins) != 0 || cfg.tlsEnabled() {
 		t.Fatalf("unexpected optional settings: %+v", cfg)
 	}
 }
 
-func TestLoadConfigAcceptsMultipleTokensAndOptionalSettings(t *testing.T) {
+func TestLoadConfigAcceptsOptionalSettings(t *testing.T) {
 	setValidEnv(t)
 	dir := t.TempDir()
 	cert, key := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
@@ -58,8 +66,11 @@ func TestLoadConfigAcceptsMultipleTokensAndOptionalSettings(t *testing.T) {
 		}
 	}
 	t.Setenv("ADDR", "127.0.0.1:9000")
-	t.Setenv("API_TOKENS", " "+testToken+" , "+testToken2+" ")
 	t.Setenv("API_ALLOWED_NET", "10.20.0.0/16, 192.0.2.10/32,2001:db8::/32")
+	t.Setenv("DASHBOARD_ALLOWED_NET", "10.30.0.0/16")
+	t.Setenv("TRUSTED_PROXY_NET", "10.0.0.5/32, 10.0.0.6/32")
+	t.Setenv("SESSION_IDLE_TIMEOUT", "90m")
+	t.Setenv("SESSION_MAX_AGE", "30d")
 	t.Setenv("API_CORS_ORIGINS", "https://Viz.Example.edu, http://localhost:5173/")
 	t.Setenv("TLS_MODE", "Provided")
 	t.Setenv("TLS_HOSTNAMES", "AVSM.example.edu., 10.0.0.5")
@@ -70,7 +81,10 @@ func TestLoadConfigAcceptsMultipleTokensAndOptionalSettings(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadConfig: %v", err)
 	}
-	if cfg.addr != "127.0.0.1:9000" || len(cfg.tokenDigests) != 2 || len(cfg.allowedNets) != 3 || !cfg.tlsEnabled() {
+	if cfg.addr != "127.0.0.1:9000" || len(cfg.allowedNets) != 3 || len(cfg.dashboardNets) != 1 || len(cfg.trustedProxies) != 2 || !cfg.tlsEnabled() {
+		t.Fatalf("unexpected config: %+v", cfg)
+	}
+	if cfg.sessionIdle != 90*time.Minute || cfg.sessionMaxAge != 30*24*time.Hour {
 		t.Fatalf("unexpected config: %+v", cfg)
 	}
 	if cfg.tlsMode != tlsModeProvided || cfg.tlsCertFile != cert || cfg.tlsKeyFile != key ||
@@ -98,29 +112,26 @@ func TestTokenCharset(t *testing.T) {
 }
 
 func TestLoadConfigRejectsInvalidSettings(t *testing.T) {
-	short := strings.Repeat("a", 31)
 	tests := []struct {
 		name, key, value, want string
 	}{
-		{"missing token", "API_TOKENS", "", "API_TOKENS is required"},
-		{"example token", "API_TOKENS", exampleAPIToken, "must be changed from the .env.example value"},
-		{"example token in list", "API_TOKENS", testToken + "," + exampleAPIToken, "must be changed from the .env.example value"},
-		{"short token", "API_TOKENS", short, "entry 1 must be at least 32 characters"},
-		{"short second token", "API_TOKENS", testToken + "," + short, "entry 2 must be at least 32 characters"},
-		{"empty entry", "API_TOKENS", testToken + ",,", "entry 2 is empty"},
-		{"token with space", "API_TOKENS", strings.Repeat("a", 20) + " " + strings.Repeat("b", 20), "may only contain letters, digits"},
-		{"token non-ascii", "API_TOKENS", strings.Repeat("a", 32) + "é", "may only contain letters, digits"},
-		// Compose interpolates $ in .env, so the API would see a different token.
-		{"token with dollar", "API_TOKENS", strings.Repeat("a", 32) + "$HOME", "may only contain letters, digits"},
-		{"token with quote", "API_TOKENS", strings.Repeat("a", 32) + `"`, "may only contain letters, digits"},
-		{"token with hash", "API_TOKENS", strings.Repeat("a", 32) + "#x", "may only contain letters, digits"},
-		{"token with backslash", "API_TOKENS", strings.Repeat("a", 32) + `\x`, "may only contain letters, digits"},
 		{"missing database url", "API_DATABASE_URL", "", "API_DATABASE_URL is required"},
+		{"missing auth database url", "API_AUTH_DATABASE_URL", "", "API_AUTH_DATABASE_URL is required"},
+		{"example auth password", "API_AUTH_DATABASE_URL", "postgres://avsm_auth:" + exampleAuthDBPassword + "@postgres/metrics", "change API_AUTH_DB_PASSWORD"},
+		{"invalid auth database url", "API_AUTH_DATABASE_URL", "postgres://user:pw@host:notaport/db", "API_AUTH_DATABASE_URL must be a valid PostgreSQL connection string"},
 		{"invalid database url", "API_DATABASE_URL", "postgres://user:pw@host:notaport/db", "must be a valid PostgreSQL connection string"},
 		{"example reader password", "API_DATABASE_URL", "postgres://metrics_reader:" + exampleAPIDBPassword + "@postgres/metrics", "change API_DB_PASSWORD"},
 		{"example postgres password", "API_DATABASE_URL", "postgres://metrics_user:" + examplePostgresPassword + "@postgres/metrics", "change POSTGRES_PASSWORD"},
 		{"bad cidr", "API_ALLOWED_NET", "10.0.0.0/8,not-a-cidr", "entry 2 must be a CIDR"},
 		{"bare ip", "API_ALLOWED_NET", "10.0.0.5", "entry 1 must be a CIDR"},
+		{"bad dashboard cidr", "DASHBOARD_ALLOWED_NET", "10.0.0.0/33", "DASHBOARD_ALLOWED_NET entry 1 must be a CIDR"},
+		{"bad proxy cidr", "TRUSTED_PROXY_NET", "proxy.example.edu", "TRUSTED_PROXY_NET entry 1 must be a CIDR"},
+		{"idle timeout not a duration", "SESSION_IDLE_TIMEOUT", "12 hours", "SESSION_IDLE_TIMEOUT must be a duration"},
+		{"idle timeout too short", "SESSION_IDLE_TIMEOUT", "1m", "SESSION_IDLE_TIMEOUT must be between 5m and 30d"},
+		{"idle timeout longer than max age", "SESSION_IDLE_TIMEOUT", "8d", "must not be longer than SESSION_MAX_AGE"},
+		{"max age fractional days", "SESSION_MAX_AGE", "1.5d", "SESSION_MAX_AGE must be a duration"},
+		{"max age too long", "SESSION_MAX_AGE", "91d", "SESSION_MAX_AGE must be between 1h and 90d"},
+		{"max age negative", "SESSION_MAX_AGE", "-1h", "SESSION_MAX_AGE must be between 1h and 90d"},
 		{"wildcard origin", "API_CORS_ORIGINS", "*", "wildcards and null are not allowed"},
 		{"null origin", "API_CORS_ORIGINS", "null", "wildcards and null are not allowed"},
 		{"origin with path", "API_CORS_ORIGINS", "https://viz.example.edu/app", "no path"},
@@ -159,8 +170,8 @@ func TestLoadConfigRejectsInvalidSettings(t *testing.T) {
 func TestLoadConfigErrorsNeverContainSecrets(t *testing.T) {
 	secret := "SuperSecretValueThatMustNotLeak"
 	cases := map[string]string{
-		"API_TOKENS":       secret,
-		"API_DATABASE_URL": "postgres://metrics_reader:" + secret + "@host:badport/metrics",
+		"API_DATABASE_URL":      "postgres://metrics_reader:" + secret + "@host:badport/metrics",
+		"API_AUTH_DATABASE_URL": "postgres://avsm_auth:" + secret + "@host:badport/metrics",
 	}
 	for key, value := range cases {
 		setValidEnv(t)
@@ -183,17 +194,5 @@ func TestLoadConfigRejectsMissingTLSFiles(t *testing.T) {
 	t.Setenv("TLS_KEY_FILE", filepath.Join(dir, "missing-key.pem"))
 	if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), "must point to a readable file") {
 		t.Fatalf("err = %v, want readable file error", err)
-	}
-}
-
-func TestLoadConfigRejectsTooManyTokens(t *testing.T) {
-	setValidEnv(t)
-	tokens := make([]string, maxTokens+1)
-	for i := range tokens {
-		tokens[i] = testToken
-	}
-	t.Setenv("API_TOKENS", strings.Join(tokens, ","))
-	if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), "at most") {
-		t.Fatalf("err = %v, want too many tokens", err)
 	}
 }

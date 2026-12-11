@@ -7,11 +7,13 @@ package main
 //	API_TEST_DATABASE_URL=postgres://metrics_user:pw@127.0.0.1:5432/metrics?sslmode=disable go test ./...
 //
 // The ingest schema (../schema.sql, or API_TEST_SCHEMA_FILE) is applied
-// first. The tests provision metrics_reader, then prove what it can and cannot do.
+// first. The tests provision metrics_reader and avsm_auth, then prove what
+// each role can and cannot do.
 
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -69,11 +71,16 @@ func randomSuffix(t *testing.T, n int) string {
 
 func readerDSN(t *testing.T, adminDSN, password string) string {
 	t.Helper()
+	return roleDSN(t, adminDSN, readerRole, password)
+}
+
+func roleDSN(t *testing.T, adminDSN, role, password string) string {
+	t.Helper()
 	u, err := url.Parse(adminDSN)
 	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
 		t.Fatalf("API_TEST_DATABASE_URL must be a postgres:// URL")
 	}
-	u.User = url.UserPassword(readerRole, password)
+	u.User = url.UserPassword(role, password)
 	return u.String()
 }
 
@@ -131,24 +138,25 @@ VALUES ($1, $2, $3, $4, $5, gen_random_uuid(), $6, '192.0.2.44')`,
 	})
 
 	password := "It-" + randomSuffix(t, 16)
+	authPassword := "Auth-" + randomSuffix(t, 16)
 
 	t.Run("provision is idempotent and repairs invalid indexes", func(t *testing.T) {
-		first, err := provision(ctx, admin, password)
+		first, err := provision(ctx, admin, password, authPassword)
 		if err != nil {
 			t.Fatalf("first provision: %v", err)
 		}
-		second, err := provision(ctx, admin, password)
+		second, err := provision(ctx, admin, password, authPassword)
 		if err != nil {
 			t.Fatalf("second provision: %v", err)
 		}
-		if second.roleCreated || strings.Join(second.indexes, ",") != "idx_metric_events_activity_ts present,idx_metric_events_heartbeat_client_ts present" {
+		if second.roleCreated || second.authRoleCreated || strings.Join(second.indexes, ",") != "idx_metric_events_activity_ts present,idx_metric_events_heartbeat_client_ts present" {
 			t.Fatalf("second run summary = %s (first %s)", second, first)
 		}
 		// Simulate an interrupted CREATE INDEX CONCURRENTLY.
 		if _, err := admin.ExecContext(ctx, `UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'public.idx_metric_events_activity_ts'::regclass`); err != nil {
 			t.Fatalf("mark index invalid: %v", err)
 		}
-		third, err := provision(ctx, admin, password)
+		third, err := provision(ctx, admin, password, authPassword)
 		if err != nil {
 			t.Fatalf("repair provision: %v", err)
 		}
@@ -163,7 +171,7 @@ VALUES ($1, $2, $3, $4, $5, gen_random_uuid(), $6, '192.0.2.44')`,
 		if _, err := admin.ExecContext(ctx, `GRANT pg_read_all_data TO metrics_reader`); err != nil {
 			t.Fatalf("grant membership: %v", err)
 		}
-		fourth, err := provision(ctx, admin, password)
+		fourth, err := provision(ctx, admin, password, authPassword)
 		if err != nil || fourth.membershipsRevoked != 1 {
 			t.Fatalf("membership not revoked: %s %v", fourth, err)
 		}
@@ -230,6 +238,8 @@ VALUES ('x', 'x', now(), 'x', 'x', gen_random_uuid(), now(), '127.0.0.1')`,
 			`SELECT lo_from_bytea(0, '\x00'::bytea)`,
 			`SELECT lo_create(0)`,
 			`SET ROLE metrics_user`,
+			`SELECT username FROM avsm_auth.users LIMIT 1`,
+			`SELECT token_hash FROM avsm_auth.api_tokens LIMIT 1`,
 		}
 		for _, stmt := range denied {
 			_, err := conn.ExecContext(ctx, stmt)
@@ -310,7 +320,9 @@ VALUES ('x', 'x', now(), 'x', 'x', gen_random_uuid(), now(), '127.0.0.1')`,
 
 	t.Run("HTTP pagination walks every event exactly once", func(t *testing.T) {
 		cfg := testConfig()
-		srv := httptest.NewServer(newServer(cfg, newPGStore(reader)))
+		auth := newFakeAuthStore()
+		auth.addToken("pagination", testToken)
+		srv := httptest.NewServer(newServer(cfg, newPGStore(reader), auth))
 		defer srv.Close()
 
 		var want []string
@@ -386,6 +398,196 @@ WHERE clientname = ANY($1::text[]) AND action <> 'Heartbeat' ORDER BY event_time
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("info status %d", resp.StatusCode)
+		}
+	})
+
+	authDB, err := sql.Open("pgx", roleDSN(t, adminDSN, authRole, authPassword))
+	if err != nil {
+		t.Fatal(err)
+	}
+	configureAuthPool(authDB)
+	t.Cleanup(func() { _ = authDB.Close() })
+	userPrefix := "it" + randomSuffix(t, 4)
+	t.Cleanup(func() {
+		_, _ = admin.ExecContext(context.Background(), `DELETE FROM avsm_auth.users WHERE username LIKE $1`, userPrefix+"%")
+		_, _ = admin.ExecContext(context.Background(), `DELETE FROM avsm_auth.api_tokens WHERE name LIKE $1`, userPrefix+"%")
+	})
+
+	t.Run("avsm_auth reaches only its own schema", func(t *testing.T) {
+		res, err := runAuthSelfCheck(ctx, authDB)
+		if err != nil || res.User != authRole {
+			t.Fatalf("avsm_auth rejected: %+v %v", res, err)
+		}
+		if _, err := runAuthSelfCheck(ctx, admin); err == nil || !strings.Contains(err.Error(), "superuser") {
+			t.Fatalf("admin role accepted for sign-in data: %v", err)
+		}
+		if _, err := runAuthSelfCheck(ctx, reader); err == nil || !strings.Contains(err.Error(), "metric_events") {
+			t.Fatalf("metrics_reader accepted for sign-in data: %v", err)
+		}
+		denied := []string{
+			`SELECT clientname FROM metric_events LIMIT 1`,
+			`SELECT * FROM client_status LIMIT 1`,
+			`SELECT * FROM heartbeat_purge_status`,
+			`INSERT INTO metric_events (clientname, sort_key, event_timestamp, metric, action, event_id, received_at, source_ip)
+VALUES ('x', 'x', now(), 'x', 'x', gen_random_uuid(), now(), '127.0.0.1')`,
+			`CREATE TABLE avsm_auth.should_not_exist (id int)`,
+			`DROP TABLE avsm_auth.sessions`,
+			`ALTER TABLE avsm_auth.users ADD COLUMN x int`,
+			`CREATE TEMP TABLE should_not_exist (id int)`,
+			`SELECT lo_create(0)`,
+			`SET ROLE metrics_user`,
+		}
+		for _, stmt := range denied {
+			_, err := authDB.ExecContext(ctx, stmt)
+			if code := sqlState(err); code != "42501" {
+				t.Fatalf("%s\n=> SQLSTATE %q (%v), want 42501 insufficient_privilege", stmt, code, err)
+			}
+		}
+	})
+
+	t.Run("auth store keeps users, sessions and tokens", func(t *testing.T) {
+		st := newPGAuthStore(authDB)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		name := userPrefix + "alice"
+		hash, err := hashPassword("correct horse battery staple")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.CreateUser(ctx, name, hash); err != nil {
+			t.Fatalf("CreateUser: %v", err)
+		}
+		if err := st.CreateUser(ctx, name, hash); !errors.Is(err, errDuplicate) {
+			t.Fatalf("duplicate user: %v", err)
+		}
+		if err := st.CreateUser(ctx, "Upper", hash); err == nil {
+			t.Fatal("database accepted an un-normalized username")
+		}
+		user, found, err := st.UserByName(ctx, name)
+		if err != nil || !found || user.PasswordHash != hash || user.Disabled {
+			t.Fatalf("UserByName = %+v %v %v", user, found, err)
+		}
+
+		_, first, _ := newSessionID()
+		_, second, _ := newSessionID()
+		for _, d := range [][32]byte{first, second} {
+			if err := st.CreateSession(ctx, d, user.ID, now, now.Add(time.Hour)); err != nil {
+				t.Fatalf("CreateSession: %v", err)
+			}
+		}
+		if s, ok, err := st.UseSession(ctx, first, now.Add(time.Minute), now.Add(-time.Hour)); err != nil || !ok || s.Username != name {
+			t.Fatalf("UseSession = %+v %v %v", s, ok, err)
+		}
+		if _, ok, _ := st.UseSession(ctx, first, now.Add(2*time.Hour), now); ok {
+			t.Fatal("expired session accepted")
+		}
+		if _, ok, _ := st.UseSession(ctx, second, now.Add(2*time.Minute), now.Add(time.Minute)); ok {
+			t.Fatal("idle session accepted")
+		}
+		ended, err := st.SetPassword(ctx, user.ID, hash, &first)
+		if err != nil || ended != 1 {
+			t.Fatalf("SetPassword ended %d sessions, %v", ended, err)
+		}
+		found, ended, err = st.SetDisabled(ctx, name, true)
+		if err != nil || !found || ended != 1 {
+			t.Fatalf("SetDisabled = %v %d %v", found, ended, err)
+		}
+		if _, _, err := st.SetDisabled(ctx, name, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.RecordLogin(ctx, user.ID, now, ""); err != nil {
+			t.Fatal(err)
+		}
+		users, err := st.ListUsers(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		listed := false
+		for _, u := range users {
+			if u.Username == name {
+				listed = u.LastLoginAt.Valid && u.PasswordHash == "" && !u.Disabled
+			}
+		}
+		if !listed {
+			t.Fatalf("ListUsers = %+v", users)
+		}
+
+		token, digest, err := newAPIToken()
+		if err != nil {
+			t.Fatal(err)
+		}
+		tokenName := userPrefix + " Room scheduler"
+		if err := st.CreateToken(ctx, tokenName, digest); err != nil {
+			t.Fatalf("CreateToken: %v", err)
+		}
+		if err := st.CreateToken(ctx, strings.ToUpper(tokenName), sha256.Sum256([]byte("other"))); !errors.Is(err, errDuplicate) {
+			t.Fatalf("names must be unique regardless of case: %v", err)
+		}
+		info, ok, err := st.UseToken(ctx, sha256.Sum256([]byte(token)), now)
+		if err != nil || !ok || info.Name != tokenName || !info.LastUsedAt.Valid {
+			t.Fatalf("UseToken = %+v %v %v", info, ok, err)
+		}
+		if removed, err := st.RevokeToken(ctx, strings.ToLower(tokenName)); err != nil || !removed {
+			t.Fatalf("RevokeToken = %v %v", removed, err)
+		}
+		if _, ok, _ := st.UseToken(ctx, digest, now); ok {
+			t.Fatal("revoked token accepted")
+		}
+		if _, err := st.PurgeSessions(ctx, now.Add(2*time.Hour), now); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("HTTP sign-in with the database stores", func(t *testing.T) {
+		st := newPGAuthStore(authDB)
+		name := userPrefix + "bob"
+		hash, err := hashPassword("another long passphrase")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.CreateUser(ctx, name, hash); err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(newServer(testConfig(), newPGStore(reader), st))
+		defer srv.Close()
+
+		post := func(path, body, cookie string) *http.Response {
+			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+path, strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			if cookie != "" {
+				req.Header.Set("Cookie", cookie)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			return resp
+		}
+		resp := post("/auth/login", `{"username":"`+strings.ToUpper(name)+`","password":"another long passphrase"}`, "")
+		if resp.StatusCode != http.StatusOK || len(resp.Cookies()) != 1 {
+			t.Fatalf("login status %d cookies %v", resp.StatusCode, resp.Cookies())
+		}
+		cookie := sessionCookieName + "=" + resp.Cookies()[0].Value
+
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/v1/info", nil)
+		req.Header.Set("Cookie", cookie)
+		info, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info.Body.Close()
+		if info.StatusCode != http.StatusOK {
+			t.Fatalf("info with session: %d", info.StatusCode)
+		}
+		if resp := post("/auth/logout", `{}`, cookie); resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("logout status %d", resp.StatusCode)
+		}
+		var left int
+		if err := admin.QueryRowContext(ctx, `SELECT count(*) FROM avsm_auth.sessions s JOIN avsm_auth.users u ON u.id = s.user_id WHERE u.username = $1`, name).Scan(&left); err != nil || left != 0 {
+			t.Fatalf("sessions after logout = %d, %v", left, err)
+		}
+		if resp := post("/auth/login", `{"username":"`+name+`","password":"wrong password here"}`, ""); resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("wrong password status %d", resp.StatusCode)
 		}
 	})
 }

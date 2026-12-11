@@ -320,8 +320,7 @@ class AnalyticsApiClient {
       }
     }
     if (token.contains(',')) {
-      return 'Enter only one token, not the comma-separated list from the '
-          'server settings.';
+      return 'Enter only one token. Check that you copied only the token.';
     }
     if (token.length > maxTokenLength) {
       return 'The token is too long (at most $maxTokenLength characters). '

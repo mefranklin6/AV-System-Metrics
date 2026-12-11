@@ -5,25 +5,29 @@ The API server is an **optional, read-only** web service that lets the
 the room and device usage events stored by the self-hosted ingest service.
 
 - It is **off by default**. Turning it on or off never affects data collection.
-- It **only reads**. It cannot add, change, or delete data, and it never exposes
-  the IP addresses of your control processors.
+- It **only reads** event data. It cannot add, change, or delete events, and it
+  never exposes the IP addresses of your control processors.
+- **People sign in** with an account you create for them. **Apps use a named
+  API token** you create for each one and can revoke on its own.
 - It is a separate program (`avsm-api`) in its own container image
-  (`ghcr.io/mefranklin6/av-system-metrics/avsm-api`) with its own token
-  and its own database account.
+  (`ghcr.io/mefranklin6/av-system-metrics/avsm-api`) with its own database
+  accounts.
 
 The machine-readable API description is [`openapi.yaml`](openapi.yaml)
 (OpenAPI 3.1). A running server also serves it at `/openapi.yaml`, so you can
 load it into Swagger UI, Postman, Insomnia, or a client code generator.
 
 ```text
-Visualizer / your app ──HTTPS──> avsm-api ──(metrics_reader, read-only)──> PostgreSQL
-Control processors ──HTTP──> metrics-ingest ──(metrics_user)──────────────────────────────────────┘
+Visualizer / your app ──HTTPS──> avsm-api ──(metrics_reader, read-only)──────> PostgreSQL
+                                          ──(avsm_auth, users and tokens only)──┘
+Control processors ──HTTP──> metrics-ingest ──(metrics_user)────────────────────┘
 ```
 
 ## Contents
 
 - [Security model](#security-model)
 - [Enable the API](#enable-the-api)
+- [Users and API tokens](#users-and-api-tokens)
 - [Certificates](#certificates)
 - [Reverse proxy examples](#reverse-proxy-examples)
 - [Disable the API](#disable-the-api)
@@ -39,74 +43,76 @@ Control processors ──HTTP──> metrics-ingest ──(metrics_user)──�
 
 ## Security model
 
-The API is designed so that a stolen API token, or a bug in the API, still
-cannot change or destroy your data. Each layer works on its own:
+The API is designed so that a stolen API token or password, or a bug in the
+API, still cannot change or destroy your data. Each layer works on its own:
 
 | Layer | What it does |
 | --- | --- |
 | Disabled by default | `ENABLE_API=false` in `.env`. Nothing listens and the database login stays disabled until you opt in. |
-| Separate API token | `API_TOKENS` is different from the ingest `BEARER_TOKEN`, so a control processor token cannot read data and an API token cannot write data (the updater refuses an API token equal to `BEARER_TOKEN`). Tokens are 32 to 512 characters from `A-Z a-z 0-9 . _ ~ + / = -`, compared in constant time as SHA-256 digests, and never logged. Up to 64 comma-separated tokens are allowed for rotation or per-person access. |
-| Separate database role | The API connects as `metrics_reader`, never as the database owner. The one-shot `api-db-provision` container creates it with `NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`, a connection limit of 10, and no role memberships. Its password (`API_DB_PASSWORD`) is set by PostgreSQL's own `format('%L')` quoting, with statement logging disabled for that transaction. |
+| Named API tokens | Each app gets its own token from `avsm-api token create`, separate from the ingest `BEARER_TOKEN`: a control processor token cannot read data and an API token cannot write data. Tokens are random (`avsm_` plus 43 characters), shown once, and stored only as SHA-256 digests. Revoking one stops that app within 30 seconds and leaves the others working. Tokens are never logged. |
+| Dashboard accounts | People sign in with a username and password you create with `avsm-api user add`. Passwords are at least 12 characters and stored only as argon2id hashes. A session is a random cookie (`__Host-avsm_session`: `Secure`, `HttpOnly`, `SameSite=Strict`) stored only as a SHA-256 digest; it ends after `SESSION_IDLE_TIMEOUT` without use, `SESSION_MAX_AGE` after sign-in, at sign-out, or within 30 seconds of the user being disabled. Sign-in accepts only same-origin `POST` requests with a JSON body. |
+| Separate database roles | The API reads events as `metrics_reader`, never as the database owner. Users, sessions, and token digests live in the `avsm_auth` schema, reached through the `avsm_auth` role, which cannot read events. The one-shot `api-db-provision` container creates both roles with `NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`, a connection limit of 10, and no role memberships. Their passwords (`API_DB_PASSWORD`, `API_AUTH_DB_PASSWORD`) are set by PostgreSQL's own `format('%L')` quoting, with statement logging disabled for that transaction. |
 | Column-level grants | `metrics_reader` may `SELECT` only `id, clientname, event_timestamp, metric, action, event_id, received_at` from `metric_events`, plus `heartbeat_purge_status`. It cannot read `source_ip` or `sort_key`, and holds no `INSERT`, `UPDATE`, `DELETE`, or `TRUNCATE` privilege. It cannot create tables or schemas, temporary tables, or large objects: provisioning revokes PostgreSQL's default `TEMPORARY` database privilege and `EXECUTE` on `lo_create`, `lo_creat`, `lo_from_bytea`, and `lo_put` from `PUBLIC` (only the database owner, a superuser, keeps them). |
 | Read-only by default | The role's sessions default to `default_transaction_read_only = on` with `statement_timeout = 30s`, `idle_in_transaction_session_timeout = 60s`, and `lock_timeout = 5s`. These are defaults a session could change, so the grants above are what actually prevent writes. Every API query also runs in an explicit `READ ONLY` transaction, fully parameterized, with a 20-second request deadline and at most 5 database connections. |
-| Startup self-check | Before listening, the API checks its own database session. It **refuses to start** if the session is not read-only by default, if the role is a superuser or can create roles/databases, bypass row-level security, replicate, or `SET ROLE` to another role, if it holds any table- or column-level `INSERT` or `UPDATE` privilege or `DELETE`/`TRUNCATE` on the tables it reads, if it can create objects in `public`, schemas or temporary tables in the database, or large objects, or if it can read `source_ip` or `sort_key`. There is no override. |
-| Network allow-list | `API_ALLOWED_NET` limits which client IP addresses may use the API (CIDR list). `X-Forwarded-For` is ignored on purpose, so behind a reverse proxy the API sees the proxy (see [Reverse proxy examples](#reverse-proxy-examples)). |
-| Rate limiting | Requests with a valid token: about 10 per second (bursts of 40) and at most 3 at a time, per token and client address. Requests without a valid token: about 10 per second per client address, and ten failed sign-ins within 5 minutes block further failing attempts from that address for 15 minutes. A valid token is never blocked by that lockout, so wrong tokens sent through a shared reverse proxy cannot lock out everyone else. |
-| Browser hardening | No CORS by default; only exact origins listed in `API_CORS_ORIGINS` are allowed (never `*`). Every response the API writes carries `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, and `X-Frame-Options: DENY`. Only `GET`, `HEAD`, and `OPTIONS` are accepted. |
+| Startup self-check | Before listening, the API checks both database sessions. It **refuses to start** if the `metrics_reader` session is not read-only by default, if the role is a superuser or can create roles/databases, bypass row-level security, replicate, or `SET ROLE` to another role, if it holds any table- or column-level `INSERT` or `UPDATE` privilege or `DELETE`/`TRUNCATE` on the tables it reads, if it can create objects in `public`, schemas or temporary tables in the database, or large objects, or if it can read `source_ip` or `sort_key`. It also refuses if the `avsm_auth` role has any of those attributes or any privilege on `metric_events` or `client_status`. There is no override. |
+| Network allow-lists | `API_ALLOWED_NET` limits which client IP addresses may use API tokens, and `DASHBOARD_ALLOWED_NET` which may sign in (CIDR lists; when empty, sign-in follows `API_ALLOWED_NET`). `X-Forwarded-For` is used only from the reverse proxies listed in `TRUSTED_PROXY_NET` (see [Reverse proxy examples](#reverse-proxy-examples)). |
+| Rate limiting | Requests with a valid token or session: about 10 per second (bursts of 40) and at most 3 at a time, per token or user and client address. Requests without valid credentials and sign-in attempts: about 10 per second per client address. Ten failed sign-ins or tokens within 5 minutes block further failing attempts from that address for 15 minutes, and 5 failed sign-ins for one username within 15 minutes block that username for 15 minutes. Valid credentials are never blocked by the address lockout, so wrong tokens sent through a shared reverse proxy cannot lock out everyone else. |
+| Browser hardening | No CORS by default; only exact origins listed in `API_CORS_ORIGINS` are allowed (never `*`), and never for sign-in. Every response the API writes carries `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, and `X-Frame-Options: DENY`. Data endpoints accept only `GET`, `HEAD`, and `OPTIONS`; only the sign-in endpoints accept `POST`. |
 | Encryption in transit | The API serves HTTPS itself (TLS 1.2 or newer, HTTP/2), with a generated test certificate (`TLS_MODE=self-signed`, the default) or your campus CA's certificate (`provided`). The generated certificate authority can only sign the names in `TLS_HOSTNAMES`. `Strict-Transport-Security` is sent only with a provided certificate. `TLS_MODE=off` serves plain HTTP for a TLS reverse proxy; use it only on a trusted network, because the token travels in every request. See [Certificates](#certificates). |
-| Disabling revokes access | Setting `ENABLE_API=false` and restarting runs `api-db-disable`, which sets `metrics_reader` to `NOLOGIN` and ends its open sessions. |
-| No secrets in output | Error responses never repeat request values or database errors. Logs never contain tokens or passwords. |
+| Disabling revokes access | Setting `ENABLE_API=false` and restarting runs `api-db-disable`, which sets `metrics_reader` and `avsm_auth` to `NOLOGIN` and ends their open sessions. |
+| No secrets in output | Error responses never repeat request values or database errors. Logs never contain tokens, passwords, or session cookies. |
 
 Requests are checked in this order:
 
-1. Client address allow-list (`/health` is exempt).
-2. HTTP method. Anything other than `GET` or `HEAD` on an `/api/` path, and
+1. Client address allow-list (`/health` is exempt): `API_ALLOWED_NET` for
+   requests with a token, `DASHBOARD_ALLOWED_NET` for sign-in and session
+   cookies, either for everything else.
+2. Sign-in requests (`/auth/`) go to [Users and API tokens](#users-and-api-tokens).
+3. HTTP method. Anything other than `GET` or `HEAD` on an `/api/` path, and
    every request to `/health`, `/openapi.yaml`, a path outside `/api/`, or a
    CORS preflight, is charged to the client address's rate limit and answered
    without authentication.
-3. Authentication of `GET`/`HEAD` requests to `/api/` paths.
-   - Missing, malformed, or wrong token: the failed-sign-in lockout, then the
-     client address's rate limit, then `401` or `403`.
-   - Valid token: the rate limit for that token and address, `404` for an
-     unknown `/api/` path, then the cap of 3 requests in progress.
-4. Query parameters, and only then the database query.
+4. Authentication of `GET`/`HEAD` requests to `/api/` paths, by the
+   `Authorization: Bearer` token or, without one, the session cookie.
+   - Missing, malformed, or wrong credentials: the failed-sign-in lockout,
+     then the client address's rate limit, then `401` or `403`.
+   - Valid credentials: the rate limit for that token or user and address,
+     `404` for an unknown `/api/` path, then the cap of 3 requests in
+     progress.
+5. Query parameters, and only then the database query.
 
 ## Enable the API
 
 These steps assume the self-hosted stack from [`../README.md`](../README.md) is
 already running.
 
-1. **Create two long random secrets** on the server.
+1. **Create two database passwords** on the server.
 
    ```bash
-   openssl rand -hex 32   # use as API_TOKENS (64 characters)
    openssl rand -hex 24   # use as API_DB_PASSWORD (48 characters)
+   openssl rand -hex 24   # use as API_AUTH_DB_PASSWORD
    ```
 
-   On Windows (PowerShell 7+):
+   On Windows (PowerShell 7+), run this twice:
 
    ```powershell
-   [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLower()
    [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(24)).ToLower()
    ```
 
-   `API_DB_PASSWORD` must be 16 to 128 characters of letters, digits,
-   `.`, `_`, `~`, or `-` (it is placed inside a database URL) and must differ
-   from `POSTGRES_PASSWORD`. Each `API_TOKENS` must be 32 to 512
-   characters of letters, digits, `.`, `_`, `~`, `+`, `/`, `=`, or `-`, and
-   must differ from `BEARER_TOKEN`. Other characters, such as `$`, quotes, or
-   `#`, are refused because Docker Compose would change them when it reads
-   `.env`.
+   Each must be 16 to 128 characters of letters, digits, `.`, `_`, `~`, or
+   `-` (it is placed inside a database URL), and all three database
+   passwords (these two and `POSTGRES_PASSWORD`) must differ.
 
 2. **Edit `.env`** in your install directory:
 
    ```dotenv
    ENABLE_API=true
-   API_TOKENS=<first secret>
-   API_DB_PASSWORD=<second secret>
+   API_DB_PASSWORD=<first password>
+   API_AUTH_DB_PASSWORD=<second password>
    API_HOST=0.0.0.0        # 127.0.0.1 for a reverse proxy on the same host
    API_PORT=8443
    API_ALLOWED_NET=        # e.g. 10.50.0.0/16 (see below)
+   DASHBOARD_ALLOWED_NET=  # e.g. 10.60.0.0/16; empty uses API_ALLOWED_NET
    API_CORS_ORIGINS=       # e.g. https://viz.example.edu for the web Visualizer
    TLS_MODE=self-signed    # or provided, or off (see Certificates)
    TLS_HOSTNAMES=avsm.example.edu,10.20.0.15
@@ -150,18 +156,83 @@ already running.
    ```
 
    The provisioning log ends with `api provisioning complete`, and the API
-   log shows `passed the read-only self-check` and, with a self-signed
-   certificate, the certificate authority's SHA-256 fingerprint. The last
-   command prints `{"ok":true}`. With a provided certificate, skip the
-   download and leave out `--cacert`.
+   log shows `passed the read-only self-check`, `passed the sign-in data
+   self-check` and, with a self-signed certificate, the certificate
+   authority's SHA-256 fingerprint. The last command prints `{"ok":true}`.
+   With a provided certificate, skip the download and leave out `--cacert`.
 
-5. **Install the certificate authority** on every device that will use the
+5. **Create accounts and tokens.** Add a user for each person and a token for
+   each app (see [Users and API tokens](#users-and-api-tokens)):
+
+   ```bash
+   docker compose exec avsm-api /app/avsm-api user add alice
+   docker compose exec avsm-api /app/avsm-api token create --name "Metrics Visualizer"
+   ```
+
+6. **Install the certificate authority** on every device that will use the
    API (self-signed mode only). See [Certificates](#certificates).
 
-6. **Open the firewall** for trusted admin and reporting workstations to the
+7. **Open the firewall** for trusted admin and reporting workstations to the
    API port only. Control processors never need access to it. To publish
    the API through a reverse proxy instead, see
    [Reverse proxy examples](#reverse-proxy-examples).
+
+## Users and API tokens
+
+Manage people and apps with the `avsm-api` command inside the running API
+container. It connects as `avsm_auth`, so it needs no extra passwords.
+
+| Command | What it does |
+| --- | --- |
+| `user add <username>` | Adds a dashboard user and prompts twice for their password. |
+| `user passwd <username>` | Sets a new password and signs the user out everywhere. |
+| `user disable <username>` | Blocks sign-in and ends the user's sessions. |
+| `user enable <username>` | Allows sign-in again. |
+| `user list` | Lists users, whether they are enabled, and when they last signed in. |
+| `token create --name "<app>"` | Creates an API token and prints it once. |
+| `token revoke "<app>"` | Deletes the token. |
+| `token list` | Lists token names, when they were created, and when they were last used. |
+
+Run each one with `docker compose exec avsm-api /app/avsm-api <command>`,
+for example:
+
+```bash
+docker compose exec avsm-api /app/avsm-api user add alice
+docker compose exec avsm-api /app/avsm-api token create --name "Room scheduler"
+```
+
+- **Usernames** are 1 to 64 characters from `a-z 0-9 . _ - @` and are not
+  case-sensitive (`Alice` signs in as `alice`).
+- **Passwords** must be at least 12 characters (at most 256) and not the
+  username. A passphrase of several words works well. To set one from a
+  script, pipe it in with `--password-stdin` and run `docker compose exec -T`.
+- **Tokens** are printed once and stored only as a hash: copy it to the app
+  straight away. Give each app or person its own token, so you can revoke
+  one without touching the others. Names are unique, not case-sensitive.
+- **Changes take effect within 30 seconds** on a running server: a revoked
+  token, a disabled user, or a password set with `user passwd` (which ends
+  the user's sessions).
+
+Sign-in is for the Monitoring Dashboard and the Metrics Visualizer, which use
+these endpoints for you:
+
+| Method and path | Body | Result |
+| --- | --- | --- |
+| `POST /auth/login` | `{"username": "...", "password": "..."}` | `200` with the session cookie and `{"username", "expires_at", "idle_timeout_seconds"}`, or `401 invalid_credentials` |
+| `GET /auth/session` | none | `200` with the same fields while signed in, otherwise `401` |
+| `POST /auth/logout` | `{}` | `204`; ends the session and clears the cookie |
+| `POST /auth/password` | `{"current_password": "...", "new_password": "..."}` | `204`; ends the user's other sessions. `403 invalid_credentials` for a wrong current password |
+
+- A session ends after `SESSION_IDLE_TIMEOUT` (default `12h`) without a
+  request, `SESSION_MAX_AGE` (default `7d`) after sign-in, at sign-out, or
+  when the user is disabled.
+- Sign-in needs HTTPS: browsers keep the `Secure` session cookie only from
+  an `https://` address. Use `TLS_MODE=self-signed` or `provided`, or a
+  reverse proxy that serves HTTPS.
+- `POST` requests must send `Content-Type: application/json`, and browsers
+  must send them from a page served by this server.
+- A wrong username, a wrong password, and a disabled account all get the same
+  `401 invalid_credentials` answer.
 
 ## Certificates
 
@@ -242,21 +313,25 @@ server. See [Reverse proxy examples](#reverse-proxy-examples).
 
 ## Reverse proxy examples
 
-> `API_ALLOWED_NET` matches the address the API sees, and
-> `X-Forwarded-For` is ignored. Behind a reverse proxy every request comes from
-> the proxy, so do the per-user address filtering, rate limiting, and failed
-> sign-in limiting at the proxy too.
+> List the proxy in `TRUSTED_PROXY_NET`. The API then takes the client
+> address from `X-Forwarded-For`, so `API_ALLOWED_NET`,
+> `DASHBOARD_ALLOWED_NET`, rate limits, and the failed sign-in lockout apply
+> to the real client. Without it every request seems to come from the proxy:
+> one wrong token locks out everyone behind it.
 >
-> - A proxy on **another host** appears with its own address: list it, for
->   example `API_ALLOWED_NET=10.20.0.15/32`.
+> - The API reads `X-Forwarded-For` from right to left and uses the first
+>   address that is not in `TRUSTED_PROXY_NET`. Configure the proxy to
+>   append the client address, not to pass along what the client sent.
+> - A proxy on **another host** appears with its own address, for example
+>   `TRUSTED_PROXY_NET=10.20.0.15/32`.
 > - A proxy on **the same host** that connects to `127.0.0.1:8443` does not
 >   appear as `127.0.0.1`: Docker forwards the connection from the gateway of
->   the API's network, an address such as `172.19.0.1`. Listing `127.0.0.1/32`
->   blocks every request. List the gateway of each of the API's networks with
+>   the API's network, an address such as `172.19.0.1`. List the gateway of
+>   each of the API's networks with
 >   `docker inspect --format '{{range $name, $net := .NetworkSettings.Networks}}{{println $name $net.Gateway}}{{end}}' "$(docker compose ps -q avsm-api)"`
->   and use the gateway of the network whose name ends in `_api_net` (as `/32`), or read
->   it from the API log line `rejected request from address outside
->   API_ALLOWED_NET: <address>`. The gateway can change if the network is
+>   and use the gateway of the network whose name ends in `_api_net` (as
+>   `/32`), or read it from the API log line `rejected request from address
+>   outside ...: <address>`. The gateway can change if the network is
 >   recreated, so the firewall and `API_HOST=127.0.0.1` remain the main
 >   protection.
 >
@@ -271,28 +346,30 @@ tests, so check the result with the `curl` commands at the end.
 
 Whatever proxy you use:
 
-- **Keep the token out of logs.** The token travels in the `Authorization`
-  header. Default access-log formats of nginx, Caddy, and IIS do not record
-  it; do not add that header to a custom log format, and do not log request
-  headers in a debugging mode on a production proxy. Query strings (room and
-  input names) are logged, which is normally acceptable.
+- **Keep tokens and cookies out of logs.** Tokens travel in the
+  `Authorization` header and sessions in the `Cookie` header. Default
+  access-log formats of nginx, Caddy, and IIS record neither; do not add them
+  to a custom log format, and do not log request headers in a debugging mode
+  on a production proxy. Query strings (room and input names) are logged,
+  which is normally acceptable.
 - **Do not cache API responses.** Every response carries
   `Cache-Control: no-store`. Do not enable `proxy_cache`, Caddy cache
   plugins, or IIS output caching for the API.
-- **Pass long query strings** (at least 8 KiB) and leave the `Authorization`
-  header untouched. Apps that filter by many rooms send long URLs: the
+- **Pass long query strings** (at least 8 KiB) and leave the `Authorization`,
+  `Cookie`, `Origin`, and `Host` headers untouched. Apps that filter by many rooms send long URLs: the
   Metrics Visualizer keeps each query string under about 6 KiB. nginx's
   default (an 8 KiB request line) is enough. IIS request filtering allows
   only 2,048 bytes of query string by default and answers longer ones with
   `404.15`, which apps cannot tell apart from a missing page; raise
   `maxQueryString` to `8192` for the API's site.
-- **Do the per-user limits at the proxy.** The API sees every request coming
-  from the proxy (see the note on `API_ALLOWED_NET` above), so address
-  filtering and request rate limiting by client belong at the proxy.
-- **Path prefix.** Serving the API under a path such as
-  `https://avsm.example.edu/analytics/` works: strip the prefix at the proxy,
-  and give apps the address with the prefix (the Metrics Visualizer accepts
-  `https://avsm.example.edu/analytics`).
+- **Pass the client address.** Set `X-Forwarded-For` at the proxy (the
+  examples below do) and list the proxy in `TRUSTED_PROXY_NET`.
+- **Sign-in needs its own host name.** The session cookie is always for the
+  whole host (`Path=/`), so serve sign-in on a host name of its own, such as
+  `https://avsm.example.edu/`, with no path prefix. Apps that use only API
+  tokens may use a prefix such as `https://avsm.example.edu/analytics/`:
+  strip it at the proxy, and give apps the address with the prefix (the
+  Metrics Visualizer accepts `https://avsm.example.edu/analytics`).
 - **Web Visualizer.** If the web build of the Metrics Visualizer calls the
   API, list its origin in `API_CORS_ORIGINS`. The API answers CORS
   itself, so the proxy must pass `OPTIONS` requests and the `Origin` header
@@ -324,11 +401,15 @@ server {
 
         proxy_pass http://127.0.0.1:8443;
         proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_http_version 1.1;
         proxy_read_timeout 60s;
     }
 }
 ```
+
+`proxy_set_header X-Forwarded-For $remote_addr` replaces anything the client
+sent, so the API sees exactly one address.
 
 To serve the API under `/analytics/` instead, use this location (the
 trailing `/` on `proxy_pass` strips the prefix):
@@ -338,6 +419,7 @@ trailing `/` on `proxy_pass` strips the prefix):
         limit_req zone=avsm_api burst=20 nodelay;
         proxy_pass http://127.0.0.1:8443/;
         proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_http_version 1.1;
         proxy_read_timeout 60s;
     }
@@ -364,13 +446,14 @@ avsm.example.edu {
 }
 ```
 
-Caddy redacts the `Authorization` header in its access logs unless the
-`log_credentials` global option is turned on; leave it off.
+Caddy sets `X-Forwarded-For` itself. It redacts the `Authorization` and
+`Cookie` headers in its access logs unless the `log_credentials` global
+option is turned on; leave it off.
 
 ### IIS (Application Request Routing)
 
 IIS normally runs on a separate Windows server. Set `API_HOST=0.0.0.0` on
-the metrics server, set `API_ALLOWED_NET` to the IIS server's address (for
+the metrics server, set `TRUSTED_PROXY_NET` to the IIS server's address (for
 example `10.20.0.15/32`), and allow only that address to port 8443 in the
 firewall. For the hop from IIS to the API, either:
 
@@ -383,8 +466,14 @@ firewall. For the hop from IIS to the API, either:
 
 1. Install the **URL Rewrite** and **Application Request Routing** modules.
 2. In IIS Manager, select the server, open **Application Request Routing
-   Cache > Server Proxy Settings**, and tick **Enable proxy**. Leave disk
-   caching off for the API.
+   Cache > Server Proxy Settings**, tick **Enable proxy** and **Preserve
+   client IP in the following header** (`X-Forwarded-For`), and leave disk
+   caching off for the API. Then keep the original host name, which the
+   sign-in check compares with the browser's `Origin`:
+
+   ```bat
+   %windir%\system32\inetsrv\appcmd.exe set config -section:system.webServer/proxy -preserveHostHeader:true /commit:apphost
+   ```
 3. Create an HTTPS site for `avsm.example.edu` with your certificate, and put
    this `web.config` in its root (replace `metrics.example.edu` with the
    metrics server's name):
@@ -413,9 +502,9 @@ firewall. For the hop from IIS to the API, either:
    For a prefix, create an application (for example `/analytics`) and put
    the same `web.config` in it; the rule then sees the path without the
    prefix.
-4. Use **Dynamic IP Restrictions** for per-address rate limits and **IP
-   Address and Domain Restrictions** to limit who can connect. Do not add
-   `Authorization` as a custom field in IIS logging.
+4. Optionally use **Dynamic IP Restrictions** and **IP Address and Domain
+   Restrictions** in IIS as well. Do not add `Authorization` or `Cookie` as a
+   custom field in IIS logging.
 
 ### Check the proxy
 
@@ -430,19 +519,26 @@ The first prints `{"ok":true}` and the second the server
 information. A `401` or `403` on the second means the token is wrong; a
 `404.15` (IIS) or `414` means the proxy refuses long query strings; a network
 error from the web Visualizer usually means its origin is missing from
-`API_CORS_ORIGINS`.
+`API_CORS_ORIGINS`. If sign-in answers `403` with "must come from a page
+served by this server", the proxy changed the `Host` header. If the API log shows the proxy's address
+in `rejected request` lines, check `TRUSTED_PROXY_NET`.
 
-### Rotating the token
+### Rotating a token
 
-`API_TOKENS` accepts a comma-separated list. Add the new token next to
-the old one, run `docker compose up -d --remove-orphans`, move your apps to the
-new token, then remove the old one and apply again. You can also give each
-person or app its own token and remove it when they leave.
+Create a new token for the app, move the app to it, then revoke the old one:
 
-### Rotating the database password
+```bash
+docker compose exec avsm-api /app/avsm-api token create --name "Room scheduler 2027"
+docker compose exec avsm-api /app/avsm-api token revoke "Room scheduler"
+```
 
-Change `API_DB_PASSWORD` and run `docker compose up -d --remove-orphans`.
-The provisioning container sets the new password before the API restarts.
+No restart is needed. Use `token list` to see when each token was last used.
+
+### Rotating the database passwords
+
+Change `API_DB_PASSWORD` or `API_AUTH_DB_PASSWORD` and run
+`docker compose up -d --remove-orphans`. The provisioning container sets the
+new passwords before the API restarts. Users, sessions, and tokens are kept.
 
 ## Disable the API
 
@@ -455,9 +551,9 @@ docker compose up -d --remove-orphans
 ```
 
 The API container is removed, and the one-shot `api-db-disable`
-container sets `metrics_reader` to `NOLOGIN` and ends its open database
-sessions. Data collection is unaffected. Turning the feature back on
-re-enables the login.
+container sets `metrics_reader` and `avsm_auth` to `NOLOGIN` and ends their
+open database sessions. Data collection is unaffected. Users and tokens stay
+in the database, and turning the feature back on re-enables the logins.
 
 - Do not disable the API while `api-db-provision` is still running
   (`docker compose ps api-db-provision`). Stopping it in the middle of an
@@ -474,9 +570,11 @@ re-enables the login.
 ## Configuration reference
 
 With the bundled Compose files you only edit `.env`. The overlay passes
-`API_TOKENS`, `API_ALLOWED_NET`, `API_CORS_ORIGINS`, `TLS_MODE`, and
+`API_ALLOWED_NET`, `DASHBOARD_ALLOWED_NET`, `TRUSTED_PROXY_NET`,
+`API_CORS_ORIGINS`, `SESSION_IDLE_TIMEOUT`, `SESSION_MAX_AGE`, `TLS_MODE`, and
 `TLS_HOSTNAMES` from `.env`, builds `API_DATABASE_URL` from
-`API_DB_PASSWORD`, and sets `ADDR=:8443`. It keeps generated certificates in
+`API_DB_PASSWORD` and `API_AUTH_DATABASE_URL` from `API_AUTH_DB_PASSWORD`,
+and sets `ADDR=:8443`. It keeps generated certificates in
 the `api_tls` volume and mounts the install directory's `tls/` folder at
 `/tls` for a provided certificate.
 
@@ -486,6 +584,7 @@ the `api_tls` volume and mounts the install directory's `tls/` folder at
 | --- | --- | --- |
 | `ENABLE_API` | `false` | `true` selects `docker-compose.api-true.yml`; `false` selects `docker-compose.api-false.yml`, which runs `api-db-disable`. |
 | `API_DB_PASSWORD` | none | Password of `metrics_reader`; required when enabled (rules in [Enable the API](#enable-the-api)). |
+| `API_AUTH_DB_PASSWORD` | none | Password of `avsm_auth`; required when enabled (same rules). |
 | `API_HOST`, `API_PORT` | `127.0.0.1`, `8443` | Host address and port where Docker publishes the API. `127.0.0.1` allows connections from this server only. |
 | `TLS_MODE` | `self-signed` | `self-signed`, `provided` (`tls/tls.crt` and `tls/tls.key`), or `off`. See [Certificates](#certificates). |
 | `TLS_HOSTNAMES` | none | Host names and IP addresses clients use, separated by commas (at most 32). Required for `self-signed`; with `provided` the certificate must cover them. |
@@ -499,13 +598,17 @@ The full list below is for people who run the binary or image directly.
 
 | Variable | Required | Description |
 | --- | --- | --- |
-| `API_TOKENS` | yes | One token, or up to 64 separated by commas. Each 32 to 512 characters from `A-Z a-z 0-9 . _ ~ + / = -` (for example `openssl rand -hex 32`). |
 | `API_DATABASE_URL` | yes | PostgreSQL URL for `metrics_reader`, e.g. `postgres://metrics_reader:<pw>@postgres:5432/metrics?sslmode=disable&connect_timeout=5`. |
+| `API_AUTH_DATABASE_URL` | yes | PostgreSQL URL for `avsm_auth`, used for users, sessions, and tokens. Also used by the `user` and `token` commands. |
 | `ADDR` | no | Listen address. Default `:8443`. |
 | `TLS_MODE` | no | `self-signed`, `provided`, or `off`. Default `off` for direct runs (the Compose files default to `self-signed`). |
 | `TLS_HOSTNAMES` | for `self-signed` | Comma-separated host names and IP addresses for the certificate. No wildcards. |
 | `TLS_DIR` | no | `self-signed` only: writable directory for the generated CA and certificate. Default `/var/lib/avsm-api/tls`. |
-| `API_ALLOWED_NET` | no | Comma-separated CIDR allow-list (at most 256 entries), e.g. `10.20.0.0/16,192.0.2.10/32`. Empty allows any address that can reach the port. |
+| `API_ALLOWED_NET` | no | Comma-separated CIDR allow-list (at most 256 entries) for requests with an API token, e.g. `10.20.0.0/16,192.0.2.10/32`. Empty allows any address that can reach the port. |
+| `DASHBOARD_ALLOWED_NET` | no | CIDR allow-list for sign-in and session cookies, in the same format. Empty uses `API_ALLOWED_NET`. |
+| `TRUSTED_PROXY_NET` | no | CIDR list of reverse proxies whose `X-Forwarded-For` header is used. Empty ignores the header. |
+| `SESSION_IDLE_TIMEOUT` | no | Sign-in session ends after this long without a request: `5m` to `30d`, written as minutes, hours, or days (`30m`, `12h`, `7d`). Default `12h`. |
+| `SESSION_MAX_AGE` | no | Sign-in session ends this long after sign-in, at least the idle timeout: `1h` to `90d`. Default `7d`. |
 | `API_CORS_ORIGINS` | no | Comma-separated exact origins (at most 32) allowed to call the API from a browser, e.g. `https://viz.example.edu`. Required for the web build of the Metrics Visualizer. Empty disables CORS. Wildcards and `null` are rejected. |
 | `TLS_CERT_FILE`, `TLS_KEY_FILE` | no | `provided` only: PEM certificate chain and private key readable by the API. Default `/tls/tls.crt` and `/tls/tls.key`. Refused in the other modes. |
 | `GOMEMLIMIT` | no | Go heap limit. When unset, the API sets it to 80% of the container's memory limit. |
@@ -517,11 +620,14 @@ The full list below is for people who run the binary or image directly.
 | --- | --- | --- |
 | `PROVISION_DATABASE_URL` | yes | Admin (database owner) URL, e.g. `postgres://metrics_user:<POSTGRES_PASSWORD>@postgres:5432/metrics?sslmode=disable`. |
 | `API_DB_PASSWORD` | yes | Password to set for `metrics_reader` (rules above). |
+| `API_AUTH_DB_PASSWORD` | yes | Password to set for `avsm_auth` (rules above). |
 | `API_PROVISION_TIMEOUT` | no | Upper bound for the role changes and index builds. Default `15m`. In `.env`, use whole hours, minutes, or seconds (such as `15m` or `1h30m`); the updater waits this long plus three minutes. |
 
-Provisioning is idempotent: every run re-applies the role attributes, password,
-session defaults, and grants, removes any role memberships, and creates (or
-repairs) the indexes. It also revokes PostgreSQL defaults from `PUBLIC` in the
+Provisioning is idempotent: every run re-applies the role attributes,
+passwords, session defaults, and grants of both roles, removes any role
+memberships, creates the `avsm_auth` schema and its tables if they are
+missing, and creates (or repairs) the indexes. Users, sessions, and tokens
+are kept. It also revokes PostgreSQL defaults from `PUBLIC` in the
 `metrics` database: `TEMPORARY` (creating temporary tables), `EXECUTE` on the
 large-object creation functions (`lo_create`, `lo_creat`, `lo_from_bytea`,
 `lo_put`), and `CREATE` on schema `public` (already the default since
@@ -531,8 +637,9 @@ if it needs them.
 
 ## Using the API
 
-All examples below read the token from an environment variable so it does not
-end up in your shell history:
+All examples below use an API token (see
+[Users and API tokens](#users-and-api-tokens)) and read it from an
+environment variable so it does not end up in your shell history:
 
 ```bash
 export AVSM_API_TOKEN='<token>'
@@ -554,7 +661,9 @@ session before calling an HTTPS address.
 
 ### Conventions
 
-- Authentication: `Authorization: Bearer <token>` on every `/api/v1` request.
+- Authentication: `Authorization: Bearer <token>` on every `/api/v1`
+  request. Browser apps served by this server may use the sign-in session
+  cookie instead.
 - Responses are JSON (`application/json; charset=utf-8`).
 - Timestamps in responses are UTC with six fractional digits:
   `2026-11-11T00:22:09.709041Z`.
@@ -826,11 +935,14 @@ Every error response is an RFC 9457 problem document
 
 | HTTP | `code` | Meaning and fix |
 | --- | --- | --- |
-| 400 | `bad_request` | A parameter is unknown, repeated, malformed, or out of range. The message names the parameter and the rule. |
-| 401 | `unauthorized` | `Authorization` header missing or malformed. Comes with `WWW-Authenticate: Bearer realm="avsm-api"`. |
-| 403 | `forbidden` | Token not valid, client address outside `API_ALLOWED_NET`, or browser origin not in `API_CORS_ORIGINS`. |
+| 400 | `bad_request` | A parameter is unknown, repeated, malformed, or out of range. The message names the parameter and the rule. For `/auth/` requests: the body is not one JSON object sent with `Content-Type: application/json`, or the new password does not meet the rules. |
+| 401 | `unauthorized` | `Authorization` header missing or malformed (comes with `WWW-Authenticate: Bearer realm="avsm-api"`), or the sign-in session has ended. |
+| 401 | `invalid_credentials` | `POST /auth/login`: the username or password is wrong, or the account is disabled. |
+| 403 | `forbidden` | Token not valid, client address outside `API_ALLOWED_NET` or `DASHBOARD_ALLOWED_NET`, browser origin not in `API_CORS_ORIGINS`, or a sign-in request from another site. |
+| 403 | `invalid_credentials` | `POST /auth/password`: the current password is wrong. |
 | 404 | `not_found` | No such endpoint. |
-| 405 | `method_not_allowed` | Only `GET`, `HEAD`, and `OPTIONS` exist. See the `Allow` header. |
+| 405 | `method_not_allowed` | `/api/` paths accept only `GET`, `HEAD`, and `OPTIONS`; each `/auth/` path accepts the method in [Users and API tokens](#users-and-api-tokens). See the `Allow` header. |
+| 503 | `unavailable` | Also: the sign-in database is unreachable. |
 | 414 | none (not JSON) | URI Too Long, from a reverse proxy: the query string is longer than the proxy allows. Split the `client` list across several requests. |
 | 429 | `too_many_requests` | Rate limit, too many requests in progress at once, or failed-sign-in lockout. See [Rate limits and lockout](#rate-limits-and-lockout) for which is which and how to retry. |
 | 431 | none (not JSON) | Request Header Fields Too Large, from the API (request line plus headers over about 16 KiB) or a reverse proxy. Split the `client` list across several requests. |
@@ -849,14 +961,15 @@ about 6 KiB of encoded query and 200 room names per request, and on a `414` or
 
 ## Rate limits and lockout
 
-Three different limits answer `429 too_many_requests`. Every `429` carries a
+Four different limits answer `429 too_many_requests`. Every `429` carries a
 `Retry-After` header in whole seconds.
 
 | Limit | Applies to | `Retry-After` | What to do |
 | --- | --- | --- | --- |
-| Rate limit | Requests with a valid token: about 10 per second with bursts up to 40, per token and client address. Requests without a valid token (missing, malformed, or wrong), `/health`, `/openapi.yaml`, and CORS preflights: a separate budget of the same size per client address. | Usually `1` | Wait, then retry the same request. |
-| Requests in progress | At most 3 requests at once per token and client address. | Always `1` | Wait, then retry. Better: send one request at a time. |
-| Failed-sign-in lockout | 10 failed sign-ins (`401` or `403` for the token) within 5 minutes block further **failing** requests from that address for 15 minutes; the block is logged once. Requests with a valid token are never blocked by it. | Up to `900` | Stop. This `429` means the token you send is missing or wrong; fix it before trying again. |
+| Rate limit | Requests with a valid token or session: about 10 per second with bursts up to 40, per token or user and client address. Requests without valid credentials (missing, malformed, or wrong), `/auth/` requests, `/health`, `/openapi.yaml`, and CORS preflights: a separate budget of the same size per client address. | Usually `1` | Wait, then retry the same request. |
+| Requests in progress | At most 3 requests at once per token or user and client address. | Always `1` | Wait, then retry. Better: send one request at a time. |
+| Failed-sign-in lockout | 10 failed sign-ins (`401` or `403` for the token) within 5 minutes, counting wrong usernames and passwords, block further **failing** requests from that address for 15 minutes; the block is logged once. Requests with a valid token or session are never blocked by it. | Up to `900` | Stop. This `429` means the token you send is missing or wrong; fix it before trying again. |
+| Username lockout | 5 failed sign-ins for one username within 15 minutes block sign-in with that username from every address for 15 minutes, even with the right password; the block is logged once. Sessions that are already open keep working. | Up to `900` | Wait until the time in `Retry-After` has passed, then sign in once with the right password. Restarting the API also ends it. |
 
 - People who share one token through the same reverse proxy share its budget,
   so give each person or app its own token.
@@ -873,9 +986,9 @@ Three different limits answer `429 too_many_requests`. Every `429` carries a
 
 ## Build your own app
 
-1. **Ask for a token.** Ask your server administrator to add a token for your
-   app to `API_TOKENS` (one per app or person makes it easy to revoke).
-   Keep it out of source control and out of URLs.
+1. **Ask for a token.** Ask your server administrator to create a token for
+   your app with `avsm-api token create` (one per app makes it easy to
+   revoke). Keep it out of source control and out of URLs.
 2. **Start with `/api/v1/info`** to learn the data coverage and the heartbeat
    retention, then `/api/v1/clients` to list rooms.
 3. **Prefer `/api/v1/summary` for counts** (input popularity, button usage,
@@ -977,10 +1090,12 @@ go build -o avsm-api .
 
 Database-backed tests (`db_integration_test.go`) run when
 `API_TEST_DATABASE_URL` points at an **admin** connection to a disposable
-database. They apply `../schema.sql`, provision `metrics_reader`, and prove it
-cannot `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, create tables or temporary
-tables, create large objects, `SET ROLE`, or read `source_ip`/`sort_key`, then
-exercise every query and the pagination end to end.
+database. They apply `../schema.sql`, provision both roles, and prove
+`metrics_reader` cannot `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, create
+tables or temporary tables, create large objects, `SET ROLE`, or read
+`source_ip`/`sort_key` or the `avsm_auth` schema, and that `avsm_auth`
+reaches only its own schema. Then they exercise every query, the pagination,
+the sign-in data, and sign-in over HTTP end to end.
 
 `api_integration_test.sh` runs everything in throwaway containers on an
 internal Docker network (CI runs it on every change):
@@ -990,17 +1105,22 @@ bash Self_Hosted/api/api_integration_test.sh
 ```
 
 It builds the image, provisions twice, checks that the server refuses to start
-with the superuser role, probes the running API, runs the database-backed Go
-tests, and verifies that the disable statement revokes the login.
+with the superuser role, creates a user and tokens with the CLI, probes the
+running API with a token and a sign-in session, runs the database-backed Go
+tests, and verifies that the disable statement revokes both logins.
 
 `../compose_integration_test.sh` runs the real Compose files the way operators
 do (default install, enable, disable, and restarting ingestion by container
 ID). CI runs it before publishing either image.
 
 Code layout: `main.go` (subcommands, HTTP server), `config.go` (environment
-validation), `server.go` (security pipeline, CORS, auth, errors),
-`handlers.go` (endpoints and parameter validation), `store.go` (read-only SQL
-and the startup self-check), `provision.go` (role, grants, indexes),
-`ratelimit.go`, `cursor.go`, and `openapi.yaml` (embedded into the binary).
+validation), `server.go` (security pipeline, CORS, errors), `authn.go`
+(tokens, sessions, allow-lists, lockouts), `auth_handlers.go` (`/auth/`
+endpoints), `authstore.go` (sign-in SQL and its self-check), `credentials.go`
+(password hashing, token and session generation), `cli.go` (`user` and
+`token` commands), `handlers.go` (endpoints and parameter validation),
+`store.go` (read-only SQL and the startup self-check), `provision.go` (roles,
+grants, indexes), `tlsconf.go`, `ratelimit.go`, `cursor.go`, and
+`openapi.yaml` (embedded into the binary).
 Keep `openapi.yaml`, this README, and the handlers in sync when you change the
 API; `TestOpenAPIDocumentsEveryRoute` catches missing routes.

@@ -3,8 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"log"
@@ -48,22 +46,31 @@ const (
 type routeHandler func(w http.ResponseWriter, r *http.Request)
 
 type server struct {
-	cfg     config
-	certs   *certSource // nil when TLS_MODE=off
-	store   store
-	limiter *limiter
-	now     func() time.Time
-	routes  map[string]routeHandler
-	denyLog *throttledLogger
+	cfg        config
+	certs      *certSource // nil when TLS_MODE=off
+	store      store
+	auth       *authenticator
+	limiter    *limiter
+	now        func() time.Time
+	routes     map[string]routeHandler
+	authRoutes map[string]authRoute
+	denyLog    *throttledLogger
 }
 
-func newServer(cfg config, st store) *server {
+func newServer(cfg config, st store, as authStore) *server {
 	s := &server{
 		cfg:     cfg,
 		store:   st,
 		limiter: newLimiter(),
 		now:     time.Now,
 		denyLog: &throttledLogger{every: logThrottleEvery, logf: log.Printf},
+	}
+	s.auth = newAuthenticator(cfg, as, func() time.Time { return s.now() }, log.Printf)
+	s.authRoutes = map[string]authRoute{
+		"/auth/login":    {handler: s.handleLogin, methods: http.MethodPost},
+		"/auth/logout":   {handler: s.handleLogout, methods: http.MethodPost},
+		"/auth/session":  {handler: s.handleSession, methods: http.MethodGet + ", " + http.MethodHead},
+		"/auth/password": {handler: s.handlePasswordChange, methods: http.MethodPost},
 	}
 	s.routes = map[string]routeHandler{
 		"/health":            s.handleHealth,
@@ -86,34 +93,48 @@ func (s *server) setCertSource(certs *certSource) {
 	}
 }
 
-// ServeHTTP enforces, in order: peer IP allow-list, method, authentication
-// with its rate limits, then the route handler (parameters, query).
+// ServeHTTP enforces, in order: the allow-list for the client address and
+// credential, method, authentication with its rate limits, then the route
+// handler (parameters, query).
 //
-// Authentication runs before the failed-sign-in lockout so that a valid token
-// is never refused because someone else behind the same address (for example
-// a shared reverse proxy) sent wrong tokens. Requests without a valid token
-// are charged to the client address and are subject to the lockout; requests
-// with a valid token are charged to that token plus the client address.
+// Authentication runs before the failed-authentication lockout so that a
+// valid token or session is never refused because someone else behind the
+// same address (for example a shared reverse proxy) sent wrong credentials.
+// Requests without valid credentials are charged to the client address and
+// are subject to the lockout; authenticated requests are charged to the token
+// or user plus the client address.
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	header := w.Header()
 	setSecurityHeaders(header, s.cfg.tlsMode == tlsModeProvided)
-	origin := r.Header.Get("Origin")
-	corsAllowed := s.applyCORS(header, origin)
-
 	path := r.URL.Path
-	handler, known := s.routes[path]
 	isAPI := strings.HasPrefix(path, apiPathPrefix)
+	isAuth := strings.HasPrefix(path, authPathPrefix)
+	origin := r.Header.Get("Origin")
+	corsAllowed := false
+	if isAuth {
+		header.Set("Cross-Origin-Resource-Policy", "same-origin")
+	} else {
+		corsAllowed = s.applyCORS(header, origin)
+	}
+	handler, known := s.routes[path]
 
-	peer, ok := peerAddr(r.RemoteAddr)
+	peer, ok := s.clientAddr(r)
 	if !ok {
 		writeError(w, http.StatusForbidden, codeForbidden, "Forbidden.")
 		return
 	}
+	cred := credentialOf(r)
 	// /health stays reachable for container and load-balancer probes; it only
 	// reports whether the database is reachable.
-	if path != "/health" && !s.peerAllowed(peer) {
-		s.denyLog.printf("avsm-api: rejected request from address outside API_ALLOWED_NET: %s", peer)
-		writeError(w, http.StatusForbidden, codeForbidden, "Your network address is not allowed to use this API.")
+	if path != "/health" {
+		if allowed, lists := s.addressAllowed(peer, isAuth, isAPI, cred); !allowed {
+			s.denyLog.printf("avsm-api: rejected request from address outside %s: %s", lists, peer)
+			writeError(w, http.StatusForbidden, codeForbidden, "Your network address is not allowed to use this server.")
+			return
+		}
+	}
+	if isAuth {
+		s.serveAuth(w, r, peer)
 		return
 	}
 
@@ -138,8 +159,12 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tokenIndex, status, code, message := s.authenticate(r)
-	if status != 0 {
+	who, failure := s.authenticate(r, cred)
+	if failure != nil {
+		if failure.status == http.StatusServiceUnavailable {
+			s.writeAuthUnavailable(w, failure.err)
+			return
+		}
 		now := s.now()
 		if locked, wait := s.limiter.lockedOut(peer, now); locked {
 			s.writeTooManyRequests(w, wait)
@@ -149,14 +174,17 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.limiter.recordAuthFailure(peer, now)
-		if status == http.StatusUnauthorized {
+		if failure.status == http.StatusUnauthorized && cred != credSession {
 			header.Set("WWW-Authenticate", wwwAuthenticate)
 		}
-		writeError(w, status, code, message)
+		if cred == credSession {
+			clearSessionCookie(w)
+		}
+		writeError(w, failure.status, failure.code, failure.message)
 		return
 	}
 
-	key := tokenKey(peer, tokenIndex)
+	key := who.limitKey(peer)
 	if !s.allowRequest(w, key) {
 		return
 	}
@@ -239,16 +267,45 @@ func (s *server) handleOptions(w http.ResponseWriter, r *http.Request, origin st
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *server) peerAllowed(peer netip.Addr) bool {
-	if len(s.cfg.allowedNets) == 0 {
-		return true
+// credential is the kind of credential a request carries. A bearer token
+// takes precedence over a session cookie.
+type credential uint8
+
+const (
+	credNone credential = iota
+	credBearer
+	credSession
+)
+
+func credentialOf(r *http.Request) credential {
+	if len(r.Header.Values("Authorization")) > 0 {
+		return credBearer
 	}
-	for _, prefix := range s.cfg.allowedNets {
-		if prefix.Contains(peer) {
-			return true
-		}
+	if _, ok := sessionCookie(r); ok {
+		return credSession
 	}
-	return false
+	return credNone
+}
+
+// addressAllowed applies API_ALLOWED_NET to bearer-token requests and
+// DASHBOARD_ALLOWED_NET to sign-in and session requests. Other requests (the
+// OpenAPI document, the CA certificate, requests without credentials) are
+// allowed from either list. It also returns the list names for logging.
+func (s *server) addressAllowed(peer netip.Addr, isAuth, isAPI bool, cred credential) (bool, string) {
+	dashboard, dashboardName := s.cfg.dashboardNets, "DASHBOARD_ALLOWED_NET"
+	if len(dashboard) == 0 {
+		// Unset: sign-in is limited like the API, so enabling sign-in never
+		// widens who can reach the server.
+		dashboard, dashboardName = s.cfg.allowedNets, "API_ALLOWED_NET"
+	}
+	switch {
+	case isAuth || (isAPI && cred == credSession):
+		return inNets(peer, dashboard, true), dashboardName
+	case isAPI && cred == credBearer:
+		return inNets(peer, s.cfg.allowedNets, true), "API_ALLOWED_NET"
+	default:
+		return inNets(peer, s.cfg.allowedNets, true) || inNets(peer, dashboard, true), "API_ALLOWED_NET and " + dashboardName
+	}
 }
 
 func peerAddr(remoteAddr string) (netip.Addr, bool) {
@@ -261,34 +318,53 @@ func peerAddr(remoteAddr string) (netip.Addr, bool) {
 	return netip.Addr{}, false
 }
 
-// authenticate returns a zero status and the 1-based position of the
-// matching token in API_TOKENS when the bearer token is valid.
-// The presented token is hashed and compared against every configured digest
-// in constant time without an early exit, so timing reveals neither which
-// token matched nor token lengths.
-func (s *server) authenticate(r *http.Request) (int, int, string, string) {
-	values := r.Header.Values("Authorization")
-	if len(values) == 0 {
-		return 0, http.StatusUnauthorized, codeUnauthorized, "Missing Authorization header. Send: Authorization: Bearer <token>."
-	}
-	if len(values) > 1 {
-		return 0, http.StatusUnauthorized, codeUnauthorized, "Send exactly one Authorization header."
-	}
-	scheme, token, found := strings.Cut(values[0], " ")
-	if !found || !strings.EqualFold(scheme, "Bearer") || token == "" || len(token) > maxTokenLength || !isTokenCharset(token) {
-		return 0, http.StatusUnauthorized, codeUnauthorized, "Malformed Authorization header. Send: Authorization: Bearer <token>."
-	}
-	presented := sha256.Sum256([]byte(token))
-	match := 0
-	for i := range s.cfg.tokenDigests {
-		equal := subtle.ConstantTimeCompare(presented[:], s.cfg.tokenDigests[i][:])
-		match = subtle.ConstantTimeSelect(equal, i+1, match)
-	}
-	if match == 0 {
-		return 0, http.StatusForbidden, codeForbidden, "The API token is not valid."
-	}
-	return match, 0, "", ""
+// authFailure describes why a request could not be authenticated.
+type authFailure struct {
+	status  int
+	code    string
+	message string
+	err     error // set for 503: the sign-in database could not be reached
 }
+
+// authenticate checks the bearer token or, without one, the session cookie.
+// Only the SHA-256 digest of a presented token is looked up.
+func (s *server) authenticate(r *http.Request, cred credential) (principal, *authFailure) {
+	switch cred {
+	case credBearer:
+		values := r.Header.Values("Authorization")
+		if len(values) > 1 {
+			return principal{}, &authFailure{status: http.StatusUnauthorized, code: codeUnauthorized, message: "Send exactly one Authorization header."}
+		}
+		scheme, token, found := strings.Cut(values[0], " ")
+		if !found || !strings.EqualFold(scheme, "Bearer") || token == "" || len(token) > maxTokenLength || !isTokenCharset(token) {
+			return principal{}, &authFailure{status: http.StatusUnauthorized, code: codeUnauthorized, message: "Malformed Authorization header. Send: Authorization: Bearer <token>."}
+		}
+		p, ok, err := s.auth.token(r.Context(), token)
+		switch {
+		case err != nil:
+			return principal{}, &authFailure{status: http.StatusServiceUnavailable, err: err}
+		case !ok:
+			return principal{}, &authFailure{status: http.StatusForbidden, code: codeForbidden, message: "The API token is not valid. Ask the server administrator for a token."}
+		}
+		return p, nil
+	case credSession:
+		cookie, _ := sessionCookie(r)
+		p, ok, err := s.auth.session(r.Context(), cookie)
+		switch {
+		case err != nil:
+			return principal{}, &authFailure{status: http.StatusServiceUnavailable, err: err}
+		case !ok:
+			return principal{}, &authFailure{status: http.StatusUnauthorized, code: codeUnauthorized, message: "Your session has ended. Sign in again."}
+		}
+		return p, nil
+	default:
+		return principal{}, &authFailure{status: http.StatusUnauthorized, code: codeUnauthorized, message: "Missing Authorization header. Send: Authorization: Bearer <token>."}
+	}
+}
+
+func (s *server) authLog(format string, args ...any) { s.auth.logf(format, args...) }
+
+func itoa(n int) string { return strconv.Itoa(n) }
 
 // ---- Responses ----
 

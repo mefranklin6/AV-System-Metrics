@@ -43,7 +43,11 @@ func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	// Query strings on probes are ignored.
 	ctx, cancel := context.WithTimeout(r.Context(), healthTimeout)
 	defer cancel()
-	if err := s.store.Ping(ctx); err != nil {
+	err := s.store.Ping(ctx)
+	if err == nil {
+		err = s.auth.store.Ping(ctx)
+	}
+	if err != nil {
 		s.denyLog.printf("avsm-api: health check failed: %v", err)
 		writeJSON(w, http.StatusServiceUnavailable, map[string]bool{"ok": false})
 		return

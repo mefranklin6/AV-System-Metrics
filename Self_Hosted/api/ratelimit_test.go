@@ -54,13 +54,13 @@ func TestTokenAndPeerBucketsAreSeparate(t *testing.T) {
 	if ok, _ := l.allow(peerKey(addr), now); ok {
 		t.Fatal("peer bucket not exhausted")
 	}
-	if ok, _ := l.allow(tokenKey(addr, 1), now); !ok {
+	if ok, _ := l.allow(principalKey(addr, "t", 1), now); !ok {
 		t.Fatal("an exhausted address bucket must not limit valid-token requests")
 	}
 	for i := 0; i < int(rateLimitBurst); i++ {
-		l.allow(tokenKey(addr, 1), now)
+		l.allow(principalKey(addr, "t", 1), now)
 	}
-	if ok, _ := l.allow(tokenKey(addr, 2), now); !ok {
+	if ok, _ := l.allow(principalKey(addr, "t", 2), now); !ok {
 		t.Fatal("each token has its own bucket")
 	}
 }
@@ -140,7 +140,7 @@ func TestIPv6PeersGroupedBySlash64(t *testing.T) {
 
 func TestInFlightAcquireRelease(t *testing.T) {
 	l := quietLimiter()
-	key := tokenKey(netip.MustParseAddr("192.0.2.4"), 1)
+	key := principalKey(netip.MustParseAddr("192.0.2.4"), "t", 1)
 	now := time.Unix(1_800_000_000, 0)
 	for i := 0; i < maxInFlightPerKey; i++ {
 		if !l.acquire(key, now) {
@@ -150,7 +150,7 @@ func TestInFlightAcquireRelease(t *testing.T) {
 	if l.acquire(key, now) {
 		t.Fatal("in-flight cap exceeded")
 	}
-	if !l.acquire(tokenKey(netip.MustParseAddr("192.0.2.4"), 2), now) {
+	if !l.acquire(principalKey(netip.MustParseAddr("192.0.2.4"), "t", 2), now) {
 		t.Fatal("another token shares the cap")
 	}
 	l.release(key)
@@ -175,7 +175,7 @@ func TestLimiterMemoryIsBounded(t *testing.T) {
 	for i := 0; i < authFailureLimit; i++ {
 		l.recordAuthFailure(locked, now)
 	}
-	busy := tokenKey(netip.MustParseAddr("198.51.100.2"), 1)
+	busy := principalKey(netip.MustParseAddr("198.51.100.2"), "t", 1)
 	l.acquire(busy, now)
 	for i := 0; i < 5000; i++ {
 		addr := netip.AddrFrom4([4]byte{10, byte(i >> 16), byte(i >> 8), byte(i)})
