@@ -221,6 +221,7 @@ __marimo__/
 
 # Flutter Windows runner needs its manifest (overrides *.manifest above)
 !visualizer_app/metrics_visualizer/windows/runner/runner.exe.manifest
+!monitoring_dashboard_app/monitoring_dashboard_app/windows/runner/runner.exe.manifest
 
 # Flutter-generated desktop plugin files
 **/linux/flutter/generated_plugin_registrant.cc

@@ -1,12 +1,12 @@
 {
-    "name": "monitoring_dashboard_app",
-    "short_name": "monitoring_dashboard_app",
+    "name": "AV Monitoring Dashboard",
+    "short_name": "AV Monitoring",
     "start_url": ".",
     "display": "standalone",
-    "background_color": "#0175C2",
-    "theme_color": "#0175C2",
-    "description": "A new Flutter project.",
-    "orientation": "portrait-primary",
+    "background_color": "#00696B",
+    "theme_color": "#00696B",
+    "description": "Live status of AV rooms and devices.",
+    "orientation": "any",
     "prefer_related_applications": false,
     "icons": [
         {
