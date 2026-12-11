@@ -19,9 +19,31 @@ local rapidjson = require("rapidjson")
 
 local Metrics = {}
 Metrics.__index = Metrics
-Metrics.__version__ = "2.1.3"
+Metrics.__version__ = "2.2.0"
 
 local MAX_BATCH_SIZE = 25
+local MAX_BODY_BYTES = 10240
+local MAX_FIELD_CHARS = 128
+local MAX_STATUS_BYTES = 4096
+local MAX_STATUS_DEVICES = 64
+-- Names remembered for the status snapshot. Larger than the device limit
+-- because sources and mutes also use start() and stop().
+local MAX_STATUS_NAMES = 256
+local SYSTEM_POWER = "System Power"
+
+-- The system power names of Implementation_Guide.md, as the server matches them.
+local function is_system_power(name)
+    local value = string.lower(name:match("^%s*(.-)%s*$"))
+    return value == "system power" or value == "system" or
+        value:sub(1, 15) == "system power - " or value:sub(1, 9) == "system - "
+end
+
+local function char_count(text)
+    if utf8 ~= nil and utf8.len ~= nil then
+        return utf8.len(text) or #text
+    end
+    return #text
+end
 
 local function default_logger(message, level)
     print(string.format("%s: %s", string.upper(tostring(level or "info")), tostring(message)))
@@ -102,6 +124,8 @@ function Metrics.new(logger_or_settings, processor_name, uri, bearer_token,
         self.failure_drop_message_threshold = get_number(get_setting(settings, "failure_drop_message_threshold", "failureDropMessageThreshold", 100), 100)
         self.failure_drop_time_threshold = get_number(get_setting(settings, "failure_drop_time_threshold", "failureDropTimeThreshold", 300), 300)
         self.request_timeout = get_number(get_setting(settings, "request_timeout", "requestTimeout", 10), 10)
+        self.send_status = get_setting(settings, "send_status", "sendStatus", true) ~= false
+        self.heartbeat_interval = get_setting(settings, "heartbeat_interval", "heartbeatInterval", nil)
     else
         self.logger = logger_or_settings or default_logger
         self.processor_name = processor_name
@@ -113,7 +137,17 @@ function Metrics.new(logger_or_settings, processor_name, uri, bearer_token,
         self.failure_drop_message_threshold = get_number(failure_drop_message_threshold or 100, 100)
         self.failure_drop_time_threshold = get_number(failure_drop_time_threshold or 300, 300)
         self.request_timeout = get_number(request_timeout or 10, 10)
+        self.send_status = true
+        self.heartbeat_interval = nil
     end
+
+    -- Last-known state of each device, from connected()/disconnected() and
+    -- start()/stop(), in the order first seen. Heartbeats carry it as a
+    -- status snapshot.
+    self._device_status = {}
+    self._device_order = {}
+    self._status_limit_logged = false
+    self._program_start = utc_timestamp()
 
     self._metric_cache = {}
     self._flush_scheduled = false
@@ -180,6 +214,15 @@ function Metrics:_validate_settings()
     if self.request_timeout <= 0 then
         error("request_timeout must be greater than 0")
     end
+
+    if self.heartbeat_interval ~= nil then
+        local seconds = tonumber(self.heartbeat_interval)
+        if seconds == nil or seconds ~= math.floor(seconds) or seconds < 10 or seconds > 3600 then
+            error("heartbeat_interval must be a whole number of seconds from 10 to 3600, or nil")
+        end
+        -- Sent as 60, never 60.0, which the server would not accept.
+        self.heartbeat_interval = math.tointeger and math.tointeger(seconds) or seconds
+    end
 end
 
 function Metrics:_log(message, level)
@@ -237,13 +280,23 @@ function Metrics:_trim_cache_if_allowed()
     )
 end
 
-function Metrics:_cache_metric(action, metric_name)
-    table.insert(self._metric_cache, {
+function Metrics:_cache_metric(action, metric_name, status_field)
+    local metric = tostring(metric_name or "")
+    action = tostring(action or "")
+    if status_field ~= nil then
+        self:_remember(metric, status_field, action)
+    end
+
+    local message = {
         clientname = tostring(self.processor_name),
         timestamp = utc_timestamp(),
-        metric = tostring(metric_name or ""),
-        action = tostring(action or "")
-    })
+        metric = metric,
+        action = action
+    }
+    if action == "Heartbeat" and self.send_status then
+        message.status = self:_status_snapshot()
+    end
+    table.insert(self._metric_cache, message)
 
     self:_trim_cache_if_allowed()
 
@@ -267,8 +320,103 @@ function Metrics:_schedule_flush()
     end, self.flush_interval)
 end
 
+function Metrics:_remember(metric, field, state)
+    if metric == "" or char_count(metric) > MAX_FIELD_CHARS then
+        return
+    end
+
+    if field == "power" and is_system_power(metric) then
+        -- "System Power - User" and "System Power - Schedule" are one state.
+        metric = SYSTEM_POWER
+    end
+
+    local device = self._device_status[metric]
+    if device == nil then
+        if #self._device_order >= MAX_STATUS_NAMES then
+            self:_log_status_limit()
+            return
+        end
+        device = {}
+        self._device_status[metric] = device
+        table.insert(self._device_order, metric)
+    end
+    device[field] = state
+end
+
+function Metrics:_log_status_limit()
+    if not self._status_limit_logged then
+        self._status_limit_logged = true
+        self:_log(string.format(
+            "Heartbeat status lists at most %d devices and %d bytes; " ..
+            "later devices are left out. Their events are still sent.",
+            MAX_STATUS_DEVICES, MAX_STATUS_BYTES
+        ), "warning")
+    end
+end
+
+-- The heartbeat status snapshot, at most MAX_STATUS_BYTES of JSON. Tables
+-- are marked as objects, because rapidjson writes an empty table as [].
+function Metrics:_status_snapshot()
+    local devices = rapidjson.object()
+    local status = rapidjson.object({
+        v = 1,
+        client = "qsys-lua/" .. Metrics.__version__,
+        program_start = self._program_start,
+        devices = devices
+    })
+    if self.heartbeat_interval ~= nil then
+        status.interval_s = self.heartbeat_interval
+    end
+
+    local size = #rapidjson.encode(status)
+    local listed = 0
+    for _, name in ipairs(self._device_order) do
+        local state = self._device_status[name]
+        -- Only start() and stop(): a source or a mute, not a device.
+        if state.connection ~= nil or name == SYSTEM_POWER then
+            local entry = rapidjson.object({ connection = state.connection, power = state.power })
+            local entry_size = #rapidjson.encode(rapidjson.object({ [name] = entry })) - 2
+            if listed > 0 then
+                entry_size = entry_size + 1
+            end
+            if listed >= MAX_STATUS_DEVICES or size + entry_size > MAX_STATUS_BYTES then
+                self:_log_status_limit()
+                break
+            end
+            devices[name] = entry
+            size = size + entry_size
+            listed = listed + 1
+        end
+    end
+    return status
+end
+
+function Metrics:clear_status()
+    self._device_status = {}
+    self._device_order = {}
+    self._status_limit_logged = false
+end
+
+Metrics.ClearStatus = Metrics.clear_status
+
+-- How many queued metrics the next request takes: up to batch_size, ending
+-- the batch early rather than exceeding the server's body limit.
+function Metrics:_batch_count()
+    local size = #'{"messages":[]}'
+    local count = 0
+    for i = 1, math.min(self.batch_size, #self._metric_cache) do
+        local encoded = rapidjson.encode(self._metric_cache[i])
+        size = size + #(encoded or "") + (count > 0 and 1 or 0)
+        if count > 0 and size > MAX_BODY_BYTES then
+            break
+        end
+        count = count + 1
+    end
+    return count
+end
+
 function Metrics:_take_batch()
-    local count = math.min(self.batch_size, #self._metric_cache)
+    local count = self:_batch_count()
     local batch = {}
 
     for i = 1, count do
@@ -341,6 +489,11 @@ function Metrics:_handle_response(code, data, err, messages)
 
         local ack_ok, ack_error = self:_validate_server_ack(data, #messages)
         if ack_ok then
+            -- The self-hosted service lists status snapshots it ignored. The
+            -- messages were accepted, so this is not a failure.
+            if string.find(tostring(data), '"warnings"', 1, true) then
+                self:_log("Server warnings: " .. tostring(data), "warning")
+            end
             self:_reset_failure_state(#messages)
         else
             self:_log(
@@ -469,7 +622,7 @@ function Metrics:_reset_failure_state(acknowledged_count)
 end
 
 function Metrics:start(metric_name)
-    self:_cache_metric("Started", metric_name)
+    self:_cache_metric("Started", metric_name, "power")
 end
 
 Metrics.Start = Metrics.start
@@ -481,7 +634,7 @@ end
 Metrics.Heartbeat = Metrics.heartbeat
 
 function Metrics:stop(metric_name)
-    self:_cache_metric("Stopped", metric_name)
+    self:_cache_metric("Stopped", metric_name, "power")
 end
 
 Metrics.Stop = Metrics.stop
@@ -493,13 +646,13 @@ end
 Metrics.Trace = Metrics.trace
 
 function Metrics:connected(metric_name)
-    self:_cache_metric("Connected", metric_name)
+    self:_cache_metric("Connected", metric_name, "connection")
 end
 
 Metrics.Connected = Metrics.connected
 
 function Metrics:disconnected(metric_name)
-    self:_cache_metric("Disconnected", metric_name)
+    self:_cache_metric("Disconnected", metric_name, "connection")
 end
 
 Metrics.Disconnected = Metrics.disconnected
