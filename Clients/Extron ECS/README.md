@@ -63,11 +63,14 @@ metrics = Metrics(
 
 ## Methods
 
-- `heartbeat(_timer=None, _count=None)` - records metric `Ok` with action `Heartbeat` for uptime monitoring. It accepts the two arguments supplied by an `extronlib.system.Timer` callback; both are optional so it can also be called directly.
+- `heartbeat(_timer=None, _count=None)` - records metric `Ok` with action `Heartbeat` for uptime monitoring, with a [status snapshot](#heartbeat-status). It accepts the two arguments supplied by an `extronlib.system.Timer` callback; both are optional so it can also be called directly.
 - `trace(metric_name)` - records a point-in-time event with action `Trace`.
 - `start(metric_name)` - records a time bound metric start with action `Started`.
 - `stop(metric_name)` - records a time bound metric stop with action `Stopped`.
+- `connected(metric_name)` - records that a device's communication is up, with action `Connected`.
+- `disconnected(metric_name)` - records that a device's communication is down, with action `Disconnected`.
 - `custom(action, metric_name)` - records a custom action.
+- `clear_status()` - forgets every device's last-known state, for programs that rebuild their device list. Events are not affected.
 - `flush()` - sends queued metrics immediately. You don't need to call this manually under normal operation, as the client automatically flushes on `flush_interval` or when the cache reaches `batch_size`.
 
 ## Optional Settings
@@ -85,6 +88,8 @@ metrics = Metrics(
     failure_drop_time_threshold=300,
     request_timeout=10.0,
     send_heartbeat=True,
+    send_status=True,
+    heartbeat_interval=None,
 )
 ```
 
@@ -97,8 +102,39 @@ All values shown above are the defaults:
 - `failure_drop_time_threshold` - seconds after the first send failure after which the oldest cached metrics may be discarded to enforce `max_cache_size`. Must be greater than `0`.
 - `request_timeout` - HTTP request timeout in seconds. Must be greater than `0`.
 - `send_heartbeat` - when `True`, calls to `heartbeat()` queue heartbeat metrics; when `False`, they do nothing.
+- `send_status` - when `True`, heartbeats carry the [status snapshot](#heartbeat-status).
+- `heartbeat_interval` - how often your program calls `heartbeat()`, in seconds (10 to 3600). The self-hosted server uses it to decide when a room is offline. `None` leaves it out, and the server works the interval out from the heartbeats it receives.
 
-The client batches metrics as `{"messages": [...]}`. A failed batch is queued again and retried; permanent HTTP client errors other than rate limiting are dropped.
+The client batches metrics as `{"messages": [...]}`. A batch ends early if one more metric would pass the server's 10 KB request limit. A failed batch is queued again and retried; permanent HTTP client errors other than rate limiting are dropped.
+
+## Heartbeat Status
+
+Each heartbeat carries the last-known state of every device, so the self-hosted server's live monitoring stays correct even if a `Connected` or `Disconnected` event was lost. The client builds it from calls your program already makes:
+
+- `connected()` and `disconnected()` set a device's connection state.
+- `start()` and `stop()` set its power state.
+- A name is listed once it has a connection state, so sources and mutes that only use `start()` and `stop()` are left out.
+- `System Power` and `System Power - <reason>` are listed as one `System Power` entry.
+- Traces and custom actions are left out.
+
+It lists up to 64 devices and 4 KB; later devices are left out of the snapshot, with one warning in the log, and their events are still sent. The AWS Serverless backend ignores the snapshot.
+
+For rooms the help desk monitors, call `heartbeat()` every 60 seconds and pass `heartbeat_interval=60`:
+
+```python
+from extronlib.system import Timer
+
+metrics = Metrics(
+    logger=logger,
+    processor_name="sci100",
+    uri="http://192.0.2.10:8080/metrics",
+    bearer_token="change-me-long-random-token",
+    heartbeat_interval=60,
+)
+Timer(60, metrics.heartbeat)
+```
+
+The server stores at most one heartbeat event per room every 5 minutes (`HEARTBEAT_STORE_INTERVAL`), so a shorter interval does not grow the database.
 
 ## Workstation Test
 
