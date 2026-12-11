@@ -193,7 +193,24 @@ class AvsmClient implements LiveStatusSource {
     return LiveStreamConnection(response.stream.transform(const SseDecoder()), stop);
   }
 
+  /// GETs a JSON object from any endpoint below [baseUrl], such as
+  /// `['api', 'v1', 'events']`, with the same authentication, error
+  /// handling and rate-limit retries as the typed methods. A [List] value in
+  /// [query] repeats the parameter. When [cancelled] completes, the request
+  /// in flight, or a rate-limit wait, ends with [ApiErrorKind.cancelled].
+  Future<JsonReader> getJson(
+    List<String> path, {
+    Map<String, Object> query = const {},
+    Future<void>? cancelled,
+    bool authenticated = true,
+  }) => _json('GET', path, query: query, cancelled: cancelled, authenticated: authenticated);
+
   // ------------------------------------------------------------ plumbing
+
+  static const ApiException _cancelledError = ApiException(
+    ApiErrorKind.cancelled,
+    'The request was cancelled.',
+  );
 
   Uri _uri(List<String> path, [Map<String, Object> query = const {}]) {
     final params = <String, Object>{};
@@ -218,12 +235,24 @@ class AvsmClient implements LiveStatusSource {
   Future<JsonReader> _json(
     String method,
     List<String> path, {
+    Map<String, Object> query = const {},
     Object? body,
     bool authenticated = true,
+    Future<void>? cancelled,
   }) async {
+    var isCancelled = false;
+    cancelled?.then((_) => isCancelled = true, onError: (_) => isCancelled = true).ignore();
     for (var attempt = 0; ; attempt++) {
+      if (isCancelled) throw _cancelledError;
       try {
-        return await _jsonOnce(method, path, body: body, authenticated: authenticated);
+        return await _jsonOnce(
+          method,
+          path,
+          query: query,
+          body: body,
+          authenticated: authenticated,
+          cancelled: cancelled,
+        );
       } on ApiException catch (e) {
         final wait = e.retryAfter;
         if (method != 'GET' ||
@@ -233,7 +262,7 @@ class AvsmClient implements LiveStatusSource {
             attempt >= maxRateLimitRetries) {
           rethrow;
         }
-        await _sleep(wait);
+        await (cancelled == null ? _sleep(wait) : Future.any([_sleep(wait), cancelled]));
       }
     }
   }
@@ -241,11 +270,18 @@ class AvsmClient implements LiveStatusSource {
   Future<JsonReader> _jsonOnce(
     String method,
     List<String> path, {
+    Map<String, Object> query = const {},
     Object? body,
     required bool authenticated,
+    Future<void>? cancelled,
   }) async {
     final abort = Completer<void>();
-    final request = http.AbortableRequest(method, _uri(path), abortTrigger: abort.future)
+    void stop() {
+      if (!abort.isCompleted) abort.complete();
+    }
+
+    cancelled?.then((_) => stop(), onError: (_) => stop()).ignore();
+    final request = http.AbortableRequest(method, _uri(path, query), abortTrigger: abort.future)
       ..followRedirects = false
       ..headers['Accept'] = 'application/json';
     if (body != null) {
@@ -256,11 +292,16 @@ class AvsmClient implements LiveStatusSource {
 
     final http.Response response;
     try {
-      response = await _http.send(request).then(http.Response.fromStream).timeout(timeout);
+      final work = _http.send(request).then(http.Response.fromStream)..ignore();
+      // Do not depend on the HTTP client honouring the abort trigger: stop
+      // waiting as soon as the request is cancelled.
+      final stopped = cancelled?.then<http.Response>((_) => throw _cancelledError)?..ignore();
+      response = await (stopped == null ? work : Future.any([work, stopped])).timeout(timeout);
     } on TimeoutException {
-      abort.complete();
+      stop();
       throw ApiException(ApiErrorKind.timeout, ApiException.describe(ApiErrorKind.timeout, null));
     } catch (e) {
+      stop();
       throw _transportError(e);
     }
     _captureCookie(response.headers);

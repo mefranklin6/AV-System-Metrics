@@ -107,6 +107,72 @@ void main() {
     );
   });
 
+  test('getJson repeats list parameters and authenticates', () async {
+    final seen = <http.BaseRequest>[];
+    final client = AvsmClient(
+      baseUrl: Uri.parse('https://av.example.edu/prefix'),
+      token: 'tok',
+      httpClient: MockClient((r) async {
+        seen.add(r);
+        return json({'events': []});
+      }),
+    );
+    final j = await client.getJson(
+      ['api', 'v1', 'events'],
+      query: {
+        'client': ['A 1', 'B&2'],
+        'limit': 10,
+      },
+    );
+    expect(j.raw['events'], isEmpty);
+    final url = seen.single.url;
+    expect(url.path, '/prefix/api/v1/events');
+    expect(url.queryParametersAll['client'], ['A 1', 'B&2']);
+    expect(url.queryParameters['limit'], '10');
+    expect(seen.single.headers['Authorization'], 'Bearer tok');
+  });
+
+  test('getJson stops when cancelled, in flight or while waiting out a rate limit', () async {
+    final hang = Completer<http.Response>();
+    final inFlight = Completer<void>();
+    final client = AvsmClient(
+      baseUrl: base,
+      token: 'tok',
+      httpClient: MockClient((r) => hang.future),
+    );
+    final request = client.getJson(['api', 'v1', 'info'], cancelled: inFlight.future);
+    inFlight.complete();
+    await expectLater(
+      request,
+      throwsA(isA<ApiException>().having((e) => e.kind, 'kind', ApiErrorKind.cancelled)),
+    );
+
+    final waiting = Completer<void>();
+    final sleeping = Completer<void>();
+    var calls = 0;
+    final limited = AvsmClient(
+      baseUrl: base,
+      token: 'tok',
+      sleep: (d) {
+        waiting.complete();
+        return sleeping.future;
+      },
+      httpClient: MockClient((r) async {
+        calls++;
+        return json({'code': 'too_many_requests'}, status: 429, headers: {'retry-after': '30'});
+      }),
+    );
+    final cancel = Completer<void>();
+    final retried = limited.getJson(['api', 'v1', 'info'], cancelled: cancel.future);
+    await waiting.future;
+    cancel.complete();
+    await expectLater(
+      retried,
+      throwsA(isA<ApiException>().having((e) => e.kind, 'kind', ApiErrorKind.cancelled)),
+    );
+    expect(calls, 1);
+  });
+
   test('reports redirects, problem documents, and network failures', () async {
     Future<ApiException> failure(http.Response Function() respond) async {
       final client = AvsmClient(baseUrl: base, httpClient: MockClient((r) async => respond()));

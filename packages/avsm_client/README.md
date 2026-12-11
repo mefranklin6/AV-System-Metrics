@@ -2,14 +2,16 @@
 
 Dart client for the AV System Metrics API server
 ([Self_Hosted/api](../../Self_Hosted/api/README.md)). The Monitoring
-Dashboard uses it, and it has no Flutter dependency, so any Dart program can
-too.
+Dashboard and the Metrics Visualizer use it, and it has no Flutter
+dependency, so any Dart program can too.
 
 It provides:
 
 - `AvsmClient`: sign-in, API tokens, `/api/v1/info`, the live status
-  endpoints, and the live stream. Errors are `ApiException`s read from the
-  server's problem documents, and short rate limits are waited out.
+  endpoints, and the live stream. `getJson` reads any other `GET` endpoint,
+  such as the history endpoints, and can be cancelled. Errors are
+  `ApiException`s read from the server's problem documents, and short rate
+  limits are waited out.
 - `LiveStatusSync`: loads the status snapshots and follows the live stream
   from their position. It reconnects with the last message ID, loads the
   snapshots again on a `reset`, and keeps open room details current.
