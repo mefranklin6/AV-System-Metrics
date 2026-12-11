@@ -1104,14 +1104,23 @@ internal Docker network (CI runs it on every change):
 bash Self_Hosted/api/api_integration_test.sh
 ```
 
-It builds the image, provisions twice, checks that the server refuses to start
-with the superuser role, creates a user and tokens with the CLI, probes the
-running API with a token and a sign-in session, runs the database-backed Go
-tests, and verifies that the disable statement revokes both logins.
+It performs the following:
+
+1. Builds the image and provisions twice.
+2. Checks that the server refuses to start with the superuser role.
+3. Creates users and tokens with the CLI, then probes the running API with a
+   token and a sign-in session, including cross-site sign-in and revoking a
+   token and disabling a user while the server runs.
+4. Restarts the server with allow-lists and a trusted proxy and checks them
+   with real container addresses, including the username lockout.
+5. Runs the database-backed Go tests.
+6. Verifies that the disable statement revokes both logins.
 
 `../compose_integration_test.sh` runs the real Compose files the way operators
-do (default install, enable, disable, and restarting ingestion by container
-ID). CI runs it before publishing either image.
+do: default install, enable, the generated and a provided certificate
+(including a reload after replacing it), sign-in settings from `.env`,
+disable, and restarting ingestion by container ID. CI runs it before
+publishing either image.
 
 Code layout: `main.go` (subcommands, HTTP server), `config.go` (environment
 validation), `server.go` (security pipeline, CORS, errors), `authn.go`

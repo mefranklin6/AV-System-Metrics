@@ -10,11 +10,14 @@ set -Eeuo pipefail
 #   2. enabling the API server provisions metrics_reader and avsm_auth, the
 #      admin commands create a token and a user, and the server answers both
 #      over HTTPS with a generated certificate that survives re-creation,
+#      then with a provided certificate in tls/ (reloaded when replaced), and
+#      the sign-in settings in .env reach the server,
 #   3. disabling it removes the API containers and disables the database logins,
 #   4. stopping ingestion and restarting it by container ID (as maintenance.sh
 #      does) works even after the exited one-shot job has been pruned.
 # Step 1 also sends a heartbeat status snapshot and checks client_status.
-# Requires Docker with Compose 2.20 or newer. Ports are published on 127.0.0.1.
+# Requires Docker with Compose 2.20 or newer and openssl. Ports are published
+# on 127.0.0.1.
 
 SOURCE_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 RUN_ID="$$-$RANDOM"
@@ -26,6 +29,7 @@ API_PORT="${AVSM_IT_API_PORT:-18443}"
 WORK_DIR="$(mktemp -d)"
 
 docker() { MSYS_NO_PATHCONV=1 command docker "$@"; }
+openssl() { MSYS_NO_PATHCONV=1 command openssl "$@"; }
 random_hex() { od -An -N16 -tx1 /dev/urandom | tr -d ' \n'; }
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 step() { printf '==> %s\n' "$*"; }
@@ -42,6 +46,11 @@ cleanup() {
     (cd "$WORK_DIR" && docker compose ps --all >&2 && docker compose logs --tail 40 >&2) || true
   fi
   (cd "$WORK_DIR" && docker compose down --volumes --remove-orphans >/dev/null 2>&1) || true
+  # tls/ belongs to UID 65532 (or to root, when Docker created it).
+  if [[ -d "$WORK_DIR/tls" ]]; then
+    docker run --rm -v "$WORK_DIR/tls:/tls" --entrypoint sh postgres:18-alpine \
+      -c 'find /tls -mindepth 1 -delete' >/dev/null 2>&1 || true
+  fi
   docker image rm "$INGEST_IMAGE" "$API_IMAGE_TAG" >/dev/null 2>&1 || true
   rm -rf -- "$WORK_DIR"
   exit "$status"
@@ -171,6 +180,86 @@ api_logs="$(docker compose logs api-db-provision avsm-api 2>&1)"
 for secret in "$API_TOKEN" "$READER_PASSWORD" "$AUTH_PASSWORD" "$USER_PASSWORD" "$DATABASE_PASSWORD"; do
   [[ "$api_logs" != *"$secret"* ]] || fail "API server logs contain a secret"
 done
+
+step "Switching to a provided certificate and sign-in settings from .env"
+# A private CA and a server certificate, as a campus CA would issue them.
+mkdir certs
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 90 \
+  -subj '/CN=AVSM integration test CA' -keyout certs/ca.key -out certs/test-ca.crt \
+  -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' 2>/dev/null \
+  || fail "openssl could not create the test CA"
+openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj '/CN=localhost' \
+  -keyout certs/tls.key -out certs/server.csr 2>/dev/null || fail "openssl could not create the server key"
+printf '%s\n' 'subjectAltName=DNS:localhost,IP:127.0.0.1' 'basicConstraints=CA:FALSE' \
+  'keyUsage=critical,digitalSignature' 'extendedKeyUsage=serverAuth' > certs/server.ext
+# issue_certificate signs a new server certificate for the same key and
+# writes it with the CA appended (the full chain), as operators install it.
+issue_certificate() {
+  openssl x509 -req -in certs/server.csr -CA certs/test-ca.crt -CAkey certs/ca.key -set_serial "0x$(random_hex)" \
+    -days 90 -extfile certs/server.ext -out certs/server.crt 2>/dev/null || fail "openssl could not sign the server certificate"
+  cat certs/server.crt certs/test-ca.crt > certs/tls.crt
+}
+issue_certificate
+# install_tls_files: copy into tls/ owned by UID 65532 as the README tells
+# operators to; the certificate is renamed into place so the server never
+# reads a half-written file.
+install_tls_files() {
+  docker run --rm -v "$WORK_DIR/certs:/src:ro" -v "$WORK_DIR/tls:/tls" --entrypoint sh postgres:18-alpine -c '
+    set -e
+    cp /src/tls.key /tls/tls.key.new && cp /src/tls.crt /tls/tls.crt.new
+    chown 65532:65532 /tls /tls/tls.key.new /tls/tls.crt.new
+    chmod 700 /tls && chmod 600 /tls/tls.key.new && chmod 644 /tls/tls.crt.new
+    mv /tls/tls.key.new /tls/tls.key && mv /tls/tls.crt.new /tls/tls.crt' || fail "could not install the certificate files in tls/"
+}
+install_tls_files
+served_serial() {
+  openssl s_client -connect "127.0.0.1:$API_PORT" -servername localhost </dev/null 2>/dev/null \
+    | openssl x509 -noout -serial 2>/dev/null
+}
+set_env TLS_MODE provided
+set_env DASHBOARD_ALLOWED_NET 192.0.2.0/24
+# Requests to the published port arrive from Docker's gateway: trusting it
+# lets X-Forwarded-For stand in for a client in DASHBOARD_ALLOWED_NET.
+set_env TRUSTED_PROXY_NET 127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
+set_env SESSION_IDLE_TIMEOUT 30m
+set_env SESSION_MAX_AGE 2d
+compose_up
+headers="$(curl -fsS --cacert certs/test-ca.crt -D - -o /dev/null "$API_URL/health")" \
+  || fail "API /health failed with the provided certificate"
+[[ "${headers,,}" == *strict-transport-security* ]] || fail "HSTS missing with a provided certificate"
+if curl -fsS --cacert ca.crt -o /dev/null "$API_URL/health" 2>/dev/null; then
+  fail "the generated certificate is still served in provided mode"
+fi
+[[ "$(curl -s --cacert certs/test-ca.crt -o /dev/null -w '%{http_code}' "$API_URL/ca.crt")" == 404 ]] \
+  || fail "/ca.crt is served in provided mode"
+curl -fsS --cacert certs/test-ca.crt -H "Authorization: Bearer $API_TOKEN" "$API_URL/api/v1/info" | grep -q '"tls":{"mode":"provided","expires_at":"' \
+  || fail "/api/v1/info does not report the provided certificate"
+login_status="$(curl -s --cacert certs/test-ca.crt -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' \
+  --data "{\"username\":\"tester\",\"password\":\"$USER_PASSWORD\"}" "$API_URL/auth/login")"
+[[ "$login_status" == 403 ]] || fail "sign-in from outside DASHBOARD_ALLOWED_NET returned $login_status, want 403"
+login="$(curl -fsS --cacert certs/test-ca.crt -D - -H 'Content-Type: application/json' -H 'X-Forwarded-For: 192.0.2.5' \
+  --data "{\"username\":\"tester\",\"password\":\"$USER_PASSWORD\"}" "$API_URL/auth/login")" \
+  || fail "sign-in through the trusted proxy address failed"
+[[ "$login" == *'"idle_timeout_seconds":1800'* ]] || fail "SESSION_IDLE_TIMEOUT did not reach the server"
+[[ "${login,,}" == *'max-age=172800'* ]] || fail "SESSION_MAX_AGE did not reach the server"
+
+step "Reloading a replaced certificate without a restart"
+before="$(served_serial)"
+issue_certificate
+want="$(openssl x509 -in certs/server.crt -noout -serial)"
+[[ -n "$before" && "$before" != "$want" ]] || fail "could not read the served certificate"
+install_tls_files
+# The server checks the files once a minute.
+for attempt in {1..30}; do
+  [[ "$(served_serial)" != "$want" ]] || break
+  [[ "$attempt" != 30 ]] || fail "the replaced certificate was not loaded within 150 seconds"
+  sleep 5
+done
+# Logged once at startup and once for the reload; no chain warning.
+provided_logs="$(docker compose logs avsm-api)"
+(( $(grep -c 'loaded the certificate from TLS_CERT_FILE' <<< "$provided_logs") >= 2 )) \
+  || fail "the API did not log reloading the certificate"
+[[ "$provided_logs" != *'TLS: WARNING'* ]] || fail "the API warned about the provided certificate"
 
 step "Disabling the API server"
 set_env ENABLE_API false

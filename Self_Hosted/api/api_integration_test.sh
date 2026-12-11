@@ -11,10 +11,13 @@ set -Eeuo pipefail
 #   4. proves the server refuses to start with the superuser role,
 #   5. starts the API as metrics_reader and avsm_auth, creates a token and a
 #      user with the admin commands, and probes it from another container
-#      (bearer tokens, sign-in, session cookie, sign-out),
-#   6. runs the database-backed Go tests (db_integration_test.go) from another
+#      (bearer tokens, sign-in, session cookie, sign-out, cross-site sign-in,
+#      and revoking a token and disabling a user on the running server),
+#   6. restarts it with allow-lists and a trusted proxy and checks them with
+#      real container addresses, plus the username lockout across addresses,
+#   7. runs the database-backed Go tests (db_integration_test.go) from another
 #      container so scram-sha-256 password authentication is really exercised,
-#   7. checks the ENABLE_API=false statement revokes both logins.
+#   8. checks the ENABLE_API=false statement revokes both logins.
 # Requires Docker with BuildKit and Go (to cross-compile the test binary).
 
 SOURCE_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -136,23 +139,32 @@ for urls in "$ADMIN_URL $AUTH_URL" "$READER_URL $ADMIN_URL"; do
   [[ "$unsafe" != *"$ADMIN_PASSWORD"* && "$unsafe" != *"$AUTH_PASSWORD"* ]] || fail "startup error leaked a secret"
 done
 
+# start_api [-e NAME=VALUE ...] (re)starts the API server with extra settings.
+start_api() {
+  docker rm --force "$API" >/dev/null 2>&1 || true
+  docker run --detach --name "$API" --network "$NETWORK" --network-alias avsm-api "${HARDENING[@]}" \
+    -e ADDR=:8081 -e API_DATABASE_URL="$READER_URL" -e API_AUTH_DATABASE_URL="$AUTH_URL" "$@" \
+    "$IMAGE" >/dev/null
+  for attempt in {1..30}; do
+    if docker exec "$API" /app/avsm-api healthcheck >/dev/null 2>&1; then return; fi
+    [[ "$attempt" != 30 ]] || fail "avsm-api did not become healthy"
+    sleep 1
+  done
+}
+# add_user NAME PASSWORD creates a dashboard user with the admin command.
+add_user() {
+  printf '%s\n' "$2" | docker exec -i "$API" /app/avsm-api user add "$1" --password-stdin >/dev/null || fail "user add $1 failed"
+}
+
 step "Starting the API as metrics_reader and avsm_auth"
-docker run --detach --name "$API" --network "$NETWORK" --network-alias avsm-api "${HARDENING[@]}" \
-  -e ADDR=:8081 -e API_DATABASE_URL="$READER_URL" -e API_AUTH_DATABASE_URL="$AUTH_URL" \
-  "$IMAGE" >/dev/null
-for attempt in {1..30}; do
-  if docker exec "$API" /app/avsm-api healthcheck >/dev/null 2>&1; then break; fi
-  [[ "$attempt" != 30 ]] || fail "avsm-api did not become healthy"
-  sleep 1
-done
+start_api
 
 step "Creating an API token and a dashboard user with the admin commands"
 TOKEN="$(docker exec "$API" /app/avsm-api token create --name "Integration test")" || fail "token create failed"
 [[ "$TOKEN" =~ ^avsm_[A-Za-z0-9_-]{43}$ ]] || fail "token create printed an unexpected token"
 UNUSED_TOKEN="$(docker exec "$API" /app/avsm-api token create --name "Revoked before use")" || fail "second token create failed"
 docker exec "$API" /app/avsm-api token revoke "revoked before use" >/dev/null || fail "token revoke failed"
-printf '%s\n' "$USER_PASSWORD" | docker exec -i "$API" /app/avsm-api user add Tester --password-stdin >/dev/null \
-  || fail "user add failed"
+add_user Tester "$USER_PASSWORD"
 if docker exec "$API" /app/avsm-api user add nobody >/dev/null 2>&1; then
   fail "user add without a terminal or --password-stdin succeeded"
 fi
@@ -168,26 +180,59 @@ docker run --detach --name "$RUNNER" --network "$NETWORK" --user 65532:65532 \
 docker exec -i "$RUNNER" sh -c 'cat > /tmp/api.test && chmod 0755 /tmp/api.test' < "$WORK_DIR/api.test"
 tr -d '\r' < "$SCHEMA_FILE" | docker exec -i "$RUNNER" sh -c 'cat > /tmp/schema.sql'
 
-# http_get PATH [TOKEN] [COOKIE] -> prints "<status line>\n<body>"
+# The HTTP helpers run busybox wget in the runner container, or in the
+# container named by FROM. Extra arguments are request headers.
+# http_get PATH [TOKEN] [COOKIE] [HEADER...] -> prints "<status line>\n<body>"
 http_get() {
-  docker exec -e TOKEN="${2:-}" -e COOKIE="${3:-}" -e TARGET="http://avsm-api:8081$1" "$RUNNER" sh -c '
-    if [ -n "$TOKEN" ]; then set -- --header "Authorization: Bearer $TOKEN"; fi
+  local target="http://avsm-api:8081$1" token="${2:-}" cookie="${3:-}"
+  shift "$(( $# < 3 ? $# : 3 ))"
+  docker exec -e TOKEN="$token" -e COOKIE="$cookie" -e TARGET="$target" "${FROM:-$RUNNER}" sh -c '
+    n=$#; for h in "$@"; do set -- "$@" --header "$h"; done; shift "$n"
+    if [ -n "$TOKEN" ]; then set -- "$@" --header "Authorization: Bearer $TOKEN"; fi
     if [ -n "$COOKIE" ]; then set -- "$@" --header "Cookie: $COOKIE"; fi
     out=$(wget -S -O /tmp/body "$@" "$TARGET" 2>&1); status=$(printf "%s\n" "$out" | grep -m1 "HTTP/1.1" | sed "s/^ *//")
-    printf "%s\n" "$status"; cat /tmp/body 2>/dev/null; rm -f /tmp/body'
+    printf "%s\n" "$status"; cat /tmp/body 2>/dev/null; rm -f /tmp/body' sh "$@"
 }
-# http_post PATH JSON [COOKIE] -> prints the response status line and headers
+# http_post PATH JSON [COOKIE] [HEADER...] -> prints the response status line and headers
 http_post() {
-  docker exec -e BODY="$2" -e COOKIE="${3:-}" -e TARGET="http://avsm-api:8081$1" "$RUNNER" sh -c '
-    if [ -n "$COOKIE" ]; then set -- --header "Cookie: $COOKIE"; fi
-    wget -S -O /dev/null --header "Content-Type: application/json" --post-data "$BODY" "$@" "$TARGET" 2>&1 || true'
+  local target="http://avsm-api:8081$1" body="$2" cookie="${3:-}"
+  shift "$(( $# < 3 ? $# : 3 ))"
+  docker exec -e BODY="$body" -e COOKIE="$cookie" -e TARGET="$target" "${FROM:-$RUNNER}" sh -c '
+    n=$#; for h in "$@"; do set -- "$@" --header "$h"; done; shift "$n"
+    if [ -n "$COOKIE" ]; then set -- "$@" --header "Cookie: $COOKIE"; fi
+    wget -S -O /dev/null --header "Content-Type: application/json" --post-data "$BODY" "$@" "$TARGET" 2>&1 || true' sh "$@"
 }
-expect() { # expect PATH TOKEN STATUS BODY_FRAGMENT [COOKIE]
-  local response
-  response="$(http_get "$1" "$2" "${5:-}")"
-  [[ "$response" == *"HTTP/1.1 $3"* ]] || { printf '%s\n' "$response" >&2; fail "GET $1: expected HTTP $3"; }
-  [[ -z "$4" || "$response" == *"$4"* ]] || { printf '%s\n' "$response" >&2; fail "GET $1: body lacks $4"; }
+# expect_post PATH JSON STATUS [COOKIE] [HEADER...] -> prints the response
+expect_post() {
+  local path="$1" body="$2" want="$3" response
+  shift 3
+  response="$(http_post "$path" "$body" "$@")"
+  [[ "$response" == *"HTTP/1.1 $want"* ]] || { printf '%s\n' "$response" >&2; fail "POST $path: expected HTTP $want"; }
   printf '%s' "$response"
+}
+# session_cookie RESPONSE -> the Cookie header value from a sign-in response
+session_cookie() {
+  printf '%s\n' "$1" | grep -m1 -i 'Set-Cookie: __Host-avsm_session=' | sed 's/.*\(__Host-avsm_session=[^;]*\);.*/\1/'
+}
+login_body() { printf '{"username":"%s","password":"%s"}' "$1" "$2"; }
+expect() { # expect PATH TOKEN STATUS BODY_FRAGMENT [COOKIE] [HEADER...]
+  local path="$1" token="$2" want="$3" fragment="$4" response
+  shift 4
+  response="$(http_get "$path" "$token" "$@")"
+  [[ "$response" == *"HTTP/1.1 $want"* ]] || { printf '%s\n' "$response" >&2; fail "GET $path: expected HTTP $want"; }
+  [[ -z "$fragment" || "$response" == *"$fragment"* ]] || { printf '%s\n' "$response" >&2; fail "GET $path: body lacks $fragment"; }
+  printf '%s' "$response"
+}
+# wait_for_status PATH TOKEN COOKIE STATUS: the documented 30-second cache
+# means a revoked credential may keep working briefly. Each credential fails
+# at most once here, so the failed-sign-in lockout is never reached.
+wait_for_status() {
+  local start=$SECONDS
+  until [[ "$(http_get "$1" "$2" "$3")" == *"HTTP/1.1 $4"* ]]; do
+    (( SECONDS - start <= 40 )) || fail "GET $1 did not return $4 within 40 seconds"
+    sleep 2
+  done
+  (( SECONDS - start <= 35 )) || fail "GET $1 took $((SECONDS - start)) seconds to return $4, want at most 30"
 }
 
 step "Probing the running API"
@@ -210,24 +255,81 @@ token_line="$(docker exec "$API" /app/avsm-api token list | grep 'Integration te
 [[ "$token_line" != *never* && "$token_line" != *"$TOKEN"* ]] || fail "token list does not show when the token was last used, or shows the token"
 
 step "Signing in to the dashboard with a session cookie"
-LOGIN_BODY="{\"username\":\"TESTER\",\"password\":\"$USER_PASSWORD\"}"
-[[ "$(http_post /auth/login '{"username":"tester","password":"wrong password"}')" == *"HTTP/1.1 401"* ]] || fail "wrong password was not refused"
-login="$(http_post /auth/login "$LOGIN_BODY")"
-[[ "$login" == *"HTTP/1.1 200"* ]] || { printf '%s\n' "$login" >&2; fail "sign-in failed"; }
+LOGIN_BODY="$(login_body TESTER "$USER_PASSWORD")"
+expect_post /auth/login "$(login_body tester 'wrong password')" 401 >/dev/null
+login="$(expect_post /auth/login "$LOGIN_BODY" 200)"
 set_cookie="$(printf '%s\n' "$login" | grep -m1 -i 'Set-Cookie: __Host-avsm_session=')"
 for attribute in "Path=/" "HttpOnly" "Secure" "SameSite=Strict"; do
   [[ "$set_cookie" == *"$attribute"* ]] || fail "session cookie lacks $attribute"
 done
-SESSION="$(printf '%s\n' "$set_cookie" | sed 's/.*__Host-avsm_session=\([^;]*\);.*/\1/')"
-COOKIE="__Host-avsm_session=$SESSION"
+COOKIE="$(session_cookie "$login")"
+SESSION="${COOKIE#__Host-avsm_session=}"
 expect /auth/session "" 200 '"username":"tester"' "$COOKIE" >/dev/null
 expect /api/v1/clients "" 200 '"clientname":"HOLT_155"' "$COOKIE" >/dev/null
-[[ "$(http_post /auth/logout '{}' "$COOKIE")" == *"HTTP/1.1 204"* ]] || fail "sign-out failed"
+expect_post /auth/logout '{}' 204 "$COOKIE" >/dev/null
 expect /api/v1/info "" 401 "" "$COOKIE" >/dev/null
 [[ "$(psql_admin -Atc "SELECT count(*) FROM avsm_auth.sessions")" == 0 ]] || fail "sign-out left the session in the database"
 
+step "Refusing sign-in requests from other sites"
+expect_post /auth/login "$LOGIN_BODY" 403 "" "Origin: https://evil.example.edu" >/dev/null
+expect_post /auth/login "$LOGIN_BODY" 403 "" "Sec-Fetch-Site: cross-site" >/dev/null
+expect_post /auth/login "$LOGIN_BODY" 200 "" "Origin: http://avsm-api:8081" "Sec-Fetch-Site: same-origin" >/dev/null
+
+step "Revoking a token and disabling a user on the running server"
+REVOKED_PASSWORD="revoked pass $(random_hex)"
+add_user revoked "$REVOKED_PASSWORD"
+REVOKED_COOKIE="$(session_cookie "$(expect_post /auth/login "$(login_body revoked "$REVOKED_PASSWORD")" 200)")"
+# Use both once more so the server has them cached.
+expect /api/v1/info "$TOKEN" 200 "" >/dev/null
+expect /api/v1/info "" 200 "" "$REVOKED_COOKIE" >/dev/null
+docker exec "$API" /app/avsm-api token revoke "Integration test" >/dev/null || fail "token revoke failed"
+docker exec "$API" /app/avsm-api user disable revoked >/dev/null || fail "user disable failed"
+wait_for_status /api/v1/info "$TOKEN" "" 403
+wait_for_status /api/v1/info "" "$REVOKED_COOKIE" 401
+expect_post /auth/login "$(login_body revoked "$REVOKED_PASSWORD")" 401 >/dev/null
+docker exec "$API" /app/avsm-api user enable revoked >/dev/null || fail "user enable failed"
+expect_post /auth/login "$(login_body revoked "$REVOKED_PASSWORD")" 200 >/dev/null
+
 api_logs="$(docker logs "$API" 2>&1)"
-for secret in "$TOKEN" "$UNUSED_TOKEN" "$READER_PASSWORD" "$AUTH_PASSWORD" "$USER_PASSWORD" "$SESSION"; do
+for secret in "$TOKEN" "$UNUSED_TOKEN" "$READER_PASSWORD" "$AUTH_PASSWORD" "$USER_PASSWORD" "$SESSION" "$REVOKED_PASSWORD" "${REVOKED_COOKIE#*=}"; do
+  [[ "$api_logs" != *"$secret"* ]] || fail "API logs leaked a secret"
+done
+
+step "Restarting with allow-lists and a trusted proxy"
+# The runner acts as the reverse proxy. The dashboard network is a
+# documentation range that only appears through X-Forwarded-For.
+RUNNER_IP="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$RUNNER")"
+[[ "$RUNNER_IP" =~ ^[0-9.]+$ ]] || fail "could not read the runner's address"
+start_api -e API_ALLOWED_NET="$RUNNER_IP/32" -e DASHBOARD_ALLOWED_NET=203.0.113.0/24 -e TRUSTED_PROXY_NET="$RUNNER_IP/32"
+ALLOW_TOKEN="$(docker exec "$API" /app/avsm-api token create --name "Allow-list test")" || fail "token create failed"
+expect /api/v1/info "$ALLOW_TOKEN" 200 "" >/dev/null
+expect /api/v1/info "$ALLOW_TOKEN" 403 "" "" "X-Forwarded-For: 203.0.113.9" >/dev/null
+expect_post /auth/login "$LOGIN_BODY" 403 >/dev/null
+expect_post /auth/login "$LOGIN_BODY" 200 "" "X-Forwarded-For: 203.0.113.10" >/dev/null
+# The client is the rightmost address that is not a trusted proxy, so an
+# address the client wrote itself on the left is ignored.
+expect_post /auth/login "$LOGIN_BODY" 200 "" "X-Forwarded-For: 198.51.100.7, 203.0.113.10" >/dev/null
+expect_post /auth/login "$LOGIN_BODY" 403 "" "X-Forwarded-For: 203.0.113.10, 198.51.100.7" >/dev/null
+expect_post /auth/login "$LOGIN_BODY" 403 "" "X-Forwarded-For: not-an-address" >/dev/null
+# Another container is not a trusted proxy: its X-Forwarded-For is ignored,
+# and only /health is open to it.
+FROM="$PG" expect_post /auth/login "$LOGIN_BODY" 403 "" "X-Forwarded-For: 203.0.113.10" >/dev/null
+FROM="$PG" expect /api/v1/info "$ALLOW_TOKEN" 403 "" >/dev/null
+FROM="$PG" expect /health "" 200 '{"ok":true}' >/dev/null
+
+step "Locking a username after 5 failed sign-ins from different addresses"
+LOCKED_PASSWORD="locked pass $(random_hex)"
+add_user locked "$LOCKED_PASSWORD"
+for host in 21 22 23 24 25; do
+  expect_post /auth/login "$(login_body locked 'wrong password')" 401 "" "X-Forwarded-For: 203.0.113.$host" >/dev/null
+done
+# Each address failed only once, so this is the username lockout: even the
+# right password is refused, while other users still sign in.
+expect_post /auth/login "$(login_body locked "$LOCKED_PASSWORD")" 429 "" "X-Forwarded-For: 203.0.113.26" >/dev/null
+expect_post /auth/login "$LOGIN_BODY" 200 "" "X-Forwarded-For: 203.0.113.26" >/dev/null
+
+api_logs="$(docker logs "$API" 2>&1)"
+for secret in "$ALLOW_TOKEN" "$USER_PASSWORD" "$LOCKED_PASSWORD"; do
   [[ "$api_logs" != *"$secret"* ]] || fail "API logs leaked a secret"
 done
 
