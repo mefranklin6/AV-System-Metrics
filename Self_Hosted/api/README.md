@@ -12,6 +12,8 @@ the room and device usage events stored by the self-hosted ingest service.
 - It keeps a **live status** of every room: which rooms are reporting, which
   devices are connected, and what may need someone's attention, updated
   within about a second of a processor's report arriving.
+- It hosts the **[Monitoring Dashboard](../../monitoring_dashboard_app/monitoring_dashboard_app/README.md)**,
+  the help desk's live view of every room, at `https://<server>:8443/`.
 - It is a separate program (`avsm-api`) in its own container image
   (`ghcr.io/mefranklin6/av-system-metrics/avsm-api`) with its own database
   accounts.
@@ -21,9 +23,9 @@ The machine-readable API description is [`openapi.yaml`](openapi.yaml)
 load it into Swagger UI, Postman, Insomnia, or a client code generator.
 
 ```text
-Visualizer / your app ──HTTPS──> avsm-api ──(metrics_reader, read-only)──────> PostgreSQL
-                                          ──(avsm_auth, users and tokens only)──┘
-Control processors ──HTTP──> metrics-ingest ──(metrics_user)────────────────────┘
+Dashboard / Visualizer / your app ──HTTPS──> avsm-api ──(metrics_reader, read-only)──────> PostgreSQL
+                                                      ──(avsm_auth, users and tokens only)──┘
+Control processors ──HTTP──> metrics-ingest ──(metrics_user)────────────────────────────────┘
 ```
 
 ## Contents
@@ -59,9 +61,9 @@ API, still cannot change or destroy your data. Each layer works on its own:
 | Column-level grants | `metrics_reader` may `SELECT` only `id, clientname, event_timestamp, metric, action, event_id, received_at` from `metric_events`, plus `heartbeat_purge_status` and `client_status` (each room's last-seen times and latest heartbeat status, without addresses). It cannot read `source_ip` or `sort_key`, and holds no `INSERT`, `UPDATE`, `DELETE`, or `TRUNCATE` privilege. It cannot create tables or schemas, temporary tables, or large objects: provisioning revokes PostgreSQL's default `TEMPORARY` database privilege and `EXECUTE` on `lo_create`, `lo_creat`, `lo_from_bytea`, and `lo_put` from `PUBLIC` (only the database owner, a superuser, keeps them). |
 | Read-only by default | The role's sessions default to `default_transaction_read_only = on` with `statement_timeout = 30s`, `idle_in_transaction_session_timeout = 60s`, and `lock_timeout = 5s`. These are defaults a session could change, so the grants above are what actually prevent writes. Every API query also runs in an explicit `READ ONLY` transaction, fully parameterized, with a 20-second request deadline and at most 5 database connections. |
 | Startup self-check | Before listening, the API checks both database sessions. It **refuses to start** if the `metrics_reader` session is not read-only by default, if the role is a superuser or can create roles/databases, bypass row-level security, replicate, or `SET ROLE` to another role, if it holds any table- or column-level `INSERT` or `UPDATE` privilege or `DELETE`/`TRUNCATE` on the tables it reads, if it can create objects in `public`, schemas or temporary tables in the database, or large objects, if it can read `source_ip` or `sort_key`, or if it can change or cannot read `client_status`. It also refuses if the `avsm_auth` role has any of those attributes or any privilege on `metric_events` or `client_status`. There is no override. |
-| Network allow-lists | `API_ALLOWED_NET` limits which client IP addresses may use API tokens, and `DASHBOARD_ALLOWED_NET` which may sign in (CIDR lists; when empty, sign-in follows `API_ALLOWED_NET`). `X-Forwarded-For` is used only from the reverse proxies listed in `TRUSTED_PROXY_NET` (see [Reverse proxy examples](#reverse-proxy-examples)). |
+| Network allow-lists | `API_ALLOWED_NET` limits which client IP addresses may use API tokens, and `DASHBOARD_ALLOWED_NET` which may open the dashboard and sign in (CIDR lists; when empty, both follow `API_ALLOWED_NET`). `X-Forwarded-For` is used only from the reverse proxies listed in `TRUSTED_PROXY_NET` (see [Reverse proxy examples](#reverse-proxy-examples)). |
 | Rate limiting | Requests with a valid token or session: about 10 per second (bursts of 40) and at most 3 at a time, per token or user and client address. Requests without valid credentials and sign-in attempts: about 10 per second per client address. Ten failed sign-ins or tokens within 5 minutes block further failing attempts from that address for 15 minutes, and 5 failed sign-ins for one username within 15 minutes block that username for 15 minutes. Valid credentials are never blocked by the address lockout, so wrong tokens sent through a shared reverse proxy cannot lock out everyone else. |
-| Browser hardening | No CORS by default; only exact origins listed in `API_CORS_ORIGINS` are allowed (never `*`), and never for sign-in. Every response the API writes carries `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, and `X-Frame-Options: DENY`. Data endpoints accept only `GET`, `HEAD`, and `OPTIONS`; only the sign-in endpoints accept `POST`. |
+| Browser hardening | No CORS by default; only exact origins listed in `API_CORS_ORIGINS` are allowed (never `*`), and never for sign-in. Every response the API writes carries `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, and `X-Frame-Options: DENY`. Data endpoints accept only `GET`, `HEAD`, and `OPTIONS`; only the sign-in endpoints accept `POST`. The dashboard's files are served with `Cache-Control: no-cache`, an ETag, and a policy that keeps every request on the server: `Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'none'`. |
 | Encryption in transit | The API serves HTTPS itself (TLS 1.2 or newer, HTTP/2), with a generated test certificate (`TLS_MODE=self-signed`, the default) or your campus CA's certificate (`provided`). The generated certificate authority can only sign the names in `TLS_HOSTNAMES`. `Strict-Transport-Security` is sent only with a provided certificate. `TLS_MODE=off` serves plain HTTP for a TLS reverse proxy; use it only on a trusted network, because the token travels in every request. See [Certificates](#certificates). |
 | Disabling revokes access | Setting `ENABLE_API=false` and restarting runs `api-db-disable`, which sets `metrics_reader` and `avsm_auth` to `NOLOGIN` and ends their open sessions. |
 | No secrets in output | Error responses never repeat request values or database errors. Logs never contain tokens, passwords, or session cookies. |
@@ -69,8 +71,8 @@ API, still cannot change or destroy your data. Each layer works on its own:
 Requests are checked in this order:
 
 1. Client address allow-list (`/health` is exempt): `API_ALLOWED_NET` for
-   requests with a token, `DASHBOARD_ALLOWED_NET` for sign-in and session
-   cookies, either for everything else.
+   requests with a token, `DASHBOARD_ALLOWED_NET` for the dashboard, sign-in
+   and session cookies, either for everything else.
 2. Sign-in requests (`/auth/`) go to [Users and API tokens](#users-and-api-tokens).
 3. HTTP method. Anything other than `GET` or `HEAD` on an `/api/` path, and
    every request to `/health`, `/openapi.yaml`, a path outside `/api/`, or a
@@ -176,8 +178,11 @@ already running.
 6. **Install the certificate authority** on every device that will use the
    API (self-signed mode only). See [Certificates](#certificates).
 
-7. **Open the firewall** for trusted admin and reporting workstations to the
-   API port only. Control processors never need access to it. To publish
+7. **Open the dashboard** at `https://<server>:8443/` and sign in with an
+   account from step 5.
+
+8. **Open the firewall** for trusted admin, help desk and reporting
+   workstations to the API port only. Control processors never need access to it. To publish
    the API through a reverse proxy instead, see
    [Reverse proxy examples](#reverse-proxy-examples).
 
@@ -621,7 +626,7 @@ The full list below is for people who run the binary or image directly.
 | `TLS_HOSTNAMES` | for `self-signed` | Comma-separated host names and IP addresses for the certificate. No wildcards. |
 | `TLS_DIR` | no | `self-signed` only: writable directory for the generated CA and certificate. Default `/var/lib/avsm-api/tls`. |
 | `API_ALLOWED_NET` | no | Comma-separated CIDR allow-list (at most 256 entries) for requests with an API token, e.g. `10.20.0.0/16,192.0.2.10/32`. Empty allows any address that can reach the port. |
-| `DASHBOARD_ALLOWED_NET` | no | CIDR allow-list for sign-in and session cookies, in the same format. Empty uses `API_ALLOWED_NET`. |
+| `DASHBOARD_ALLOWED_NET` | no | CIDR allow-list for the dashboard, sign-in and session cookies, in the same format. Empty uses `API_ALLOWED_NET`. |
 | `TRUSTED_PROXY_NET` | no | CIDR list of reverse proxies whose `X-Forwarded-For` header is used. Empty ignores the header. |
 | `SESSION_IDLE_TIMEOUT` | no | Sign-in session ends after this long without a request: `5m` to `30d`, written as minutes, hours, or days (`30m`, `12h`, `7d`). Default `12h`. |
 | `SESSION_MAX_AGE` | no | Sign-in session ends this long after sign-in, at least the idle timeout: `1h` to `90d`. Default `7d`. |
@@ -714,6 +719,7 @@ session before calling an HTTPS address.
 | `GET /health` | none | Database reachability (`{"ok":true}` or 503 `{"ok":false}`) |
 | `GET /openapi.yaml` | none | This API's OpenAPI 3.1 description |
 | `GET /ca.crt` | none | The generated certificate authority to install on devices (`TLS_MODE=self-signed` only) |
+| `GET /` | none | The [Monitoring Dashboard](../../monitoring_dashboard_app/monitoring_dashboard_app/README.md) web app (and its files), which then signs in |
 | `GET /api/v1/info` | token | Server time, data coverage, heartbeat purge status, TLS mode and certificate expiry |
 | `GET /api/v1/clients` | token | Rooms seen in a range with counts and last-seen times |
 | `GET /api/v1/events` | token | Raw events, paginated |
@@ -1260,11 +1266,13 @@ bash Self_Hosted/api/api_integration_test.sh
 
 It performs the following:
 
-1. Builds the image and provisions twice.
+1. Builds the image with the dashboard's web build (`API_IT_WEB_DIR`, or a
+   one-file stand-in) and provisions twice.
 2. Checks that the server refuses to start with the superuser role.
 3. Creates users and tokens with the CLI, then probes the running API with a
-   token and a sign-in session, including cross-site sign-in and revoking a
-   token and disabling a user while the server runs.
+   token and a sign-in session, including cross-site sign-in, revoking a
+   token and disabling a user while the server runs, and serving the
+   dashboard.
 4. Restarts the server with allow-lists and a trusted proxy and checks them
    with real container addresses, including the username lockout.
 5. Runs the database-backed Go tests.
@@ -1285,8 +1293,17 @@ endpoints), `authstore.go` (sign-in SQL and its self-check), `credentials.go`
 `monitor.go` (live status rules), `monitor_text.go` (attention summaries),
 `monitor_pg.go` (live status queries and change listener),
 `status_handlers.go` (live status endpoints), `stream.go` (live stream),
+`webapp.go` (serves the dashboard's web build from `/app/web`, or `WEB_DIR`),
 `store.go` (read-only SQL and the startup self-check), `provision.go` (roles,
 grants, indexes), `tlsconf.go`, `ratelimit.go`, `cursor.go`, and
 `openapi.yaml` (embedded into the binary).
 Keep `openapi.yaml`, this README, and the handlers in sync when you change the
 API; `TestOpenAPIDocumentsEveryRoute` catches missing routes.
+
+The image takes the dashboard from a `dashboard` build context; without one
+it serves the API only:
+
+```bash
+(cd monitoring_dashboard_app/monitoring_dashboard_app && flutter build web --release --no-web-resources-cdn)
+docker build --build-context dashboard=monitoring_dashboard_app/monitoring_dashboard_app/build/web -t avsm-api Self_Hosted/api
+```

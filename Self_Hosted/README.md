@@ -21,7 +21,7 @@ Docker Compose Stack stands up:
 - `metrics-ingest` - the Go HTTP ingest service, published at `ghcr.io/mefranklin6/av-system-metrics/metrics-ingest`
 - `postgres` - PostgreSQL Alpine from DockerHub
 - `postgres_data` - named Docker volume for database persistence
-- `avsm-api` - optional, off by default: a read-only reporting API for the Metrics Visualizer and your own apps. See [API server (optional)](#api-server-optional).
+- `avsm-api` - optional, off by default: a read-only reporting API for the Metrics Visualizer and your own apps, which also hosts the Monitoring Dashboard. See [API server (optional)](#api-server-optional).
 
 PostgreSQL is only available inside the Compose network by default. Set `EXPOSE_DATABASE=true` in `.env` when you need to publish it for pgAdmin or similar database tools.
 
@@ -304,7 +304,7 @@ When `ENABLE_API=true`, Compose adds two services from `docker-compose.api-true.
 
    In the app they open **Data source > Connect to the Analytics API**, enter the address and token, and choose **Test connection**, then **Load data**. For the web build of the Visualizer, also list the site it is served from in `API_CORS_ORIGINS` (step 2). To revoke access later, see the [security notes](#api-server-security-notes). Users who should not have API access can still use a [CSV export](#exporting-a-csv-for-the-metrics-visualizer).
 
-The API server also keeps a live status of every room (online or offline, device connections, and attention items) and streams each change to apps as it happens. `MONITOR_OFFLINE_MIN`, `MONITOR_FLAP_WINDOW`, `MONITOR_FLAP_MIN_CHANGES`, and `STATUS_LOOKBACK_DAYS` tune its rules; the defaults suit most sites. See [Live status](/Self_Hosted/api/README.md#live-status).
+The API server also keeps a live status of every room (online or offline, device connections, and attention items) and streams each change to apps as it happens. The [Monitoring Dashboard](/monitoring_dashboard_app/monitoring_dashboard_app/README.md) shows it to the help desk at `https://<server>:8443/`: people sign in with the accounts from step 4. `MONITOR_OFFLINE_MIN`, `MONITOR_FLAP_WINDOW`, `MONITOR_FLAP_MIN_CHANGES`, and `STATUS_LOOKBACK_DAYS` tune its rules; the defaults suit most sites. See [Live status](/Self_Hosted/api/README.md#live-status).
 
 Optional resource and image settings are `API_IMAGE`, `API_PULL_POLICY`, `API_CPUS`, `API_MEMORY_LIMIT`, and `API_PIDS_LIMIT`. `API_PROVISION_TIMEOUT` (default `15m`, in whole hours, minutes, or seconds) bounds the provisioning job; the API starts only after provisioning finishes, and the updater waits that long plus three minutes. Raise it for a very large `metric_events` table.
 

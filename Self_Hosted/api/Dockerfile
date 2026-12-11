@@ -1,5 +1,11 @@
 # syntax=docker/dockerfile:1
 ARG GO_VERSION=1.27
+
+# The Monitoring Dashboard's web build (flutter build web). CI supplies it
+# with --build-context dashboard=<build/web>; an image built without it
+# serves the API only.
+FROM scratch AS dashboard
+
 FROM golang:${GO_VERSION}-alpine AS build
 
 WORKDIR /src
@@ -27,6 +33,8 @@ LABEL org.opencontainers.image.description="AV-System-Metrics optional API serve
 WORKDIR /app
 COPY --from=build --chown=65532:65532 --chmod=0555 /out/avsm-api /app/avsm-api
 COPY --from=build --chown=65532:65532 /out/state /var/lib/avsm-api
+# Owned by root, so the runtime user can read but not change it.
+COPY --from=dashboard / /app/web/
 USER 65532:65532
 EXPOSE 8443
 HEALTHCHECK --interval=30s --timeout=3s --start-period=15s --retries=3 CMD ["/app/avsm-api", "healthcheck"]

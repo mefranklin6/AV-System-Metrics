@@ -69,6 +69,12 @@ After initial setup and deployment, you will end up with a database containing u
 
 You can then analyze the data with scripts or visualize it in tools like PowerBI. The self-hosted PostgreSQL deployment can also publish a database port for pgAdmin or similar tools when explicitly enabled in its `.env` file. ![power_bi_example](/images/power_bi_example.png)
 
+## Live Monitoring (Optional)
+
+The [Monitoring Dashboard](/monitoring_dashboard_app/monitoring_dashboard_app/README.md) gives your help desk a live view of every room: which rooms stopped reporting, which devices are disconnected, and which keep changing state, within seconds of it happening. It states facts only, such as "Projector 1 in SCI-101 changed between Connected and Disconnected 6 times in the last 30 minutes".
+
+The self-hosted [API server](/Self_Hosted/api/README.md) hosts it, so people open it in a browser on a computer or phone and sign in with an account you create. It targets WCAG 2.2 AA accessibility.
+
 ## Reporting and Visualization (Optional)
 
 Two optional add-ons help you get answers out of the data. Both are read-only: they never change the metrics database, and they are separate from data collection, so turning them on or off does not change how your control processors send metrics.

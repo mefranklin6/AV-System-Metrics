@@ -117,6 +117,20 @@ func runServer() error {
 	authStore := newPGAuthStore(authDB)
 	srv := newServer(cfg, newPGStore(db), authStore)
 	srv.setCertSource(certs)
+	webDir := strings.TrimSpace(os.Getenv("WEB_DIR"))
+	if webDir == "" {
+		webDir = defaultWebDir
+	}
+	web, err := loadWebApp(os.DirFS(webDir))
+	if err != nil {
+		return err
+	}
+	if web == nil {
+		log.Printf("avsm-api: no dashboard web build in %s; serving the API only", webDir)
+	} else {
+		log.Printf("avsm-api: serving the Monitoring Dashboard from %s (%d files)", webDir, len(web.files)-1)
+	}
+	srv.setWebApp(web)
 	go srv.auth.run(ctx)
 	go newMonitorRunner(srv.monitor, newPGStore(db), pgListen(cfg.databaseURL)).run(ctx)
 	httpServer := newHTTPServer(cfg, srv)

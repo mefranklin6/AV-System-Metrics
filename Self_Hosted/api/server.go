@@ -48,6 +48,7 @@ type routeHandler func(w http.ResponseWriter, r *http.Request)
 type server struct {
 	cfg        config
 	certs      *certSource // nil when TLS_MODE=off
+	web        *webApp     // nil when the image has no dashboard build
 	store      store
 	auth       *authenticator
 	monitor    *monitor
@@ -101,6 +102,9 @@ func (s *server) setCertSource(certs *certSource) {
 	}
 }
 
+// setWebApp serves the dashboard's web build at / (nil serves none).
+func (s *server) setWebApp(web *webApp) { s.web = web }
+
 // ServeHTTP enforces, in order: the allow-list for the client address and
 // credential, method, authentication with its rate limits, then the route
 // handler (parameters, query).
@@ -125,6 +129,10 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		corsAllowed = s.applyCORS(header, origin)
 	}
 	handler, known := s.route(path)
+	isApp := false
+	if !known && !isAPI && !isAuth && s.web.has(path) {
+		handler, known, isApp = s.web.serve, true, true
+	}
 
 	peer, ok := s.clientAddr(r)
 	if !ok {
@@ -135,7 +143,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// /health stays reachable for container and load-balancer probes; it only
 	// reports whether the database is reachable.
 	if path != "/health" {
-		if allowed, lists := s.addressAllowed(peer, isAuth, isAPI, cred); !allowed {
+		if allowed, lists := s.addressAllowed(peer, isAuth || isApp, isAPI, cred); !allowed {
 			s.denyLog.printf("avsm-api: rejected request from address outside %s: %s", lists, peer)
 			writeError(w, http.StatusForbidden, codeForbidden, "Your network address is not allowed to use this server.")
 			return
@@ -314,10 +322,11 @@ func credentialOf(r *http.Request) credential {
 }
 
 // addressAllowed applies API_ALLOWED_NET to bearer-token requests and
-// DASHBOARD_ALLOWED_NET to sign-in and session requests. Other requests (the
+// DASHBOARD_ALLOWED_NET to the dashboard, sign-in and session requests
+// (isDashboard covers the first two). Other requests (the
 // OpenAPI document, the CA certificate, requests without credentials) are
 // allowed from either list. It also returns the list names for logging.
-func (s *server) addressAllowed(peer netip.Addr, isAuth, isAPI bool, cred credential) (bool, string) {
+func (s *server) addressAllowed(peer netip.Addr, isDashboard, isAPI bool, cred credential) (bool, string) {
 	dashboard, dashboardName := s.cfg.dashboardNets, "DASHBOARD_ALLOWED_NET"
 	if len(dashboard) == 0 {
 		// Unset: sign-in is limited like the API, so enabling sign-in never
@@ -325,7 +334,7 @@ func (s *server) addressAllowed(peer netip.Addr, isAuth, isAPI bool, cred creden
 		dashboard, dashboardName = s.cfg.allowedNets, "API_ALLOWED_NET"
 	}
 	switch {
-	case isAuth || (isAPI && cred == credSession):
+	case isDashboard || (isAPI && cred == credSession):
 		return inNets(peer, dashboard, true), dashboardName
 	case isAPI && cred == credBearer:
 		return inNets(peer, s.cfg.allowedNets, true), "API_ALLOWED_NET"

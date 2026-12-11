@@ -2,15 +2,20 @@ name: Self-Hosted GHCR
 
 # Operators download the Compose files and scripts straight from main, so pull
 # requests run every test before merge. Images are published only on push and
-# manual runs.
+# manual runs. The avsm-api image includes the Monitoring Dashboard's web
+# build, so changes to the dashboard or its client package publish it too.
 on:
   push:
     paths:
       - "Self_Hosted/**"
+      - "monitoring_dashboard_app/**"
+      - "packages/avsm_client/**"
       - ".github/workflows/self-hosted-ghcr.yml"
   pull_request:
     paths:
       - "Self_Hosted/**"
+      - "monitoring_dashboard_app/**"
+      - "packages/avsm_client/**"
       - ".github/workflows/self-hosted-ghcr.yml"
   workflow_dispatch:
 
@@ -200,7 +205,25 @@ jobs:
         working-directory: ./Self_Hosted/api
         run: go test -race -count=1 ./...
 
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          # The release monitoring-dashboard-app.yml tests with.
+          channel: stable
+          flutter-version: 3.50.1
+          cache: true
+
+      # Sites may have no internet access, so the build bundles CanvasKit
+      # and fonts instead of loading them from a CDN.
+      - name: Build the Monitoring Dashboard for the web
+        working-directory: ./monitoring_dashboard_app/monitoring_dashboard_app
+        run: |
+          flutter pub get
+          flutter build web --release --no-web-resources-cdn
+
       - name: Test API server with PostgreSQL
+        env:
+          API_IT_WEB_DIR: ${{ github.workspace }}/monitoring_dashboard_app/monitoring_dashboard_app/build/web
         run: bash ./Self_Hosted/api/api_integration_test.sh
 
       - name: Normalize image name
@@ -236,6 +259,7 @@ jobs:
         with:
           context: ./Self_Hosted/api
           file: ./Self_Hosted/api/Dockerfile
+          build-contexts: dashboard=./monitoring_dashboard_app/monitoring_dashboard_app/build/web
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

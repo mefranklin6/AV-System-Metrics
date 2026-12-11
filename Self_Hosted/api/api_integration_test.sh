@@ -5,14 +5,17 @@ set -Eeuo pipefail
 # PostgreSQL 18 on a private, --internal Docker network: no published ports,
 # no host mounts, no persistent volumes, no internet access for the test
 # containers. It
-#   1. builds the production image (or uses API_IT_IMAGE),
+#   1. builds the production image with a dashboard web build (the real one
+#      from API_IT_WEB_DIR, or a one-file stand-in), or uses API_IT_IMAGE,
+#      which must include a dashboard build,
 #   2. applies ../schema.sql (the ingest schema) and seeds sample rows,
 #   3. runs `avsm-api provision` twice (idempotency),
 #   4. proves the server refuses to start with the superuser role,
 #   5. starts the API as metrics_reader and avsm_auth, creates a token and a
 #      user with the admin commands, and probes it from another container
 #      (bearer tokens, sign-in, session cookie, sign-out, cross-site sign-in,
-#      and revoking a token and disabling a user on the running server),
+#      revoking a token and disabling a user on the running server, and
+#      serving the dashboard),
 #   6. restarts it with allow-lists and a trusted proxy and checks them with
 #      real container addresses, plus the username lockout across addresses,
 #   7. runs the database-backed Go tests (db_integration_test.go) from another
@@ -62,7 +65,14 @@ trap cleanup EXIT
 
 if [[ -z "${API_IT_IMAGE:-}" ]]; then
   step "Building avsm-api image"
-  docker build --quiet --tag "$IMAGE" "$SOURCE_DIR" >/dev/null
+  WEB_DIR="${API_IT_WEB_DIR:-}"
+  if [[ -z "$WEB_DIR" ]]; then
+    WEB_DIR="$WORK_DIR/web"
+    mkdir -p "$WEB_DIR"
+    printf '<!DOCTYPE html><html lang="en"><title>AV Monitoring Dashboard</title></html>\n' > "$WEB_DIR/index.html"
+  fi
+  [[ -f "$WEB_DIR/index.html" ]] || fail "no dashboard web build in $WEB_DIR"
+  docker build --quiet --tag "$IMAGE" --build-context dashboard="$WEB_DIR" "$SOURCE_DIR" >/dev/null
 fi
 
 step "Cross-compiling the Go test binary"
@@ -253,6 +263,11 @@ expect '/api/v1/summary?client=BSS_245' "$TOKEN" 200 '"metric":"hdmi"' >/dev/nul
 expect '/api/v1/heartbeats?bucket=day' "$TOKEN" 200 '"bucket":"day"' >/dev/null
 expect '/api/v1/events?limit=0' "$TOKEN" 400 "" >/dev/null
 expect /api/v1/nope "$TOKEN" 404 "" >/dev/null
+expect / "" 200 '<title>AV Monitoring Dashboard</title>' >/dev/null
+expect /index.html "" 200 '<title>AV Monitoring Dashboard</title>' >/dev/null
+web_headers="$(docker exec "$RUNNER" sh -c 'wget -S -O /dev/null http://avsm-api:8081/ 2>&1' || true)"
+[[ "$web_headers" == *"'wasm-unsafe-eval'"* && "$web_headers" == *"Cache-Control: no-cache"* && "${web_headers,,}" == *'etag: "'* ]] ||
+  { printf '%s\n' "$web_headers" >&2; fail "the dashboard is served without its CSP, Cache-Control or ETag"; }
 token_line="$(docker exec "$API" /app/avsm-api token list | grep 'Integration test')" || fail "token list does not show the token"
 [[ "$token_line" != *never* && "$token_line" != *"$TOKEN"* ]] || fail "token list does not show when the token was last used, or shows the token"
 
@@ -313,6 +328,9 @@ expect_post /auth/login "$LOGIN_BODY" 200 "" "X-Forwarded-For: 203.0.113.10" >/d
 expect_post /auth/login "$LOGIN_BODY" 200 "" "X-Forwarded-For: 198.51.100.7, 203.0.113.10" >/dev/null
 expect_post /auth/login "$LOGIN_BODY" 403 "" "X-Forwarded-For: 203.0.113.10, 198.51.100.7" >/dev/null
 expect_post /auth/login "$LOGIN_BODY" 403 "" "X-Forwarded-For: not-an-address" >/dev/null
+# The dashboard itself follows DASHBOARD_ALLOWED_NET, like sign-in.
+expect / "" 403 "" >/dev/null
+expect / "" 200 '<title>AV Monitoring Dashboard</title>' "" "X-Forwarded-For: 203.0.113.10" >/dev/null
 # Another container is not a trusted proxy: its X-Forwarded-For is ignored,
 # and only /health is open to it.
 FROM="$PG" expect_post /auth/login "$LOGIN_BODY" 403 "" "X-Forwarded-For: 203.0.113.10" >/dev/null

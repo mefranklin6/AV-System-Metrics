@@ -14,6 +14,8 @@ AV control processors (Extron, Crestron, AMX, Q-SYS) send usage events (`clientn
 | `Self_Hosted_OLD/` | Deprecated adapter that keeps the archived ExtronDatabaseConnector HTTP contract (no auth header) but writes the same `metric_events` schema. Leave it alone unless the task is about it |
 | `Self_Hosted/api/` | Optional API server (`avsm-api`): a separate Go module and image that serves `metric_events` read-only to the visualizer and third-party apps (OpenAPI 3.1 spec in `openapi.yaml`). Off by default (`ENABLE_API` in `.env`). The visualizer's UI still calls it the "Analytics API" |
 | `visualizer_app/metrics_visualizer/` | Flutter "Metrics Visualizer" for AV managers: loads a CSV/psql export or reads from the API server, then computes usage, issue flags and forecasts on the client |
+| `monitoring_dashboard_app/monitoring_dashboard_app/` | Flutter "Monitoring Dashboard" for the help desk: live room and device status from the API server. Web first (the `avsm-api` image serves it at `/`); CI also builds Windows |
+| `packages/avsm_client/` | Pure-Dart client for the API server (RFC 9457 errors, sign-in, desktop CA trust, SSE, `LiveStatusSync`), used by the dashboard |
 
 ## Commands
 
@@ -75,6 +77,15 @@ flutter run -d windows
 flutter build web --release                    # not in CI; catches dart2js-only errors (e.g. int64 literals) that VM tests miss
 ```
 
+Monitoring dashboard (from `monitoring_dashboard_app/monitoring_dashboard_app/`) and its client package (from `packages/avsm_client/`). CI (`monitoring-dashboard-app.yml`) pins Flutter 3.50.1:
+
+```sh
+flutter analyze && flutter test                # includes meetsGuideline runs at 320/1280 px, 1x/2x text, every theme
+flutter build web --release --no-web-resources-cdn
+flutter build windows --release
+dart format --output=none --set-exit-if-changed . && dart analyze --fatal-infos && dart test   # in packages/avsm_client
+```
+
 ## Architecture and cross-cutting contracts
 
 ### The ingest contract is duplicated, so keep the copies in sync
@@ -124,7 +135,8 @@ Every client exposes the same API: `heartbeat()`, `start()`, `stop()`, `trace()`
 - Auth: apps send `Authorization: Bearer` with a named token created by the `token create` subcommand (`cli.go`); people sign in at `/auth/login` with users from `user add` and get a `__Host-avsm_session` cookie. Tokens and session IDs are stored as SHA-256 digests, passwords as argon2id (`credentials.go`). Lookups are cached for 30 s, so a revoke or disable takes up to 30 s. `API_ALLOWED_NET` applies to tokens and `DASHBOARD_ALLOWED_NET` (empty falls back to `API_ALLOWED_NET`) to sign-in and cookies; `X-Forwarded-For` is used only from `TRUSTED_PROXY_NET`. The username lockout is in memory, so the CLI cannot clear it.
 - Live status (`monitor.go`, `monitor_pg.go`, `status_handlers.go`) is an in-memory engine. It loads `client_status` and the latest state events after every (re)connect, then follows `LISTEN avsm_events`, so the ingest notify payloads in `Self_Hosted/store.go` are its input contract. Attention summaries (`monitor_text.go`) state facts only, with no causes, actions, clock times or elapsed times; `TestAttentionWording` checks them against a forbidden-word list.
 - The live stream (`stream.go`, `GET /api/v1/stream`, Server-Sent Events) is fed by the engine's publish hook, which runs while the engine is locked, so the stream position in a snapshot response matches the state it returns. Streams bypass the 3-in-progress limiter and have their own caps (5 per token or user and address, 200 per server). They re-check their credential every 30 s, and set a write deadline on every flush because the server's `WriteTimeout` would otherwise end them.
-- Errors are RFC 9457 `application/problem+json` with a `code` extension member. A change to endpoints, parameters or error codes must be made in `handlers.go`/`store.go`, `openapi.yaml`, `api/README.md`, and the Flutter client `lib/data/api_client.dart`.
+- Errors are RFC 9457 `application/problem+json` with a `code` extension member. A change to endpoints, parameters or error codes must be made in `handlers.go`/`store.go`, `openapi.yaml`, `api/README.md`, the visualizer's `lib/data/api_client.dart`, and `packages/avsm_client`.
+- The image serves the Monitoring Dashboard's web build (`webapp.go`, files from `/app/web`) at `/` with its own CSP, `no-cache` and content-digest ETags, under `DASHBOARD_ALLOWED_NET`. The Dockerfile takes the build from an optional `dashboard` build context; `self-hosted-ghcr.yml` builds it with Flutter and passes it, so **changes under `monitoring_dashboard_app/` or `packages/avsm_client/` also publish the `avsm-api` image to production installs**. Without the context the image serves the API only (the Compose integration test builds it that way).
 - TLS is built in (`tlsconf.go`): `TLS_MODE` is `self-signed` (Compose default; a name-constrained private CA and server certificate in the `api_tls` volume, CA served at `/ca.crt`), `provided` (`tls/tls.crt` and `tls/tls.key` mounted at `/tls`, reloaded on change) or `off` (the binary's default, for a TLS proxy). HSTS is sent only in `provided` mode. The port is 8443.
 - `update.sh` duplicates the API database-password, session-duration, live-status (`MONITOR_*`, `STATUS_LOOKBACK_DAYS`) and TLS checks from `config.go`/`provision.go`/`tlsconf.go`, and `api_integration_test.sh` repeats the `NOLOGIN` statement from the `-false` overlay. Keep those copies in sync.
 - Visualizer layout:
@@ -133,5 +145,6 @@ Every client exposes the same API: `heartbeat()`, `start()`, `stop()`, `trace()`
   - `lib/state`: `ChangeNotifier`s.
   - `lib/ui`: theme, shared accessible widgets and screens.
 - Event semantics come from the platform-neutral `Implementation_Guide.md` (repo root), which is the contract between control programs and the visualizer. The classifier's defaults implement its "Recommended" and "Also recognized" forms, and every rule is configurable in Settings. The Extron ControlScript template is only one implementation whose names the defaults accept, so do not add rules that assume a specific program. Never interpret what a control does: help-labelled events are counted, not explained. Issue text states what the data shows and suggests neutral follow-ups for AV analysts; it does not assume a help desk, tickets or training needs. `AVSM-System` is excluded from analysis.
-- Accessibility is a release requirement: target WCAG 2.2 AA, VPAT and higher-ed ITPR. Every chart needs a text summary and a table view. Every animation must go through the app's motion settings, which honor reduce motion. Screens are tested with `meetsGuideline` at 200% text and narrow widths. `ACCESSIBILITY.md` is the ACR/VPAT basis, so update it when behavior changes.
+- Monitoring dashboard: `LiveStatusSync` (in `packages/avsm_client`) applies a stream message to a dataset only when it comes from the same server instance with a position after that dataset's snapshot, and reloads everything on `reset`. Its wording follows the server's attention rules (facts only); `test/status/format_test.dart` uses the server's forbidden-word list. `lib/ui/theme/*` and `lib/ui/widgets/focus_ring.dart` are copies of the visualizer's files (same paths); keep them in sync. The app has its own `ACCESSIBILITY.md`.
+- Accessibility is a release requirement for both Flutter apps: target WCAG 2.2 AA, VPAT and higher-ed ITPR. Every chart needs a text summary and a table view. Every animation must go through the app's motion settings, which honor reduce motion. Screens are tested with `meetsGuideline` at 200% text and narrow widths. `ACCESSIBILITY.md` is the ACR/VPAT basis, so update it when behavior changes.
 - The root `.gitignore` started as a Python template. Its directory rules are anchored (`/lib/`, `/parts/`, ...) because unanchored ones silently excluded the app's `lib/` and `lib/ui/screens/parts/`, and `*.manifest` needs the explicit exception for `windows/runner/runner.exe.manifest`. Check `git status --ignored` when adding new folders.
