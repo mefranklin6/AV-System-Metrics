@@ -28,7 +28,9 @@ class FreshnessBar extends StatelessWidget {
 
     return Material(
       color: cs.surfaceContainer,
-      child: Padding(
+      // Full width, so the bar reads as one strip above every screen.
+      child: Container(
+        width: double.infinity,
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
         child: Wrap(
           spacing: 12,
