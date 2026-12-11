@@ -1,14 +1,14 @@
-# Rollout checklist: Analytics API and Metrics Visualizer
+# Rollout checklist: API server and Metrics Visualizer
 
-This is the ordered checklist for releasing the optional Analytics API and
+This is the ordered checklist for releasing the optional API server and
 the Metrics Visualizer, and for turning them on at a site. Steps 1 to 3 are
 done once by the repository maintainer. Steps 4 to 11 are done by each site's
 server administrator.
 
 Everything under `Self_Hosted/` that is merged to `main` reaches production
-installs on their next update. The Analytics API is off by default
-(`ENABLE_ANALYTICS_API=false`), and with it off the update only adds the
-`analytics-db-disable` job, which changes nothing on an install that never
+installs on their next update. The API server is off by default
+(`ENABLE_API=false`), and with it off the update only adds the
+`api-db-disable` job, which changes nothing on an install that never
 enabled the API.
 
 ## Maintainer (once)
@@ -17,14 +17,14 @@ enabled the API.
    Self-Hosted GHCR workflow (Go tests, shell tests, Compose integration test)
    and the Visualizer App workflow (`flutter analyze`, `flutter test`, web
    build).
-2. **Let CI publish the `analytics-api` image.** The push to `main` runs
+2. **Let CI publish the `avsm-api` image.** The push to `main` runs
    `.github/workflows/self-hosted-ghcr.yml`, which publishes
-   `ghcr.io/mefranklin6/av-system-metrics/analytics-api` with the tags `main`,
+   `ghcr.io/mefranklin6/av-system-metrics/avsm-api` with the tags `main`,
    `latest`, and `sha-<commit>`.
 3. **Make the new package public and link it to the repository.** A new
    container package under a personal account is private, so operators'
-   `docker compose pull` of `analytics-api` fails until this is done. On
-   GitHub open **Your profile > Packages > analytics-api > Package
+   `docker compose pull` of `avsm-api` fails until this is done. On
+   GitHub open **Your profile > Packages > avsm-api > Package
    settings**:
    - under **Danger Zone**, choose **Change visibility > Public**;
    - under **Manage Actions access** (or **Connect repository**), link it to
@@ -38,7 +38,7 @@ enabled the API.
 
    ```sh
    docker logout ghcr.io
-   docker pull ghcr.io/mefranklin6/av-system-metrics/analytics-api:main
+   docker pull ghcr.io/mefranklin6/av-system-metrics/avsm-api:main
    ```
 
    Optional: push a tag `visualizer-v<version>` to publish ready-to-run
@@ -56,19 +56,19 @@ enabled the API.
    bash update.latest.sh --ref "$AVSM_REF" && rm -f update.latest.sh
    ```
 
-   The updater adds the new `ANALYTICS_*` settings to `.env` with the API
+   The updater adds the new `API_*` settings to `.env` with the API
    turned off.
 5. **Generate secrets**: one token per person or app for
-   `ANALYTICS_API_TOKEN` (`openssl rand -hex 32` each) and one
-   `ANALYTICS_DB_PASSWORD` (`openssl rand -hex 24`).
-6. **Enable the API** in `.env` (`ENABLE_ANALYTICS_API=true`, the token list,
-   the database password, and `ANALYTICS_CORS_ORIGINS` if the web Visualizer
+   `API_TOKENS` (`openssl rand -hex 32` each) and one
+   `API_DB_PASSWORD` (`openssl rand -hex 24`).
+6. **Enable the API** in `.env` (`ENABLE_API=true`, the token list,
+   the database password, and `API_CORS_ORIGINS` if the web Visualizer
    will be used), then apply it with the updater or
    `docker compose up -d --remove-orphans`. See
    [Enabling](../README.md#enabling).
 7. **Check the API on the server**: `curl -fsS http://127.0.0.1:8081/health`
    and the `/api/v1/info` request with a token, and confirm the logs show
-   `analytics provisioning complete` and `passed the read-only self-check`.
+   `api provisioning complete` and `passed the read-only self-check`.
 8. **Set up the TLS reverse proxy and firewall.** Use the
    [reverse proxy examples](README.md#reverse-proxy-examples)
    (nginx, Caddy, IIS). Allow only the proxy, or trusted reporting
@@ -84,6 +84,6 @@ enabled the API.
     `Authorization` header, a wrong token gets `401` or `403`, and the API is
     not reachable from a network that should not have access.
 
-To revoke one person's access, remove their token from `ANALYTICS_API_TOKEN`
+To revoke one person's access, remove their token from `API_TOKENS`
 and run `docker compose up -d --remove-orphans`. To turn the API off, see
 [Disabling](../README.md#disabling).

@@ -402,8 +402,8 @@ readonly -a MANAGED_FILES=(
   docker-compose.yml
   docker-compose.database-expose-false.yml
   docker-compose.database-expose-true.yml
-  docker-compose.analytics-false.yml
-  docker-compose.analytics-true.yml
+  docker-compose.api-false.yml
+  docker-compose.api-true.yml
   .env.example
   update.sh
   maintenance.sh
@@ -568,13 +568,79 @@ merge_env() {
   ' "$base_template" "$local_env" "$new_template" > "$output_env"
 }
 
+# Settings renamed when the optional Analytics API became the API server
+# (avsm-api), as OLD=NEW pairs. They are renamed in both the previous template
+# and the local .env before the merge, so local values carry over under the
+# new names. ANALYTICS_API_IMAGE is not renamed: it names the retired image.
+readonly -a RENAMED_SETTINGS=(
+  ENABLE_ANALYTICS_API=ENABLE_API
+  ANALYTICS_API_TOKEN=API_TOKENS
+  ANALYTICS_DB_PASSWORD=API_DB_PASSWORD
+  ANALYTICS_HOST=API_HOST
+  ANALYTICS_PORT=API_PORT
+  ANALYTICS_ALLOWED_NET=API_ALLOWED_NET
+  ANALYTICS_CORS_ORIGINS=API_CORS_ORIGINS
+  ANALYTICS_PROVISION_TIMEOUT=API_PROVISION_TIMEOUT
+  ANALYTICS_API_PULL_POLICY=API_PULL_POLICY
+  ANALYTICS_API_CPUS=API_CPUS
+  ANALYTICS_API_MEMORY_LIMIT=API_MEMORY_LIMIT
+  ANALYTICS_API_PIDS_LIMIT=API_PIDS_LIMIT
+)
+
+# rename_settings INPUT OUTPUT [REPORT] copies INPUT, renaming each old setting
+# unless the file already sets the new name. Renames are listed in REPORT.
+rename_settings() {
+  local input="$1"
+  local output="$2"
+  local report_file="${3:-}"
+  local IFS=' '
+  awk -v pairs="${RENAMED_SETTINGS[*]}" -v report_file="$report_file" '
+    function setting_key(line,    key) {
+      if (line !~ /^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=/) {
+        return ""
+      }
+      key = line
+      sub(/^[[:space:]]*/, "", key)
+      sub(/[[:space:]]*=.*/, "", key)
+      return key
+    }
+    BEGIN {
+      count = split(pairs, list, " ")
+      for (i = 1; i <= count; i++) {
+        split(list[i], pair, "=")
+        renamed[pair[1]] = pair[2]
+      }
+    }
+    FNR == NR {
+      key = setting_key($0)
+      if (key != "") {
+        present[key] = 1
+      }
+      next
+    }
+    {
+      line = $0
+      key = setting_key(line)
+      if (key != "" && (key in renamed) && !(renamed[key] in present)) {
+        sub(key, renamed[key], line)
+        if (report_file != "") {
+          print "RENAMED\t" key " -> " renamed[key] >> report_file
+        }
+      }
+      print line
+    }
+  ' "$input" "$input" > "$output"
+}
+
 BASE_TEMPLATE="$SCRIPT_DIR/.env.example"
 if [[ ! -f "$BASE_TEMPLATE" ]]; then
   BASE_TEMPLATE="$EMPTY_TEMPLATE"
   warn "no previous .env.example was found; local values will be preserved conservatively, except the managed Compose settings at the end of the template"
 fi
+rename_settings "$BASE_TEMPLATE" "$STAGE_DIR/previous.env.example"
+rename_settings "$SCRIPT_DIR/.env" "$STAGE_DIR/local.env" "$MERGE_REPORT"
 
-if ! merge_env "$BASE_TEMPLATE" "$SCRIPT_DIR/.env" "$STAGE_DIR/.env.example" "$MERGED_ENV" "$MERGE_REPORT"; then
+if ! merge_env "$STAGE_DIR/previous.env.example" "$STAGE_DIR/local.env" "$STAGE_DIR/.env.example" "$MERGED_ENV" "$MERGE_REPORT"; then
   cat "$MERGE_REPORT" >&2
   die ".env could not be merged; no live files were changed"
 fi
@@ -595,6 +661,7 @@ print_report_category() {
   fi
 }
 
+print_report_category RENAMED "Settings renamed (values kept)"
 print_report_category NEW "New settings added with their template defaults"
 print_report_category DEFAULT_UPDATED "Unmodified settings updated to new template defaults"
 print_report_category CONFLICT "Conflicts; local values were kept"
@@ -633,14 +700,18 @@ env_value() {
 
 # Mirror COMPOSE_FILE in .env: the base file plus one overlay per true/false flag.
 # Strict mode (the downloaded stack) rejects invalid flags and missing overlays.
-# Lenient mode (the installed stack) skips overlays that an older install lacks.
+# Lenient mode (the installed stack) skips overlays that an older install lacks,
+# and also reads ENABLE_ANALYTICS_API, the flag of installs from before the
+# Analytics API became the API server.
 compose_file_arguments() {
   local env_file="$1"
   local compose_directory="$2"
   local strict="$3"
   local setting_name flag_value overlay_file
+  local -a flag_settings=(EXPOSE_DATABASE ENABLE_API)
+  [[ "$strict" == true ]] || flag_settings+=(ENABLE_ANALYTICS_API)
   COMPOSE_FILE_ARGUMENTS=(-f "$compose_directory/docker-compose.yml")
-  for setting_name in EXPOSE_DATABASE ENABLE_ANALYTICS_API; do
+  for setting_name in "${flag_settings[@]}"; do
     flag_value="$(env_value "$env_file" "$setting_name")"
     case "$flag_value" in
       true|false) ;;
@@ -651,6 +722,7 @@ compose_file_arguments() {
     esac
     case "$setting_name" in
       EXPOSE_DATABASE) overlay_file="docker-compose.database-expose-${flag_value}.yml" ;;
+      ENABLE_API) overlay_file="docker-compose.api-${flag_value}.yml" ;;
       ENABLE_ANALYTICS_API) overlay_file="docker-compose.analytics-${flag_value}.yml" ;;
     esac
     if [[ -f "$compose_directory/$overlay_file" ]]; then
@@ -661,58 +733,58 @@ compose_file_arguments() {
   done
 }
 
-# Fail before any downtime when the optional Analytics API would refuse to start.
-# These rules mirror Self_Hosted/analytics_api (config.go and provision.go);
-# change both together. Only setting names and positions are reported; values
-# are never printed.
-validate_analytics_settings() {
+# Fail before any downtime when the optional API server would refuse to start.
+# These rules mirror Self_Hosted/api (config.go and provision.go); change both
+# together. Only setting names and positions are reported; values are never
+# printed.
+validate_api_settings() {
   local env_file="$1"
   local LC_ALL=C
   local token_setting remaining password bearer_token database_password token provision_timeout
   local token_position=0
-  token_setting="$(env_value "$env_file" ANALYTICS_API_TOKEN)"
-  password="$(env_value "$env_file" ANALYTICS_DB_PASSWORD)"
+  token_setting="$(env_value "$env_file" API_TOKENS)"
+  password="$(env_value "$env_file" API_DB_PASSWORD)"
   bearer_token="$(env_value "$env_file" BEARER_TOKEN)"
   database_password="$(env_value "$env_file" POSTGRES_PASSWORD)"
 
-  [[ "$token_setting" == *[![:space:]]* ]] || die "ANALYTICS_API_TOKEN is required when ENABLE_ANALYTICS_API=true"
+  [[ "$token_setting" == *[![:space:]]* ]] || die "API_TOKENS is required when ENABLE_API=true"
   # Split on every comma, keeping empty entries so stray commas are reported.
   remaining="$token_setting,"
   while [[ -n "$remaining" ]]; do
     token="${remaining%%,*}"
     remaining="${remaining#*,}"
     token_position=$((token_position + 1))
-    ((token_position <= 64)) || die "ANALYTICS_API_TOKEN may list at most 64 tokens"
+    ((token_position <= 64)) || die "API_TOKENS may list at most 64 tokens"
     token="${token#"${token%%[![:space:]]*}"}"
     token="${token%"${token##*[![:space:]]}"}"
-    [[ -n "$token" ]] || die "ANALYTICS_API_TOKEN entry $token_position is empty (remove extra commas)"
-    [[ "$token" != 'change-me-long-random-analytics-token' ]] || die "ANALYTICS_API_TOKEN must be changed from the .env.example value when ENABLE_ANALYTICS_API=true"
-    ((${#token} >= 32 && ${#token} <= 512)) || die "ANALYTICS_API_TOKEN entry $token_position must be 32 to 512 characters"
+    [[ -n "$token" ]] || die "API_TOKENS entry $token_position is empty (remove extra commas)"
+    [[ "$token" != 'change-me-long-random-api-token' ]] || die "API_TOKENS must be changed from the .env.example value when ENABLE_API=true"
+    ((${#token} >= 32 && ${#token} <= 512)) || die "API_TOKENS entry $token_position must be 32 to 512 characters"
     # Compose interpolates $ and treats quotes, backslashes, and # specially in
     # .env, so only characters it passes through unchanged are allowed.
-    [[ "$token" =~ ^[A-Za-z0-9._~+/=-]+$ ]] || die "ANALYTICS_API_TOKEN entry $token_position may only contain letters, digits, and . _ ~ + / = - (for example from openssl rand -hex 32)"
-    [[ "$token" != "$bearer_token" ]] || die "ANALYTICS_API_TOKEN entry $token_position must not reuse BEARER_TOKEN"
+    [[ "$token" =~ ^[A-Za-z0-9._~+/=-]+$ ]] || die "API_TOKENS entry $token_position may only contain letters, digits, and . _ ~ + / = - (for example from openssl rand -hex 32)"
+    [[ "$token" != "$bearer_token" ]] || die "API_TOKENS entry $token_position must not reuse BEARER_TOKEN"
   done
 
-  [[ -n "$password" ]] || die "ANALYTICS_DB_PASSWORD is required when ENABLE_ANALYTICS_API=true"
-  [[ "$password" != 'change_me_url_safe_analytics_password' ]] || die "ANALYTICS_DB_PASSWORD must be changed from the .env.example value when ENABLE_ANALYTICS_API=true"
-  [[ "$password" =~ ^[A-Za-z0-9._~-]{16,128}$ ]] || die "ANALYTICS_DB_PASSWORD must be 16 to 128 characters using only A-Z a-z 0-9 . _ ~ -"
-  [[ "$password" != "$database_password" ]] || die "ANALYTICS_DB_PASSWORD must not reuse POSTGRES_PASSWORD"
+  [[ -n "$password" ]] || die "API_DB_PASSWORD is required when ENABLE_API=true"
+  [[ "$password" != 'change_me_url_safe_api_password' ]] || die "API_DB_PASSWORD must be changed from the .env.example value when ENABLE_API=true"
+  [[ "$password" =~ ^[A-Za-z0-9._~-]{16,128}$ ]] || die "API_DB_PASSWORD must be 16 to 128 characters using only A-Z a-z 0-9 . _ ~ -"
+  [[ "$password" != "$database_password" ]] || die "API_DB_PASSWORD must not reuse POSTGRES_PASSWORD"
 
   # The updater waits for provisioning, so it needs the limit in seconds. Only
   # whole hours, minutes, and seconds are accepted (Go accepts more forms).
-  provision_timeout="$(env_value "$env_file" ANALYTICS_PROVISION_TIMEOUT)"
+  provision_timeout="$(env_value "$env_file" API_PROVISION_TIMEOUT)"
   provision_timeout="${provision_timeout:-15m}"
-  [[ "$provision_timeout" =~ ^(([0-9]{1,3})h)?(([0-9]{1,5})m)?(([0-9]{1,6})s)?$ ]] || die "ANALYTICS_PROVISION_TIMEOUT must be whole hours, minutes, or seconds, such as 15m, 1h, or 1h30m"
-  ANALYTICS_PROVISION_SECONDS=$((10#${BASH_REMATCH[2]:-0} * 3600 + 10#${BASH_REMATCH[4]:-0} * 60 + 10#${BASH_REMATCH[6]:-0}))
-  ((ANALYTICS_PROVISION_SECONDS > 0)) || die "ANALYTICS_PROVISION_TIMEOUT must be longer than zero"
+  [[ "$provision_timeout" =~ ^(([0-9]{1,3})h)?(([0-9]{1,5})m)?(([0-9]{1,6})s)?$ ]] || die "API_PROVISION_TIMEOUT must be whole hours, minutes, or seconds, such as 15m, 1h, or 1h30m"
+  API_PROVISION_SECONDS=$((10#${BASH_REMATCH[2]:-0} * 3600 + 10#${BASH_REMATCH[4]:-0} * 60 + 10#${BASH_REMATCH[6]:-0}))
+  ((API_PROVISION_SECONDS > 0)) || die "API_PROVISION_TIMEOUT must be longer than zero"
 }
 
 compose_file_arguments "$MERGED_ENV" "$STAGE_DIR" true
-NEW_ENABLE_ANALYTICS_API="$(env_value "$MERGED_ENV" ENABLE_ANALYTICS_API)"
-ANALYTICS_PROVISION_SECONDS=900
-if [[ "$NEW_ENABLE_ANALYTICS_API" == true ]]; then
-  validate_analytics_settings "$MERGED_ENV"
+NEW_ENABLE_API="$(env_value "$MERGED_ENV" ENABLE_API)"
+API_PROVISION_SECONDS=900
+if [[ "$NEW_ENABLE_API" == true ]]; then
+  validate_api_settings "$MERGED_ENV"
 fi
 
 printf 'Validating the downloaded Compose configuration...\n'
@@ -726,7 +798,7 @@ postgres_image() {
   local compose_directory="$2"
   local strict="$3"
   compose_file_arguments "$env_file" "$compose_directory" "$strict"
-  # Name the service: other services (such as analytics-db-disable) also run
+  # Name the service: other services (such as api-db-disable) also run
   # a postgres image, and only the database's own image matters here.
   docker compose \
     --env-file "$env_file" \
@@ -873,15 +945,16 @@ PINNED_IMAGE_SETTINGS=()
 if image_is_pinned "$(env_value "$MERGED_ENV" METRICS_INGEST_IMAGE)"; then
   PINNED_IMAGE_SETTINGS+=(METRICS_INGEST_IMAGE)
 fi
-if [[ "$NEW_ENABLE_ANALYTICS_API" == true ]] && image_is_pinned "$(env_value "$MERGED_ENV" ANALYTICS_API_IMAGE)"; then
-  PINNED_IMAGE_SETTINGS+=(ANALYTICS_API_IMAGE)
+if [[ "$NEW_ENABLE_API" == true ]] && image_is_pinned "$(env_value "$MERGED_ENV" API_IMAGE)"; then
+  PINNED_IMAGE_SETTINGS+=(API_IMAGE)
 fi
-# A pinned image stops the update before containers change, so a running
-# Analytics API would keep its current tokens and database login.
-ANALYTICS_API_RUNNING=false
-if ((${#PINNED_IMAGE_SETTINGS[@]} > 0)) &&
-  docker compose ps --services --status running 2>/dev/null | awk '$0 == "analytics-api" { found = 1 } END { exit !found }'; then
-  ANALYTICS_API_RUNNING=true
+# A pinned image stops the update before containers change, so a running API
+# server (or the Analytics API of an older install) would keep its current
+# tokens and database login.
+RUNNING_API_SERVICE=''
+if ((${#PINNED_IMAGE_SETTINGS[@]} > 0)); then
+  RUNNING_API_SERVICE="$(docker compose ps --services --status running 2>/dev/null |
+    awk '$0 == "avsm-api" || $0 == "analytics-api" { print; exit }')"
 fi
 
 # Pull with the validated new files before changing anything, so a missing or
@@ -933,9 +1006,9 @@ if ((${#PINNED_IMAGE_SETTINGS[@]} > 0)); then
     warn "$pinned_setting is pinned to an immutable digest or commit tag"
   done
   warn "stack files and .env were updated, but containers were not pulled or restarted"
-  if [[ "$ANALYTICS_API_RUNNING" == true ]]; then
-    warn "the running Analytics API was not restarted: changes to ENABLE_ANALYTICS_API or ANALYTICS_API_TOKEN are NOT applied, so no access was revoked"
-    warn "to revoke Analytics API access now without changing ingestion, run: docker compose stop analytics-api"
+  if [[ -n "$RUNNING_API_SERVICE" ]]; then
+    warn "the running API server ($RUNNING_API_SERVICE) was not restarted: changes to ENABLE_API or API_TOKENS are NOT applied, so no access was revoked"
+    warn "to revoke API access now without changing ingestion, run: docker compose stop $RUNNING_API_SERVICE"
   fi
   warn "review $SCRIPT_DIR/.env, select the intended image, and run this updater again (or run docker compose up -d --remove-orphans)"
   printf 'Configuration backup: %s\n' "$BACKUP_RESULT"
@@ -943,19 +1016,20 @@ if ((${#PINNED_IMAGE_SETTINGS[@]} > 0)); then
   exit 2
 fi
 
-# The Analytics API starts only after its provisioning job, which builds
-# indexes concurrently and can take several minutes on a large table (bounded by
-# ANALYTICS_PROVISION_TIMEOUT). Allow that plus time for ingestion and the API
-# to become healthy.
+# The API server starts only after its provisioning job, which builds indexes
+# concurrently and can take several minutes on a large table (bounded by
+# API_PROVISION_TIMEOUT). Allow that plus time for ingestion and the API to
+# become healthy.
 WAIT_TIMEOUT_SECONDS=120
-if [[ "$NEW_ENABLE_ANALYTICS_API" == true ]]; then
-  WAIT_TIMEOUT_SECONDS=$((ANALYTICS_PROVISION_SECONDS + 180))
-  printf 'The Analytics API is enabled; first-time database provisioning may take several minutes.\n'
+if [[ "$NEW_ENABLE_API" == true ]]; then
+  WAIT_TIMEOUT_SECONDS=$((API_PROVISION_SECONDS + 180))
+  printf 'The API server is enabled; first-time database provisioning may take several minutes.\n'
 fi
 
 printf 'Starting the updated containers...\n'
 # --remove-orphans removes containers of services that are no longer selected,
-# such as the Analytics API after ENABLE_ANALYTICS_API changes to false.
+# such as the API server after ENABLE_API changes to false, and the Analytics
+# API containers of installs from before it was renamed.
 if ! (
   cd "$SCRIPT_DIR" &&
     docker compose up -d --remove-orphans --wait --wait-timeout "$WAIT_TIMEOUT_SECONDS" &&

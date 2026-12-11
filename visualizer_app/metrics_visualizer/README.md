@@ -162,8 +162,8 @@ IIS or nginx site. Nothing in the build contains credentials.
   the Content Security Policy below must then allow that origin.
 - **CORS.** If the web app calls the Analytics API, add the site's exact
   origin (for example `https://avmetrics.example.edu`) to
-  `ANALYTICS_CORS_ORIGINS` on the server. See the
-  [Analytics API guide](../../Self_Hosted/analytics_api/README.md).
+  `API_CORS_ORIGINS` on the server. See the
+  [API server guide](../../Self_Hosted/api/README.md).
 - **Serve it from its own origin** (its own host name), not a path on a site
   that runs other web apps, so other scripts cannot read a token remembered
   for the tab.
@@ -229,7 +229,7 @@ Notes:
 The optional Analytics API is a small, separately deployed Go service that
 gives authenticated, read-only access to the data over HTTPS. It is turned
 off by default. A server administrator enables it in the server's `.env`.
-See the [Analytics API guide](../../Self_Hosted/analytics_api/README.md) for
+See the [API server guide](../../Self_Hosted/api/README.md) for
 setup, the security model and the endpoint reference. The same API can be
 used to build your own reports and apps.
 
@@ -396,7 +396,7 @@ are in [ACCESSIBILITY.md](ACCESSIBILITY.md).
 - **Use HTTPS.** The app warns when the API address uses plain `http` to any
   host other than this computer. With the bundled Docker Compose files, put
   the API behind a TLS reverse proxy (see the reverse proxy examples in the
-  [Analytics API guide](../../Self_Hosted/analytics_api/README.md)). The
+  [API server guide](../../Self_Hosted/api/README.md)). The
   API's built-in TLS option applies only to installs outside the bundled
   Compose files. Use `http://<server>:8081` only on a trusted, isolated
   management network.

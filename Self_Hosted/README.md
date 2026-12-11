@@ -21,7 +21,7 @@ Docker Compose Stack stands up:
 - `metrics-ingest` - the Go HTTP ingest service, published at `ghcr.io/mefranklin6/av-system-metrics/metrics-ingest`
 - `postgres` - PostgreSQL Alpine from DockerHub
 - `postgres_data` - named Docker volume for database persistence
-- `analytics-api` - optional, off by default: a read-only reporting API for the Metrics Visualizer and your own apps. See [Analytics API (optional)](#analytics-api-optional).
+- `avsm-api` - optional, off by default: a read-only reporting API for the Metrics Visualizer and your own apps. See [API server (optional)](#api-server-optional).
 
 PostgreSQL is only available inside the Compose network by default. Set `EXPOSE_DATABASE=true` in `.env` when you need to publish it for pgAdmin or similar database tools.
 
@@ -36,7 +36,7 @@ The server needs the following files from this repo:
 
 - `docker-compose.yml` - defines the app and PostgreSQL services
 - `docker-compose.database-expose-false.yml` and `docker-compose.database-expose-true.yml`
-- `docker-compose.analytics-false.yml` and `docker-compose.analytics-true.yml` - turn the optional [Analytics API](#analytics-api-optional) off or on
+- `docker-compose.api-false.yml` and `docker-compose.api-true.yml` - turn the optional [API server](#api-server-optional) off or on
 - `update.sh` - safely updates the stack and merges new configuration settings
 - `maintenance.sh` - reclaims disk space during a manually started maintenance window
 - `lifecycle-events.sh` - required support file for updates and maintenance
@@ -55,8 +55,8 @@ BASE_URL="https://raw.githubusercontent.com/mefranklin6/AV-System-Metrics/${AVSM
 curl -fsSL "${BASE_URL}/docker-compose.yml" -o docker-compose.yml
 curl -fsSL "${BASE_URL}/docker-compose.database-expose-false.yml" -o docker-compose.database-expose-false.yml
 curl -fsSL "${BASE_URL}/docker-compose.database-expose-true.yml" -o docker-compose.database-expose-true.yml
-curl -fsSL "${BASE_URL}/docker-compose.analytics-false.yml" -o docker-compose.analytics-false.yml
-curl -fsSL "${BASE_URL}/docker-compose.analytics-true.yml" -o docker-compose.analytics-true.yml
+curl -fsSL "${BASE_URL}/docker-compose.api-false.yml" -o docker-compose.api-false.yml
+curl -fsSL "${BASE_URL}/docker-compose.api-true.yml" -o docker-compose.api-true.yml
 curl -fsSL "${BASE_URL}/.env.example" -o .env.example
 curl -fsSL "${BASE_URL}/update.sh" -o update.sh
 curl -fsSL "${BASE_URL}/maintenance.sh" -o maintenance.sh
@@ -89,9 +89,9 @@ The stack refuses to start if `BEARER_TOKEN` is still `change-me-long-random-tok
 - `METRICS_INGEST_PULL_POLICY` - optional; Docker Compose pull behavior for the app image. Defaults to `always`.
 - `METRICS_INGEST_CPUS`, `METRICS_INGEST_MEMORY_LIMIT`, `METRICS_INGEST_PIDS_LIMIT` - optional runtime ceilings for the app container.
 - `POSTGRES_CPUS`, `POSTGRES_MEMORY_LIMIT`, `POSTGRES_PIDS_LIMIT` - optional runtime ceilings for the PostgreSQL container.
-- `ENABLE_ANALYTICS_API` and the `ANALYTICS_*` settings - optional read-only Analytics API, `false` by default. See [Analytics API (optional)](#analytics-api-optional).
+- `ENABLE_API` and the `API_*` settings - optional read-only API server, `false` by default. See [API server (optional)](#api-server-optional).
 
-Keep `COMPOSE_PATH_SEPARATOR` and `COMPOSE_FILE` in `.env` and do not edit them. Docker Compose reads `docker-compose.yml` first, then selects either `docker-compose.database-expose-false.yml` or `docker-compose.database-expose-true.yml` from the `EXPOSE_DATABASE` flag. The `false` file intentionally changes nothing. The `true` file adds the PostgreSQL host port mapping. Finally it selects `docker-compose.analytics-false.yml` or `docker-compose.analytics-true.yml` from the `ENABLE_ANALYTICS_API` flag. The updater always resets the settings below `#### Do not modify below this line ####` to the current template so new Compose files are picked up. If you added your own Compose file to `COMPOSE_FILE`, the updater warns that it is dropped and `--remove-orphans` then removes its containers; run extra services as a separate Compose project instead.
+Keep `COMPOSE_PATH_SEPARATOR` and `COMPOSE_FILE` in `.env` and do not edit them. Docker Compose reads `docker-compose.yml` first, then selects either `docker-compose.database-expose-false.yml` or `docker-compose.database-expose-true.yml` from the `EXPOSE_DATABASE` flag. The `false` file intentionally changes nothing. The `true` file adds the PostgreSQL host port mapping. Finally it selects `docker-compose.api-false.yml` or `docker-compose.api-true.yml` from the `ENABLE_API` flag. The updater always resets the settings below `#### Do not modify below this line ####` to the current template so new Compose files are picked up. If you added your own Compose file to `COMPOSE_FILE`, the updater warns that it is dropped and `--remove-orphans` then removes its containers; run extra services as a separate Compose project instead.
 
 Heartbeat records are automatically deleted 30 days after receipt. Change `HEARTBEAT_RETENTION_DAYS` to adjust retention, or set `PURGE_HEARTBEAT=false` to keep them indefinitely. Cleanup runs at startup and daily; other metrics are retained. To reclaim disk space after a large cleanup, see [Maintenance](#maintenance).
 
@@ -128,13 +128,13 @@ The updater:
 
 - Downloads the latest Compose files, `.env.example`, updater, and maintenance command from the selected repository ref.
 - Performs a three-way `.env` merge using the previous template. Local values and secrets are preserved, unchanged defaults adopt new template defaults, new settings are added, and conflicting or retired settings are reported by name without printing their values. Settings below `#### Do not modify below this line ####` (`COMPOSE_PATH_SEPARATOR`, `COMPOSE_FILE`) always take the new template value and are reported by name.
-- Validates the merged Compose configuration, including the overlays selected by `EXPOSE_DATABASE` and `ENABLE_ANALYTICS_API` (each must be `true` or `false`), before changing live files. When the Analytics API is enabled, it also refuses example, too-short, or reused Analytics API secrets before anything changes.
+- Validates the merged Compose configuration, including the overlays selected by `EXPOSE_DATABASE` and `ENABLE_API` (each must be `true` or `false`), before changing live files. When the API server is enabled, it also refuses example, too-short, or reused API server secrets before anything changes.
 - Refuses automatic PostgreSQL major-version changes.
 - Asks whether to back up the PostgreSQL database (the default is yes), then whether to store the backup on the server or on a workstation. The previous configuration is always backed up.
 - For a server backup, shows the proposed directory (`.avsm-backups/` in the stack directory). Press Enter to accept it or type another absolute directory, such as a mounted backup volume; the updater creates a timestamped folder inside it.
 - The workstation choice copies the previous configuration and PostgreSQL dump with SCP before applying the update.
 - Pulls the configured images using the new files before changing anything, so an unavailable image stops the update with the running stack untouched.
-- Installs each file by writing a temporary copy and renaming it into place, then recreates the services with `docker compose up -d --remove-orphans`, which also removes the Analytics API containers after it is turned off. The `postgres_data` named volume remains in place; the updater never runs `docker compose down -v`.
+- Installs each file by writing a temporary copy and renaming it into place, then recreates the services with `docker compose up -d --remove-orphans`, which also removes the API server containers after it is turned off. The `postgres_data` named volume remains in place; the updater never runs `docker compose down -v`.
 
 Preview and validate an update without changing files, backing up the database, or restarting containers:
 
@@ -162,7 +162,7 @@ bash update.latest.sh --backup-location workstation --workstation-destination ba
 
 Use `--backup-location server` for an unattended server backup, and add `--backup-dir /absolute/path` to store it outside the stack directory (`--backup-dir` alone implies a server backup). When no terminal is available and no location is selected, the updater uses `.avsm-backups/` on the server. `--check` skips the backup prompts.
 
-If `METRICS_INGEST_IMAGE` (or `ANALYTICS_API_IMAGE` while the Analytics API is enabled) is pinned to a `sha-<commit>` tag or image digest, the updater installs and validates the new stack files but stops before pulling or restarting containers. Review `.env`, select the intended image, and run the updater again. Because no container is restarted, changes to `ENABLE_ANALYTICS_API` or `ANALYTICS_API_TOKEN` are not applied yet either; if the Analytics API is running, the updater says so, and `docker compose stop analytics-api` revokes its access immediately.
+If `METRICS_INGEST_IMAGE` (or `API_IMAGE` while the API server is enabled) is pinned to a `sha-<commit>` tag or image digest, the updater installs and validates the new stack files but stops before pulling or restarting containers. Review `.env`, select the intended image, and run the updater again. Because no container is restarted, changes to `ENABLE_API` or `API_TOKENS` are not applied yet either; if the API server is running, the updater says so, and `docker compose stop avsm-api` revokes its access immediately.
 
 By default, an update stops without changing the stack when the running PostgreSQL service cannot be backed up. Answering `n` to the database backup prompt, or passing `--skip-database-backup`, overrides that protection and should only be used when you already have a verified backup or explicitly accept the risk.
 
@@ -204,9 +204,9 @@ The backup includes `.env`, so store it securely.
 
 ### Restoring a database backup
 
-`metrics.dump` is a `pg_dump` custom-format archive of the `metrics` database. It does not contain database roles. If the Analytics API was enabled when the backup was made, the archive includes permissions for the `metrics_reader` role, which a fresh database does not have yet; restore without permissions and let provisioning recreate them.
+`metrics.dump` is a `pg_dump` custom-format archive of the `metrics` database. It does not contain database roles. If the API server was enabled when the backup was made, the archive includes permissions for the `metrics_reader` role, which a fresh database does not have yet; restore without permissions and let provisioning recreate them.
 
-1. Stop ingestion and the Analytics API (if enabled) so nothing writes during the restore: `docker compose stop metrics-ingest analytics-api` (omit `analytics-api` when it is disabled).
+1. Stop ingestion and the API server (if enabled) so nothing writes during the restore: `docker compose stop metrics-ingest avsm-api` (omit `avsm-api` when it is disabled).
 2. Copy the dump into the database container and restore it over the existing tables:
 
    ```sh
@@ -215,7 +215,7 @@ The backup includes `.env`, so store it securely.
    docker compose exec postgres rm -f /tmp/metrics.dump
    ```
 
-3. Start the stack again with `docker compose up -d --remove-orphans`. When the Analytics API is enabled, its provisioning job re-creates the `metrics_reader` grants and indexes before the API starts.
+3. Start the stack again with `docker compose up -d --remove-orphans`. When the API server is enabled, its provisioning job re-creates the `metrics_reader` grants and indexes before the API starts.
 
 ## Maintenance
 
@@ -233,18 +233,18 @@ Heartbeat purging must be enabled and have completed successfully recently. Reso
 bash maintenance.sh
 ```
 
-The command pauses ingestion, compacts stored metrics, reports space reclaimed, and restores ingestion if it was running. If the optional Analytics API is running, it is paused too (its read queries would otherwise block compaction) and restored afterwards; maintenance refuses to start while the Analytics API's provisioning job is still building indexes. **Metrics generated during this window depend on client buffering and may be lost.** Database queries are also interrupted. Compaction requires spare disk space and has a default time limit of two hours; use `bash maintenance.sh --help` for options.
+The command pauses ingestion, compacts stored metrics, reports space reclaimed, and restores ingestion if it was running. If the optional API server is running, it is paused too (its read queries would otherwise block compaction) and restored afterwards; maintenance refuses to start while the API server's provisioning job is still building indexes. **Metrics generated during this window depend on client buffering and may be lost.** Database queries are also interrupted. Compaction requires spare disk space and has a default time limit of two hours; use `bash maintenance.sh --help` for options.
 
 Keep all downloaded stack files together. Maintenance requires Bash, Docker Compose v2, and `flock` (usually included with Linux). Run it separately from updates and follow any recovery instructions if it fails. Maintenance and updates record their start, stop, and outcome as trace events under `AVSM-System` in the metric history.
 
-## Analytics API (optional)
+## API server (optional)
 
-The Analytics API is an optional, read-only REST API (described by an OpenAPI 3.1 document) that the [Metrics Visualizer](/visualizer_app/metrics_visualizer/) uses to load room and device usage, and that you can use to build your own reports and apps. It is **off by default**, separate from data collection, and turning it on or off does not change how metrics are ingested. Full documentation, every endpoint, and curl/PowerShell examples are in the [Analytics API README](/Self_Hosted/analytics_api/README.md).
+The API server is an optional, read-only REST API (described by an OpenAPI 3.1 document) that the [Metrics Visualizer](/visualizer_app/metrics_visualizer/) uses to load room and device usage, and that you can use to build your own reports and apps. It is **off by default**, separate from data collection, and turning it on or off does not change how metrics are ingested. Full documentation, every endpoint, and curl/PowerShell examples are in the [API server README](/Self_Hosted/api/README.md).
 
-When `ENABLE_ANALYTICS_API=true`, Compose adds two services from `docker-compose.analytics-true.yml`:
+When `ENABLE_API=true`, Compose adds two services from `docker-compose.api-true.yml`:
 
-- `analytics-db-provision` - a one-shot job that runs after ingestion is healthy. It creates or updates the restricted `metrics_reader` database role (read-only, `SELECT` on only the columns the API needs, no client IP addresses) and builds two supporting indexes, then exits. Only this job receives the database owner's credentials.
-- `analytics-api` - the API itself, published at `ANALYTICS_HOST:ANALYTICS_PORT` (default `127.0.0.1:8081`). It connects as `metrics_reader` and refuses to start if that role could write.
+- `api-db-provision` - a one-shot job that runs after ingestion is healthy. It creates or updates the restricted `metrics_reader` database role (read-only, `SELECT` on only the columns the API needs, no client IP addresses) and builds two supporting indexes, then exits. Only this job receives the database owner's credentials.
+- `avsm-api` - the API itself, published at `API_HOST:API_PORT` (default `127.0.0.1:8081`). It connects as `metrics_reader` and refuses to start if that role could write.
 
 ### Enabling
 
@@ -252,20 +252,20 @@ When `ENABLE_ANALYTICS_API=true`, Compose adds two services from `docker-compose
 2. Edit `.env`:
 
    ```sh
-   ENABLE_ANALYTICS_API=true
-   ANALYTICS_API_TOKEN=<long random token>
-   ANALYTICS_DB_PASSWORD=<long random password>
-   ANALYTICS_HOST=127.0.0.1
-   ANALYTICS_PORT=8081
-   ANALYTICS_ALLOWED_NET=
-   ANALYTICS_CORS_ORIGINS=
+   ENABLE_API=true
+   API_TOKENS=<long random token>
+   API_DB_PASSWORD=<long random password>
+   API_HOST=127.0.0.1
+   API_PORT=8081
+   API_ALLOWED_NET=
+   API_CORS_ORIGINS=
    ```
 
-   - `ANALYTICS_API_TOKEN` - required; 32 to 512 characters from `A-Z a-z 0-9 . _ ~ + / = -` (such as `openssl rand -hex 32`). List several separated by commas to rotate tokens or give each person or app its own. Characters such as `$`, quotes, and `#` are refused because Docker Compose changes them when it reads `.env`.
-   - `ANALYTICS_DB_PASSWORD` - required; 16 to 128 characters using only `A-Z a-z 0-9 . _ ~ -`.
-   - `ANALYTICS_HOST` - keep `127.0.0.1` when a reverse proxy on this server publishes the API; use `0.0.0.0` only on a trusted network.
-   - `ANALYTICS_ALLOWED_NET` - optional CIDR allow-list, such as `10.20.0.0/16`.
-   - `ANALYTICS_CORS_ORIGINS` - exact browser origins, such as `https://viz.example.edu`. **Required for the web build of the visualizer**: list the origin the app is served from, or the browser blocks every response. The desktop builds do not need it.
+   - `API_TOKENS` - required; 32 to 512 characters from `A-Z a-z 0-9 . _ ~ + / = -` (such as `openssl rand -hex 32`). List several separated by commas to rotate tokens or give each person or app its own. Characters such as `$`, quotes, and `#` are refused because Docker Compose changes them when it reads `.env`.
+   - `API_DB_PASSWORD` - required; 16 to 128 characters using only `A-Z a-z 0-9 . _ ~ -`.
+   - `API_HOST` - keep `127.0.0.1` when a reverse proxy on this server publishes the API; use `0.0.0.0` only on a trusted network.
+   - `API_ALLOWED_NET` - optional CIDR allow-list, such as `10.20.0.0/16`.
+   - `API_CORS_ORIGINS` - exact browser origins, such as `https://viz.example.edu`. **Required for the web build of the visualizer**: list the origin the app is served from, or the browser blocks every response. The desktop builds do not need it.
 
    Do not reuse `BEARER_TOKEN` or `POSTGRES_PASSWORD`, and do not put comments on the same line as a value. The services refuse to start with the `.env.example` values.
 3. Apply it with the updater (download and run `update.latest.sh` as in [Updating the System](#updating-the-system)), or directly:
@@ -275,28 +275,28 @@ When `ENABLE_ANALYTICS_API=true`, Compose adds two services from `docker-compose
    docker compose up -d --remove-orphans
    ```
 
-   The first provisioning on a large database can take several minutes while indexes are built; ingestion keeps running. Check progress with `docker compose logs analytics-db-provision analytics-api`.
+   The first provisioning on a large database can take several minutes while indexes are built; ingestion keeps running. Check progress with `docker compose logs api-db-provision avsm-api`.
 4. Test it from the server:
 
    ```sh
    curl -fsS http://127.0.0.1:8081/health
-   curl -fsS -H 'Authorization: Bearer <analytics token>' http://127.0.0.1:8081/api/v1/info
+   curl -fsS -H 'Authorization: Bearer <API token>' http://127.0.0.1:8081/api/v1/info
    ```
 
-5. Publish it through a TLS reverse proxy (nginx, Caddy, IIS ARR, or a campus load balancer) that forwards to `127.0.0.1:8081`, and allow only the proxy, or trusted reporting workstations, through the firewall. The [reverse proxy examples](/Self_Hosted/analytics_api/README.md#reverse-proxy-examples) have ready-made nginx, Caddy, and IIS configurations and a check with `curl`.
+5. Publish it through a TLS reverse proxy (nginx, Caddy, IIS ARR, or a campus load balancer) that forwards to `127.0.0.1:8081`, and allow only the proxy, or trusted reporting workstations, through the firewall. The [reverse proxy examples](/Self_Hosted/api/README.md#reverse-proxy-examples) have ready-made nginx, Caddy, and IIS configurations and a check with `curl`.
 6. Connect the Metrics Visualizer. Give each person who needs reports:
    - the **public HTTPS address of the proxy**, such as `https://avsm.example.edu` or `https://avsm.example.edu/analytics` (not `http://127.0.0.1:8081`, which only works on the server itself), and
-   - **their own token**, added to the comma-separated `ANALYTICS_API_TOKEN` list (apply it with `docker compose up -d --remove-orphans`). One token per person or app lets you revoke one person's access without affecting anyone else, and keeps their rate limits separate.
+   - **their own token**, added to the comma-separated `API_TOKENS` list (apply it with `docker compose up -d --remove-orphans`). One token per person or app lets you revoke one person's access without affecting anyone else, and keeps their rate limits separate.
 
-   In the app they open **Data source > Connect to the Analytics API**, enter the address and token, and choose **Test connection**, then **Load data**. For the web build of the Visualizer, also list the site it is served from in `ANALYTICS_CORS_ORIGINS` (step 2). To revoke access later, see the [security notes](#analytics-api-security-notes). Users who should not have API access can still use a [CSV export](#exporting-a-csv-for-the-metrics-visualizer).
+   In the app they open **Data source > Connect to the Analytics API**, enter the address and token, and choose **Test connection**, then **Load data**. For the web build of the Visualizer, also list the site it is served from in `API_CORS_ORIGINS` (step 2). To revoke access later, see the [security notes](#api-server-security-notes). Users who should not have API access can still use a [CSV export](#exporting-a-csv-for-the-metrics-visualizer).
 
-Optional resource and image settings are `ANALYTICS_API_IMAGE`, `ANALYTICS_API_PULL_POLICY`, `ANALYTICS_API_CPUS`, `ANALYTICS_API_MEMORY_LIMIT`, and `ANALYTICS_API_PIDS_LIMIT`. `ANALYTICS_PROVISION_TIMEOUT` (default `15m`, in whole hours, minutes, or seconds) bounds the provisioning job; the API starts only after provisioning finishes, and the updater waits that long plus three minutes. Raise it for a very large `metric_events` table.
+Optional resource and image settings are `API_IMAGE`, `API_PULL_POLICY`, `API_CPUS`, `API_MEMORY_LIMIT`, and `API_PIDS_LIMIT`. `API_PROVISION_TIMEOUT` (default `15m`, in whole hours, minutes, or seconds) bounds the provisioning job; the API starts only after provisioning finishes, and the updater waits that long plus three minutes. Raise it for a very large `metric_events` table.
 
-Repository maintainers: the first release of the Analytics API needs a one-time step on GitHub (making the new `analytics-api` container package public) before operators can pull it. See the [rollout checklist](analytics_api/ROLLOUT.md).
+Repository maintainers: the first release of the API server needs a one-time step on GitHub (making the new `avsm-api` container package public) before operators can pull it. See the [rollout checklist](api/ROLLOUT.md).
 
 ### Exporting a CSV for the Metrics Visualizer
 
-The [Metrics Visualizer](/visualizer_app/metrics_visualizer/README.md) can also work from a CSV export, which needs no Analytics API and no change to the server. From the install directory (where `docker-compose.yml` is), export the last 90 days:
+The [Metrics Visualizer](/visualizer_app/metrics_visualizer/README.md) can also work from a CSV export, which needs no API server and no change to the server. From the install directory (where `docker-compose.yml` is), export the last 90 days:
 
 ```sh
 docker compose exec -T postgres psql -U metrics_user -d metrics -c "\copy (SELECT clientname, event_timestamp, metric, action, event_id, received_at FROM metric_events WHERE event_timestamp >= now() - interval '90 days' ORDER BY event_timestamp) TO STDOUT WITH (FORMAT csv, HEADER)" > avsm_export.csv
@@ -306,20 +306,20 @@ Change `interval '90 days'` for another period. The export includes heartbeat ro
 
 ### Disabling
 
-Set `ENABLE_ANALYTICS_API=false` and run the updater, or `docker compose up -d --remove-orphans`. Always include `--remove-orphans`; without it the old API container keeps running. The one-shot `analytics-db-disable` job (from `docker-compose.analytics-false.yml`) then sets `metrics_reader` to `NOLOGIN` and ends its database sessions, so disabling also revokes database access. On installs that never enabled the API it changes nothing. Re-enabling restores the login with the password in `.env`.
+Set `ENABLE_API=false` and run the updater, or `docker compose up -d --remove-orphans`. Always include `--remove-orphans`; without it the old API container keeps running. The one-shot `api-db-disable` job (from `docker-compose.api-false.yml`) then sets `metrics_reader` to `NOLOGIN` and ends its database sessions, so disabling also revokes database access. On installs that never enabled the API it changes nothing. Re-enabling restores the login with the password in `.env`.
 
-- Wait until `analytics-db-provision` has finished (`docker compose ps analytics-db-provision`) before disabling; stopping it mid-build leaves an invalid index until provisioning runs again.
-- With a pinned image the updater does not restart containers (see [Updating the System](#updating-the-system)); run `docker compose stop analytics-api` to revoke access immediately.
-- The API's two indexes on `metric_events` stay in place. The [Analytics API README](/Self_Hosted/analytics_api/README.md#database-indexes-and-maintenance) shows how to drop them.
+- Wait until `api-db-provision` has finished (`docker compose ps api-db-provision`) before disabling; stopping it mid-build leaves an invalid index until provisioning runs again.
+- With a pinned image the updater does not restart containers (see [Updating the System](#updating-the-system)); run `docker compose stop avsm-api` to revoke access immediately.
+- The API's two indexes on `metric_events` stay in place. The [API server README](/Self_Hosted/api/README.md#database-indexes-and-maintenance) shows how to drop them.
 
-### Analytics API security notes
+### API server security notes
 
 - Access needs its own bearer token, separate from the ingest `BEARER_TOKEN`. Failed attempts are rate limited, and repeated failures block further failing attempts from the source address for 15 minutes; requests with a valid token are never blocked, so wrong tokens sent through a shared reverse proxy cannot lock everyone out. Each token is also limited to about 10 requests per second and 3 requests in progress at once per client address, so give each person or app its own token.
-- If a reverse proxy publishes the API, let it pass query strings of at least 8 KiB: apps that filter by many rooms send long URLs. nginx's defaults are enough; IIS allows only 2,048 bytes of query string by default, so raise `maxQueryString` to `8192` for the API's site. See the [Analytics API README](/Self_Hosted/analytics_api/README.md#errors).
+- If a reverse proxy publishes the API, let it pass query strings of at least 8 KiB: apps that filter by many rooms send long URLs. nginx's defaults are enough; IIS allows only 2,048 bytes of query string by default, so raise `maxQueryString` to `8192` for the API's site. See the [API server README](/Self_Hosted/api/README.md#errors).
 - The API can only read: it uses a separate read-only database role with column-level grants, runs every query in a read-only transaction, and checks its own privileges at startup.
-- The bundled Compose overlay serves plain HTTP. Keep `ANALYTICS_HOST=127.0.0.1` and publish the API through a TLS reverse proxy (the only supported TLS setup for Compose installs), or use it only on a trusted network with `ANALYTICS_ALLOWED_NET` set. Tokens are visible to anyone who can observe plain HTTP traffic. Behind a reverse proxy on the same host, the API sees Docker's network gateway rather than `127.0.0.1`; see the [Analytics API README](/Self_Hosted/analytics_api/README.md#enable-the-api) before setting `ANALYTICS_ALLOWED_NET`.
+- The bundled Compose overlay serves plain HTTP. Keep `API_HOST=127.0.0.1` and publish the API through a TLS reverse proxy (the only supported TLS setup for Compose installs), or use it only on a trusted network with `API_ALLOWED_NET` set. Tokens are visible to anyone who can observe plain HTTP traffic. Behind a reverse proxy on the same host, the API sees Docker's network gateway rather than `127.0.0.1`; see the [API server README](/Self_Hosted/api/README.md#enable-the-api) before setting `API_ALLOWED_NET`.
 - The containers use the same hardening as the rest of the stack: non-root user, read-only filesystem, no Linux capabilities, `no-new-privileges`, and resource limits. The API is on its own Docker network plus the internal database network.
-- Remove a person's access by deleting their token from `ANALYTICS_API_TOKEN` and running `docker compose up -d --remove-orphans`.
+- Remove a person's access by deleting their token from `API_TOKENS` and running `docker compose up -d --remove-orphans`.
 
 ## Testing your setup
 
@@ -407,10 +407,10 @@ View only database logs:
 docker compose logs -f postgres
 ```
 
-View the optional Analytics API and its provisioning job:
+View the optional API server and its provisioning job:
 
 ```sh
-docker compose logs -f analytics-db-provision analytics-api
+docker compose logs -f api-db-provision avsm-api
 ```
 
 ## Stop
@@ -470,7 +470,7 @@ It is best practice to lock down your firewall rules to only the below, and rout
 - Trusted admin workstation to server SSH for administration
 - Control Processors to whatever port you selected in your .env
 - Trusted admin workstation to the database port only when `EXPOSE_DATABASE=true`
-- Trusted reporting workstations, or your TLS reverse proxy, to `ANALYTICS_PORT` only when `ENABLE_ANALYTICS_API=true` and `ANALYTICS_HOST` is not `127.0.0.1`. Control processors never need it.
+- Trusted reporting workstations, or your TLS reverse proxy, to `API_PORT` only when `ENABLE_API=true` and `API_HOST` is not `127.0.0.1`. Control processors never need it.
 
 Heartbeat with an optional status snapshot (see the [Client Module Developer Guide](/Clients/Developer%20Guide/README.md#heartbeat-status-snapshot)):
 

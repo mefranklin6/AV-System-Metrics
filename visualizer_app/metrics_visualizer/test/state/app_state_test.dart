@@ -269,7 +269,7 @@ void main() {
             case 'events':
               onEvents?.call();
               if (eventStatus != 200) {
-                return json({'error': {'code': 'forbidden', 'message': 'invalid token'}}, eventStatus);
+                return json({'type': 'about:blank', 'code': 'forbidden', 'detail': 'invalid token'}, eventStatus);
               }
               return json({
                 'events': [
@@ -425,7 +425,7 @@ void main() {
 
     test('a failed size check is reported like a failed load', () async {
       final h = Harness(settings, httpClient: MockClient((req) async => http.Response(
-          jsonEncode({'error': {'code': 'forbidden', 'message': 'invalid token'}}), 403,
+          jsonEncode({'type': 'about:blank', 'code': 'forbidden', 'detail': 'invalid token'}), 403,
           headers: {'content-type': 'application/json'})));
       final n = await h.app.estimateApiDownload(
         baseUrl: Uri.parse('https://avsm.example.edu'),

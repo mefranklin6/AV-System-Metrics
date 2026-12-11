@@ -17,9 +17,9 @@ const (
 	defaultAddr = ":8081"
 
 	// Example values shipped in .env.example. The service refuses to run with them.
-	exampleAnalyticsToken      = "change-me-long-random-analytics-token"
-	exampleAnalyticsDBPassword = "change_me_url_safe_analytics_password"
-	examplePostgresPassword    = "change_me_url_safe_database_password"
+	exampleAPIToken         = "change-me-long-random-api-token"
+	exampleAPIDBPassword    = "change_me_url_safe_api_password"
+	examplePostgresPassword = "change_me_url_safe_database_password"
 
 	minTokenLength   = 32
 	maxTokenLength   = 512
@@ -47,7 +47,7 @@ func (c config) tlsEnabled() bool { return c.tlsCertFile != "" && c.tlsKeyFile !
 func loadConfig() (config, error) {
 	cfg := config{addr: getenvDefault("ADDR", defaultAddr)}
 
-	tokens, err := parseTokens(os.Getenv("ANALYTICS_API_TOKEN"))
+	tokens, err := parseTokens(os.Getenv("API_TOKENS"))
 	if err != nil {
 		return cfg, err
 	}
@@ -56,27 +56,27 @@ func loadConfig() (config, error) {
 		cfg.tokenDigests = append(cfg.tokenDigests, sha256.Sum256([]byte(token)))
 	}
 
-	cfg.databaseURL = strings.TrimSpace(os.Getenv("ANALYTICS_DATABASE_URL"))
+	cfg.databaseURL = strings.TrimSpace(os.Getenv("API_DATABASE_URL"))
 	if cfg.databaseURL == "" {
-		return cfg, errors.New("ANALYTICS_DATABASE_URL is required")
+		return cfg, errors.New("API_DATABASE_URL is required")
 	}
-	if err := validateDatabaseURL("ANALYTICS_DATABASE_URL", cfg.databaseURL); err != nil {
+	if err := validateDatabaseURL("API_DATABASE_URL", cfg.databaseURL); err != nil {
 		return cfg, err
 	}
 
-	if cfg.allowedNets, err = parseAllowedNets(os.Getenv("ANALYTICS_ALLOWED_NET")); err != nil {
+	if cfg.allowedNets, err = parseAllowedNets(os.Getenv("API_ALLOWED_NET")); err != nil {
 		return cfg, err
 	}
-	if cfg.corsOrigins, err = parseCORSOrigins(os.Getenv("ANALYTICS_CORS_ORIGINS")); err != nil {
+	if cfg.corsOrigins, err = parseCORSOrigins(os.Getenv("API_CORS_ORIGINS")); err != nil {
 		return cfg, err
 	}
 
-	cfg.tlsCertFile = strings.TrimSpace(os.Getenv("ANALYTICS_TLS_CERT_FILE"))
-	cfg.tlsKeyFile = strings.TrimSpace(os.Getenv("ANALYTICS_TLS_KEY_FILE"))
+	cfg.tlsCertFile = strings.TrimSpace(os.Getenv("TLS_CERT_FILE"))
+	cfg.tlsKeyFile = strings.TrimSpace(os.Getenv("TLS_KEY_FILE"))
 	if (cfg.tlsCertFile == "") != (cfg.tlsKeyFile == "") {
-		return cfg, errors.New("ANALYTICS_TLS_CERT_FILE and ANALYTICS_TLS_KEY_FILE must be set together")
+		return cfg, errors.New("TLS_CERT_FILE and TLS_KEY_FILE must be set together")
 	}
-	for name, path := range map[string]string{"ANALYTICS_TLS_CERT_FILE": cfg.tlsCertFile, "ANALYTICS_TLS_KEY_FILE": cfg.tlsKeyFile} {
+	for name, path := range map[string]string{"TLS_CERT_FILE": cfg.tlsCertFile, "TLS_KEY_FILE": cfg.tlsKeyFile} {
 		if path == "" {
 			continue
 		}
@@ -89,15 +89,15 @@ func loadConfig() (config, error) {
 	return cfg, nil
 }
 
-// parseTokens validates the comma-separated ANALYTICS_API_TOKEN list.
+// parseTokens validates the comma-separated API_TOKENS list.
 // Error messages never include token values.
 func parseTokens(raw string) ([]string, error) {
 	if strings.TrimSpace(raw) == "" {
-		return nil, errors.New("ANALYTICS_API_TOKEN is required")
+		return nil, errors.New("API_TOKENS is required")
 	}
 	parts := strings.Split(raw, ",")
 	if len(parts) > maxTokens {
-		return nil, fmt.Errorf("ANALYTICS_API_TOKEN may list at most %d tokens", maxTokens)
+		return nil, fmt.Errorf("API_TOKENS may list at most %d tokens", maxTokens)
 	}
 	tokens := make([]string, 0, len(parts))
 	for i, part := range parts {
@@ -105,15 +105,15 @@ func parseTokens(raw string) ([]string, error) {
 		position := i + 1
 		switch {
 		case token == "":
-			return nil, fmt.Errorf("ANALYTICS_API_TOKEN entry %d is empty (remove extra commas)", position)
-		case token == exampleAnalyticsToken:
-			return nil, errors.New("ANALYTICS_API_TOKEN must be changed from the .env.example value")
+			return nil, fmt.Errorf("API_TOKENS entry %d is empty (remove extra commas)", position)
+		case token == exampleAPIToken:
+			return nil, errors.New("API_TOKENS must be changed from the .env.example value")
 		case len(token) < minTokenLength:
-			return nil, fmt.Errorf("ANALYTICS_API_TOKEN entry %d must be at least %d characters", position, minTokenLength)
+			return nil, fmt.Errorf("API_TOKENS entry %d must be at least %d characters", position, minTokenLength)
 		case len(token) > maxTokenLength:
-			return nil, fmt.Errorf("ANALYTICS_API_TOKEN entry %d must be at most %d characters", position, maxTokenLength)
+			return nil, fmt.Errorf("API_TOKENS entry %d must be at most %d characters", position, maxTokenLength)
 		case !isTokenCharset(token):
-			return nil, fmt.Errorf("ANALYTICS_API_TOKEN entry %d may only contain letters, digits, and . _ ~ + / = - (for example from openssl rand -hex 32)", position)
+			return nil, fmt.Errorf("API_TOKENS entry %d may only contain letters, digits, and . _ ~ + / = - (for example from openssl rand -hex 32)", position)
 		}
 		tokens = append(tokens, token)
 	}
@@ -147,8 +147,8 @@ func validateDatabaseURL(name, databaseURL string) error {
 		return fmt.Errorf("%s must be a valid PostgreSQL connection string", name)
 	}
 	switch pgConfig.Password {
-	case exampleAnalyticsDBPassword:
-		return fmt.Errorf("%s uses the .env.example ANALYTICS_DB_PASSWORD; change ANALYTICS_DB_PASSWORD", name)
+	case exampleAPIDBPassword:
+		return fmt.Errorf("%s uses the .env.example API_DB_PASSWORD; change API_DB_PASSWORD", name)
 	case examplePostgresPassword:
 		return fmt.Errorf("%s uses the .env.example POSTGRES_PASSWORD; change POSTGRES_PASSWORD", name)
 	}
@@ -161,14 +161,14 @@ func parseAllowedNets(raw string) ([]netip.Prefix, error) {
 	}
 	parts := strings.Split(raw, ",")
 	if len(parts) > maxAllowedNets {
-		return nil, fmt.Errorf("ANALYTICS_ALLOWED_NET may list at most %d networks", maxAllowedNets)
+		return nil, fmt.Errorf("API_ALLOWED_NET may list at most %d networks", maxAllowedNets)
 	}
 	nets := make([]netip.Prefix, 0, len(parts))
 	for i, part := range parts {
 		value := strings.TrimSpace(part)
 		prefix, err := netip.ParsePrefix(value)
 		if err != nil {
-			return nil, fmt.Errorf("ANALYTICS_ALLOWED_NET entry %d must be a CIDR such as 10.20.0.0/16 or 192.0.2.10/32", i+1)
+			return nil, fmt.Errorf("API_ALLOWED_NET entry %d must be a CIDR such as 10.20.0.0/16 or 192.0.2.10/32", i+1)
 		}
 		nets = append(nets, prefix.Masked())
 	}
@@ -182,12 +182,12 @@ func parseCORSOrigins(raw string) (map[string]struct{}, error) {
 	}
 	parts := strings.Split(raw, ",")
 	if len(parts) > maxCORSOrigins {
-		return nil, fmt.Errorf("ANALYTICS_CORS_ORIGINS may list at most %d origins", maxCORSOrigins)
+		return nil, fmt.Errorf("API_CORS_ORIGINS may list at most %d origins", maxCORSOrigins)
 	}
 	for i, part := range parts {
 		origin, err := normalizeOrigin(strings.TrimSpace(part))
 		if err != nil {
-			return nil, fmt.Errorf("ANALYTICS_CORS_ORIGINS entry %d %s", i+1, err.Error())
+			return nil, fmt.Errorf("API_CORS_ORIGINS entry %d %s", i+1, err.Error())
 		}
 		origins[origin] = struct{}{}
 	}

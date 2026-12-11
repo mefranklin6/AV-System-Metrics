@@ -6,9 +6,9 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 CHECK_ONLY=false
 TIMEOUT_MINUTES=120
 RESTORE_INGEST=false
-RESTORE_ANALYTICS=false
+RESTORE_API=false
 INGEST_CONTAINER=""
-ANALYTICS_CONTAINER=""
+API_CONTAINER=""
 VACUUM_ACTIVE=false
 WINDOW_STARTED=false
 APP_NAME="avsm-maintenance-$(date +%s)-$$-$RANDOM"
@@ -18,7 +18,7 @@ usage() {
 Usage: bash maintenance.sh [--check] [--timeout-minutes MINUTES]
 
 Run a disk-reclamation maintenance window for metric_events.
-Stops ingestion (and the optional Analytics API), runs VACUUM (FULL, ANALYZE),
+Stops ingestion (and the optional API server), runs VACUUM (FULL, ANALYZE),
 and restores each service that was running. Reads and writes to metric_events
 are blocked during compaction.
 Requires heartbeat purging to be enabled in the existing ingest container
@@ -89,8 +89,8 @@ cleanup() {
     printf 'Stopping the maintenance database session...\n'
     if ! termination_result="$(psql_query -Atc "SELECT pg_terminate_backend(pid, 10000) FROM pg_stat_activity WHERE application_name = '$APP_NAME' AND pid <> pg_backend_pid();")" || [[ "$termination_result" == *f* ]]; then
       printf 'ERROR: Could not stop the maintenance session. Ingestion remains stopped; inspect PostgreSQL before running docker start %s.\n' "${INGEST_CONTAINER:-<metrics-ingest container>}" >&2
-      if [[ "$RESTORE_ANALYTICS" == true ]]; then
-        printf 'ERROR: The Analytics API also remains stopped; start it afterwards with docker start %s.\n' "$ANALYTICS_CONTAINER" >&2
+      if [[ "$RESTORE_API" == true ]]; then
+        printf 'ERROR: The API server also remains stopped; start it afterwards with docker start %s.\n' "$API_CONTAINER" >&2
       fi
       exit 1
     fi
@@ -103,12 +103,12 @@ cleanup() {
       outcome="ingestion restart failed"
     fi
   fi
-  if [[ "$RESTORE_ANALYTICS" == true ]]; then
-    printf 'Restoring the Analytics API and waiting for health...\n'
-    if ! restore_container "$ANALYTICS_CONTAINER" 90; then
-      printf 'ERROR: The Analytics API did not become healthy. Inspect docker compose logs analytics-api.\n' >&2
+  if [[ "$RESTORE_API" == true ]]; then
+    printf 'Restoring the API server and waiting for health...\n'
+    if ! restore_container "$API_CONTAINER" 90; then
+      printf 'ERROR: The API server did not become healthy. Inspect docker compose logs avsm-api.\n' >&2
       if [[ "$status" -eq 0 ]]; then
-        outcome="analytics API restart failed"
+        outcome="API server restart failed"
       fi
       status=1
     fi
@@ -124,8 +124,8 @@ cleanup() {
 
 # Restart exactly the container that maintenance stopped and wait up to
 # MAX_SECONDS for it to become healthy. "docker compose start" would also start
-# the service's dependencies: the provisioning job for the Analytics API, and
-# the one-shot analytics-db-disable job for ingestion, which fails when that
+# the service's dependencies: the provisioning job for the API server, and
+# the one-shot api-db-disable job for ingestion, which fails when that
 # exited container has been pruned.
 restore_container() {
   local container="$1"
@@ -151,10 +151,10 @@ trap 'exit 129' HUP
 
 running_services="$(docker compose ps --services --status running)"
 [[ $'\n'"$running_services"$'\n' == *$'\npostgres\n'* ]] || die "PostgreSQL must already be running"
-# The optional Analytics API provisioning job builds indexes concurrently;
+# The optional API server provisioning job builds indexes concurrently;
 # compaction would wait on (and could time out against) that work.
-if [[ $'\n'"$running_services"$'\n' == *$'\nanalytics-db-provision\n'* ]]; then
-  die "Analytics API database provisioning is still running; wait for it to finish and rerun maintenance"
+if [[ $'\n'"$running_services"$'\n' == *$'\napi-db-provision\n'* ]]; then
+  die "API server database provisioning is still running; wait for it to finish and rerun maintenance"
 fi
 
 check_purge_prerequisites() {
@@ -256,16 +256,16 @@ else
   printf 'Ingestion is already stopped; it will remain stopped after maintenance.\n'
 fi
 
-# The optional Analytics API only reads, but an in-flight query holds a lock
+# The optional API server only reads, but an in-flight query holds a lock
 # that would make VACUUM FULL wait (and fail after its 10-second lock wait
 # limit), and its requests would queue behind the compaction lock anyway.
-if [[ $'\n'"$running_services"$'\n' == *$'\nanalytics-api\n'* ]]; then
-  ANALYTICS_CONTAINER="$(docker compose ps --quiet analytics-api)" || die "could not find the running Analytics API container"
-  [[ -n "$ANALYTICS_CONTAINER" && "$ANALYTICS_CONTAINER" != *$'\n'* ]] || die "exactly one running Analytics API container is required"
+if [[ $'\n'"$running_services"$'\n' == *$'\navsm-api\n'* ]]; then
+  API_CONTAINER="$(docker compose ps --quiet avsm-api)" || die "could not find the running API server container"
+  [[ -n "$API_CONTAINER" && "$API_CONTAINER" != *$'\n'* ]] || die "exactly one running API server container is required"
   # Set this before stopping so a partially failed stop still restores service.
-  RESTORE_ANALYTICS=true
-  printf 'Pausing the Analytics API during compaction...\n'
-  docker compose stop --timeout 30 analytics-api
+  RESTORE_API=true
+  printf 'Pausing the API server during compaction...\n'
+  docker compose stop --timeout 30 avsm-api
 fi
 
 # Stopping ingestion also stops its purge worker. Recheck the recorded result

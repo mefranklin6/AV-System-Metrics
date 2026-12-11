@@ -134,7 +134,7 @@ The defaults already recognize the naming used by the Extron ControlScript templ
 ## Checking your implementation
 
 1. Point a test room at your server and use it normally for a few minutes: power on, change sources, press a few buttons, power off.
-2. Export the room's events (see the Visualizer's **Data source** page for the export command) or load them through the Analytics API.
+2. Export the room's events (see the Visualizer's **Data source** page for the export command) or load them through the API server.
 3. In the Visualizer, check that the **Room timeline** shows each event under the expected category, and that **Data quality** lists no unmatched events you meant to be recognized.
 4. Check that each `Started` has a matching `Stopped` in normal use, and that heartbeats arrive at the interval you set.
 

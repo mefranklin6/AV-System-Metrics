@@ -80,7 +80,7 @@ void main() {
   });
 
   test('the API client limits match the Analytics API specification', () {
-    final spec = File('../../Self_Hosted/analytics_api/openapi.yaml').readAsStringSync();
+    final spec = File('../../Self_Hosted/api/openapi.yaml').readAsStringSync();
     final flat = spec.split(RegExp(r'\s+')).join(' ');
     expect(flat, contains('the range may span at most ${AnalyticsApiClient.maxQuerySpan.inDays} days'));
     expect(flat,

@@ -1,12 +1,12 @@
-// Command analytics-api is the optional, read-only Analytics API for
+// Command avsm-api is the optional AVSM API server for
 // AV-System-Metrics. It serves aggregated and raw (non-sensitive) event data
 // to the Metrics Visualizer and to custom reporting apps.
 //
 // Subcommands:
 //
-//	analytics-api              run the HTTP API (default)
-//	analytics-api healthcheck  GET the local /health endpoint; exit 0 when healthy
-//	analytics-api provision    create/repair the metrics_reader role, grants, and indexes
+//	avsm-api              run the HTTP API (default)
+//	avsm-api healthcheck  GET the local /health endpoint; exit 0 when healthy
+//	avsm-api provision    create/repair the metrics_reader role, grants, and indexes
 package main
 
 import (
@@ -45,7 +45,7 @@ func main() {
 	switch command {
 	case "":
 		if err := runServer(); err != nil {
-			log.Fatalf("analytics api: %v", err)
+			log.Fatalf("avsm-api: %v", err)
 		}
 	case "healthcheck":
 		if err := runHealthcheck(); err != nil {
@@ -57,10 +57,10 @@ func main() {
 		defer stop()
 		if err := runProvision(ctx); err != nil {
 			stop()
-			log.Fatalf("analytics provisioning failed: %v", err)
+			log.Fatalf("api provisioning failed: %v", err)
 		}
 	default:
-		fmt.Fprintln(os.Stderr, "usage: analytics-api [healthcheck|provision]")
+		fmt.Fprintln(os.Stderr, "usage: avsm-api [healthcheck|provision]")
 		os.Exit(2)
 	}
 }
@@ -87,7 +87,7 @@ func runServer() error {
 	if err != nil {
 		return fmt.Errorf("refusing to start: %w", err)
 	}
-	log.Printf("analytics api: database role %q passed the read-only self-check", result.User)
+	log.Printf("avsm-api: database role %q passed the read-only self-check", result.User)
 
 	srv := newServer(cfg, newPGStore(db))
 	httpServer := newHTTPServer(cfg, srv)
@@ -95,11 +95,11 @@ func runServer() error {
 	errCh := make(chan error, 1)
 	go func() {
 		if cfg.tlsEnabled() {
-			log.Printf("analytics api: listening on %s (HTTPS)", cfg.addr)
+			log.Printf("avsm-api: listening on %s (HTTPS)", cfg.addr)
 			errCh <- httpServer.ListenAndServeTLS(cfg.tlsCertFile, cfg.tlsKeyFile)
 			return
 		}
-		log.Printf("analytics api: listening on %s (HTTP; use a TLS reverse proxy or ANALYTICS_TLS_* outside trusted networks)", cfg.addr)
+		log.Printf("avsm-api: listening on %s (HTTP; use a TLS reverse proxy or TLS_* outside trusted networks)", cfg.addr)
 		errCh <- httpServer.ListenAndServe()
 	}()
 
@@ -109,7 +109,7 @@ func runServer() error {
 			return fmt.Errorf("server error: %w", err)
 		}
 	case <-ctx.Done():
-		log.Printf("analytics api: shutting down")
+		log.Printf("avsm-api: shutting down")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := httpServer.Shutdown(shutdownCtx); err != nil {
@@ -135,7 +135,7 @@ func applyContainerMemoryLimit() {
 	}
 	soft := limit / 10 * 8
 	debug.SetMemoryLimit(soft)
-	log.Printf("analytics api: Go memory limit set to %d MiB (80%% of the container limit)", soft>>20)
+	log.Printf("avsm-api: Go memory limit set to %d MiB (80%% of the container limit)", soft>>20)
 }
 
 // cgroupMemoryLimit returns the first finite limit found in paths.
@@ -167,7 +167,7 @@ func newHTTPServer(cfg config, handler http.Handler) *http.Server {
 		IdleTimeout:    60 * time.Second,
 		MaxHeaderBytes: maxHeaderBytes,
 		TLSConfig:      &tls.Config{MinVersion: tls.VersionTLS12},
-		ErrorLog:       log.New(handshakeNoiseFilter{w: os.Stderr}, "analytics api: ", log.LstdFlags|log.LUTC),
+		ErrorLog:       log.New(handshakeNoiseFilter{w: os.Stderr}, "avsm-api: ", log.LstdFlags|log.LUTC),
 	}
 }
 
@@ -202,7 +202,7 @@ func openReaderDB(ctx context.Context, dsn string) (*sql.DB, error) {
 			db.Close()
 			return nil, err
 		}
-		log.Printf("analytics api: waiting for database: %v", err)
+		log.Printf("avsm-api: waiting for database: %v", err)
 		timer := time.NewTimer(startupDBInterval)
 		select {
 		case <-ctx.Done():
@@ -215,7 +215,7 @@ func openReaderDB(ctx context.Context, dsn string) (*sql.DB, error) {
 }
 
 func runHealthcheck() error {
-	tlsEnabled := strings.TrimSpace(os.Getenv("ANALYTICS_TLS_CERT_FILE")) != "" && strings.TrimSpace(os.Getenv("ANALYTICS_TLS_KEY_FILE")) != ""
+	tlsEnabled := strings.TrimSpace(os.Getenv("TLS_CERT_FILE")) != "" && strings.TrimSpace(os.Getenv("TLS_KEY_FILE")) != ""
 	endpoint := strings.TrimSpace(os.Getenv("HEALTHCHECK_URL"))
 	if endpoint == "" {
 		endpoint = healthcheckURLFromAddr(getenvDefault("ADDR", defaultAddr), tlsEnabled)

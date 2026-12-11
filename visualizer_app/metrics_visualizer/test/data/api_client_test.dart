@@ -98,7 +98,7 @@ void main() {
       final plain = Uri.parse('http://avsm.example.edu');
       final secure = Uri.parse('https://avsm.example.edu');
       expect(AnalyticsApiClient.networkSuggestion(plain, isWeb: true), contains('https://'));
-      expect(AnalyticsApiClient.networkSuggestion(plain, isWeb: true), contains('ANALYTICS_CORS_ORIGINS'));
+      expect(AnalyticsApiClient.networkSuggestion(plain, isWeb: true), contains('API_CORS_ORIGINS'));
       expect(AnalyticsApiClient.networkSuggestion(secure, isWeb: true), isNot(contains('enter the https')));
       expect(AnalyticsApiClient.networkSuggestion(plain, isWeb: false), isNot(contains('CORS')));
     });
@@ -235,7 +235,7 @@ void main() {
               'events': [event(5)],
               'next_cursor': null
             }),
-          _ => jsonResponse({'error': {'code': 'bad_request', 'message': 'bad cursor'}}, status: 400),
+          _ => jsonResponse({'type': 'about:blank', 'code': 'bad_request', 'detail': 'bad cursor'}, status: 400),
         };
       });
       final progress = <ApiProgress>[];
@@ -311,7 +311,7 @@ void main() {
         httpClient: MockClient((req) async {
           calls++;
           if (calls == 2) {
-            return jsonResponse({'error': {'code': 'too_many_requests', 'message': 'slow'}},
+            return jsonResponse({'type': 'about:blank', 'code': 'too_many_requests', 'detail': 'slow'},
                 status: 429, headers: {'retry-after': '1'});
           }
           final cursor = req.url.queryParameters['cursor'];
@@ -334,7 +334,7 @@ void main() {
         sleep: (d) async {},
         httpClient: MockClient((req) async {
           calls++;
-          return jsonResponse({'error': {'code': 'too_many_requests', 'message': 'slow'}},
+          return jsonResponse({'type': 'about:blank', 'code': 'too_many_requests', 'detail': 'slow'},
               status: 429, headers: {'retry-after': '1'});
         }),
       );
@@ -354,7 +354,7 @@ void main() {
         sleep: (d) async => fail('must not wait for a lockout'),
         httpClient: MockClient((req) async {
           calls++;
-          return jsonResponse({'error': {'code': 'too_many_requests', 'message': 'locked'}},
+          return jsonResponse({'type': 'about:blank', 'code': 'too_many_requests', 'detail': 'locked'},
               status: 429, headers: {'retry-after': '899'});
         }),
       );
@@ -642,7 +642,7 @@ void main() {
     }
 
     Map<String, Object> err(String code, String message) => {
-          'error': {'code': code, 'message': message}
+          'type': 'about:blank', 'code': code, 'detail': message
         };
 
     test('every documented code maps to its kind with a suggestion', () async {

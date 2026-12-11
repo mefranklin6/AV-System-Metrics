@@ -14,15 +14,15 @@ COPY *.go openapi.yaml ./
 
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/analytics-api .
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/avsm-api .
 
 FROM gcr.io/distroless/static-debian13:nonroot
 LABEL org.opencontainers.image.source="https://github.com/mefranklin6/AV-System-Metrics"
-LABEL org.opencontainers.image.description="AV-System-Metrics optional read-only Analytics API"
+LABEL org.opencontainers.image.description="AV-System-Metrics optional API server (history, live status, dashboard)"
 
 WORKDIR /app
-COPY --from=build --chown=65532:65532 --chmod=0555 /out/analytics-api /app/analytics-api
+COPY --from=build --chown=65532:65532 --chmod=0555 /out/avsm-api /app/avsm-api
 USER 65532:65532
 EXPOSE 8081
-HEALTHCHECK --interval=30s --timeout=3s --start-period=15s --retries=3 CMD ["/app/analytics-api", "healthcheck"]
-ENTRYPOINT ["/app/analytics-api"]
+HEALTHCHECK --interval=30s --timeout=3s --start-period=15s --retries=3 CMD ["/app/avsm-api", "healthcheck"]
+ENTRYPOINT ["/app/avsm-api"]

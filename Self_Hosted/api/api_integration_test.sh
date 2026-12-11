@@ -1,28 +1,28 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# End-to-end test of the optional Analytics API against a throwaway
+# End-to-end test of the optional API server against a throwaway
 # PostgreSQL 18 on a private, --internal Docker network: no published ports,
 # no host mounts, no persistent volumes, no internet access for the test
 # containers. It
-#   1. builds the production image (or uses ANALYTICS_IT_IMAGE),
+#   1. builds the production image (or uses API_IT_IMAGE),
 #   2. applies ../schema.sql (the ingest schema) and seeds sample rows,
-#   3. runs `analytics-api provision` twice (idempotency),
+#   3. runs `avsm-api provision` twice (idempotency),
 #   4. proves the server refuses to start with the superuser role,
 #   5. starts the API as metrics_reader and probes it from another container,
 #   6. runs the database-backed Go tests (db_integration_test.go) from another
 #      container so scram-sha-256 password authentication is really exercised,
-#   7. checks the ENABLE_ANALYTICS_API=false statement revokes the login.
+#   7. checks the ENABLE_API=false statement revokes the login.
 # Requires Docker with BuildKit and Go (to cross-compile the test binary).
 
 SOURCE_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 SCHEMA_FILE="$SOURCE_DIR/../schema.sql"
 RUN_ID="$$-$RANDOM"
-NETWORK="avsm-analytics-it-$RUN_ID"
-PG="avsm-analytics-it-pg-$RUN_ID"
-API="avsm-analytics-it-api-$RUN_ID"
-RUNNER="avsm-analytics-it-runner-$RUN_ID"
-IMAGE="${ANALYTICS_IT_IMAGE:-avsm-analytics-api:integration-$RUN_ID}"
+NETWORK="avsm-api-it-$RUN_ID"
+PG="avsm-api-it-pg-$RUN_ID"
+API="avsm-api-it-api-$RUN_ID"
+RUNNER="avsm-api-it-runner-$RUN_ID"
+IMAGE="${API_IT_IMAGE:-avsm-api:integration-$RUN_ID}"
 WORK_DIR="$(mktemp -d)"
 
 docker() { MSYS_NO_PATHCONV=1 command docker "$@"; }
@@ -40,12 +40,12 @@ HARDENING=(--cap-drop ALL --security-opt no-new-privileges:true --read-only --tm
 cleanup() {
   local status=$?
   if (( status != 0 )); then
-    printf -- '--- analytics-api container log (tail) ---\n' >&2
+    printf -- '--- avsm-api container log (tail) ---\n' >&2
     docker logs "$API" 2>&1 | tail -n 40 >&2 || true
   fi
   docker rm --force "$API" "$RUNNER" "$PG" >/dev/null 2>&1 || true
   docker network rm "$NETWORK" >/dev/null 2>&1 || true
-  if [[ -z "${ANALYTICS_IT_IMAGE:-}" ]]; then docker image rm "$IMAGE" >/dev/null 2>&1 || true; fi
+  if [[ -z "${API_IT_IMAGE:-}" ]]; then docker image rm "$IMAGE" >/dev/null 2>&1 || true; fi
   rm -rf "$WORK_DIR"
   exit "$status"
 }
@@ -53,14 +53,14 @@ trap cleanup EXIT
 
 [[ -f "$SCHEMA_FILE" ]] || fail "ingest schema not found at $SCHEMA_FILE"
 
-if [[ -z "${ANALYTICS_IT_IMAGE:-}" ]]; then
-  step "Building analytics-api image"
+if [[ -z "${API_IT_IMAGE:-}" ]]; then
+  step "Building avsm-api image"
   docker build --quiet --tag "$IMAGE" "$SOURCE_DIR" >/dev/null
 fi
 
 step "Cross-compiling the Go test binary"
 ARCH="$(docker version --format '{{.Server.Arch}}')"
-(cd "$SOURCE_DIR" && CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go test -c -o "$WORK_DIR/analytics.test" .)
+(cd "$SOURCE_DIR" && CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go test -c -o "$WORK_DIR/api.test" .)
 
 step "Starting PostgreSQL on an internal network"
 docker network create --internal "$NETWORK" >/dev/null
@@ -96,7 +96,7 @@ SQL
 
 provision() {
   docker run --rm --network "$NETWORK" "${HARDENING[@]}" \
-    -e PROVISION_DATABASE_URL="$ADMIN_URL" -e ANALYTICS_DB_PASSWORD="$READER_PASSWORD" \
+    -e PROVISION_DATABASE_URL="$ADMIN_URL" -e API_DB_PASSWORD="$READER_PASSWORD" \
     "$IMAGE" provision 2>&1
 }
 
@@ -119,31 +119,31 @@ done
 
 step "Server must refuse to start with the superuser role"
 if unsafe="$(docker run --rm --network "$NETWORK" "${HARDENING[@]}" \
-    -e ANALYTICS_API_TOKEN="$TOKEN" -e ANALYTICS_DATABASE_URL="$ADMIN_URL" "$IMAGE" 2>&1)"; then
+    -e API_TOKENS="$TOKEN" -e API_DATABASE_URL="$ADMIN_URL" "$IMAGE" 2>&1)"; then
   fail "server started with a superuser database role"
 fi
 [[ "$unsafe" == *"refusing to start"* && "$unsafe" == *"superuser"* ]] || { printf '%s\n' "$unsafe" >&2; fail "missing unsafe-role message"; }
 [[ "$unsafe" != *"$TOKEN"* && "$unsafe" != *"$ADMIN_PASSWORD"* ]] || fail "startup error leaked a secret"
 
 step "Starting the API as metrics_reader"
-docker run --detach --name "$API" --network "$NETWORK" --network-alias analytics-api "${HARDENING[@]}" \
-  -e ADDR=:8081 -e ANALYTICS_API_TOKEN="$TOKEN" -e ANALYTICS_DATABASE_URL="$READER_URL" \
+docker run --detach --name "$API" --network "$NETWORK" --network-alias avsm-api "${HARDENING[@]}" \
+  -e ADDR=:8081 -e API_TOKENS="$TOKEN" -e API_DATABASE_URL="$READER_URL" \
   "$IMAGE" >/dev/null
 for attempt in {1..30}; do
-  if docker exec "$API" /app/analytics-api healthcheck >/dev/null 2>&1; then break; fi
-  [[ "$attempt" != 30 ]] || fail "analytics-api did not become healthy"
+  if docker exec "$API" /app/avsm-api healthcheck >/dev/null 2>&1; then break; fi
+  [[ "$attempt" != 30 ]] || fail "avsm-api did not become healthy"
   sleep 1
 done
 
 step "Starting the test runner container"
 docker run --detach --name "$RUNNER" --network "$NETWORK" --user 65532:65532 \
   --cap-drop ALL --security-opt no-new-privileges:true --entrypoint sleep postgres:18-alpine 900 >/dev/null
-docker exec -i "$RUNNER" sh -c 'cat > /tmp/analytics.test && chmod 0755 /tmp/analytics.test' < "$WORK_DIR/analytics.test"
+docker exec -i "$RUNNER" sh -c 'cat > /tmp/api.test && chmod 0755 /tmp/api.test' < "$WORK_DIR/api.test"
 tr -d '\r' < "$SCHEMA_FILE" | docker exec -i "$RUNNER" sh -c 'cat > /tmp/schema.sql'
 
 # http_get PATH [TOKEN] -> prints "<status line>\n<body>"
 http_get() {
-  docker exec -e TOKEN="${2:-}" -e TARGET="http://analytics-api:8081$1" "$RUNNER" sh -c '
+  docker exec -e TOKEN="${2:-}" -e TARGET="http://avsm-api:8081$1" "$RUNNER" sh -c '
     if [ -n "$TOKEN" ]; then set -- --header "Authorization: Bearer $TOKEN"; fi
     out=$(wget -S -O /tmp/body "$@" "$TARGET" 2>&1); status=$(printf "%s\n" "$out" | grep -m1 "HTTP/1.1" | sed "s/^ *//")
     printf "%s\n" "$status"; cat /tmp/body 2>/dev/null; rm -f /tmp/body'
@@ -175,12 +175,12 @@ api_logs="$(docker logs "$API" 2>&1)"
 [[ "$api_logs" != *"$TOKEN"* && "$api_logs" != *"$READER_PASSWORD"* ]] || fail "API logs leaked a secret"
 
 step "Running database-backed Go tests"
-docker exec -e ANALYTICS_TEST_DATABASE_URL="${ADMIN_URL}" -e ANALYTICS_TEST_SCHEMA_FILE=/tmp/schema.sql \
-  -e TMPDIR=/tmp -w /tmp "$RUNNER" /tmp/analytics.test -test.run 'TestDatabaseIntegration' -test.v -test.count=1
+docker exec -e API_TEST_DATABASE_URL="${ADMIN_URL}" -e API_TEST_SCHEMA_FILE=/tmp/schema.sql \
+  -e TMPDIR=/tmp -w /tmp "$RUNNER" /tmp/api.test -test.run 'TestDatabaseIntegration' -test.v -test.count=1
 
 step "Disabling the feature revokes the database login"
-# Same statement as docker-compose.analytics-false.yml.
-psql_admin -c "DO \$\$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname='metrics_reader') THEN ALTER ROLE metrics_reader NOLOGIN; PERFORM pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename='metrics_reader'; END IF; END \$\$;" >/dev/null
+# Same statement as docker-compose.api-false.yml.
+psql_admin -c "DO \$\$ DECLARE r record; BEGIN FOR r IN SELECT rolname FROM pg_roles WHERE rolname IN ('metrics_reader', 'avsm_auth') LOOP EXECUTE format('ALTER ROLE %I NOLOGIN', r.rolname); PERFORM pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = r.rolname; END LOOP; END \$\$;" >/dev/null
 [[ "$(psql_admin -Atc "SELECT rolcanlogin FROM pg_roles WHERE rolname='metrics_reader'")" == f ]] || fail "metrics_reader can still log in"
 for attempt in {1..10}; do
   if [[ "$(http_get /health)" == *"HTTP/1.1 503"* ]]; then break; fi
@@ -191,4 +191,4 @@ step "Re-provisioning restores the login"
 provision >/dev/null || fail "re-provisioning failed"
 [[ "$(psql_admin -Atc "SELECT rolcanlogin FROM pg_roles WHERE rolname='metrics_reader'")" == t ]] || fail "login not restored"
 
-echo 'Analytics API PostgreSQL integration tests passed'
+echo 'API server PostgreSQL integration tests passed'

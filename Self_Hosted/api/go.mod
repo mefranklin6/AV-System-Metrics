@@ -1,4 +1,4 @@
-module avsm-analytics-api
+module avsm-api
 
 go 1.26
 

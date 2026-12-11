@@ -1,12 +1,12 @@
 package main
 
-// Database-backed tests. They run only when ANALYTICS_TEST_DATABASE_URL points
+// Database-backed tests. They run only when API_TEST_DATABASE_URL points
 // at a disposable PostgreSQL database and an ADMIN (superuser) account, for
-// example the throwaway container started by analytics_integration_test.sh:
+// example the throwaway container started by api_integration_test.sh:
 //
-//	ANALYTICS_TEST_DATABASE_URL=postgres://metrics_user:pw@127.0.0.1:5432/metrics?sslmode=disable go test ./...
+//	API_TEST_DATABASE_URL=postgres://metrics_user:pw@127.0.0.1:5432/metrics?sslmode=disable go test ./...
 //
-// The ingest schema (../schema.sql, or ANALYTICS_TEST_SCHEMA_FILE) is applied
+// The ingest schema (../schema.sql, or API_TEST_SCHEMA_FILE) is applied
 // first. The tests provision metrics_reader, then prove what it can and cannot do.
 
 import (
@@ -30,9 +30,9 @@ import (
 
 func integrationAdminDB(t *testing.T) (*sql.DB, string) {
 	t.Helper()
-	dsn := os.Getenv("ANALYTICS_TEST_DATABASE_URL")
+	dsn := os.Getenv("API_TEST_DATABASE_URL")
 	if dsn == "" {
-		t.Skip("set ANALYTICS_TEST_DATABASE_URL (admin connection to a disposable database) to run database tests")
+		t.Skip("set API_TEST_DATABASE_URL (admin connection to a disposable database) to run database tests")
 	}
 	db, err := sql.Open("pgx", dsn)
 	if err != nil {
@@ -44,7 +44,7 @@ func integrationAdminDB(t *testing.T) (*sql.DB, string) {
 	if err := db.PingContext(ctx); err != nil {
 		t.Fatalf("ping admin database: %v", err)
 	}
-	schemaPath := os.Getenv("ANALYTICS_TEST_SCHEMA_FILE")
+	schemaPath := os.Getenv("API_TEST_SCHEMA_FILE")
 	if schemaPath == "" {
 		schemaPath = "../schema.sql"
 	}
@@ -71,7 +71,7 @@ func readerDSN(t *testing.T, adminDSN, password string) string {
 	t.Helper()
 	u, err := url.Parse(adminDSN)
 	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
-		t.Fatalf("ANALYTICS_TEST_DATABASE_URL must be a postgres:// URL")
+		t.Fatalf("API_TEST_DATABASE_URL must be a postgres:// URL")
 	}
 	u.User = url.UserPassword(readerRole, password)
 	return u.String()
@@ -224,9 +224,9 @@ VALUES ('x', 'x', now(), 'x', 'x', gen_random_uuid(), now(), '127.0.0.1')`,
 			`SELECT source_ip FROM metric_events LIMIT 1`,
 			`SELECT sort_key FROM metric_events LIMIT 1`,
 			`SELECT * FROM metric_events LIMIT 1`,
-			`CREATE TABLE public.analytics_should_not_exist (id int)`,
-			`CREATE TEMP TABLE analytics_should_not_exist (id int)`,
-			`CREATE SCHEMA analytics_should_not_exist`,
+			`CREATE TABLE public.api_should_not_exist (id int)`,
+			`CREATE TEMP TABLE api_should_not_exist (id int)`,
+			`CREATE SCHEMA api_should_not_exist`,
 			`SELECT lo_from_bytea(0, '\x00'::bytea)`,
 			`SELECT lo_create(0)`,
 			`SET ROLE metrics_user`,

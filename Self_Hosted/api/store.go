@@ -521,7 +521,7 @@ func runSelfCheck(ctx context.Context, db *sql.DB) (selfCheckResult, error) {
 		return r, err
 	}
 	if problems := r.problems(); len(problems) > 0 {
-		return r, fmt.Errorf("database role %q is not safe for the read-only analytics API: %s; run the provision command and use the metrics_reader role",
+		return r, fmt.Errorf("database role %q is not safe for the read-only AVSM API: %s; run the provision command and use the metrics_reader role",
 			r.User, strings.Join(problems, "; "))
 	}
 	return r, nil

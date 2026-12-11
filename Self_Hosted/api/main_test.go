@@ -91,8 +91,8 @@ func TestIsLoopbackURL(t *testing.T) {
 func TestRunHealthcheck(t *testing.T) {
 	healthy := httptest.NewServer(newTestServer(testConfig(), &fakeStore{}))
 	defer healthy.Close()
-	t.Setenv("ANALYTICS_TLS_CERT_FILE", "")
-	t.Setenv("ANALYTICS_TLS_KEY_FILE", "")
+	t.Setenv("TLS_CERT_FILE", "")
+	t.Setenv("TLS_KEY_FILE", "")
 	t.Setenv("HEALTHCHECK_URL", healthy.URL+"/health")
 	if err := runHealthcheck(); err != nil {
 		t.Fatalf("healthy: %v", err)

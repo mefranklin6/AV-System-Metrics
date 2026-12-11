@@ -52,7 +52,7 @@ func groupThousands(n int) string {
 }
 
 func TestOpenAPIDocumentsLongQueryResponses(t *testing.T) {
-	spec := string(openAPISpec)
+	spec := strings.ReplaceAll(string(openAPISpec), "\r\n", "\n") // tolerate CRLF checkouts
 	for _, path := range []string{"/api/v1/events", "/api/v1/summary", "/api/v1/heartbeats"} {
 		section := openAPIPathSection(t, spec, path)
 		for _, needle := range []string{
@@ -75,7 +75,7 @@ func TestOpenAPIDocumentsLongQueryResponses(t *testing.T) {
 
 func TestDocsStateCurrentLimits(t *testing.T) {
 	readme := readmeText(t)
-	spec := string(openAPISpec)
+	spec := strings.ReplaceAll(string(openAPISpec), "\r\n", "\n") // tolerate CRLF checkouts
 	lockout := fmt.Sprintf("`%d`", int(authLockoutDuration/time.Second))
 	rangeDays := int(maxRangeSpan / (24 * time.Hour))
 	hourlyDays := int(maxHourlyBucketSpan / (24 * time.Hour))

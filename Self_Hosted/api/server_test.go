@@ -124,20 +124,29 @@ func do(t *testing.T, s *server, method, target string, opts ...reqOpt) *httptes
 	return rec
 }
 
+// errorDetail is what tests check in a problem response.
+type errorDetail struct {
+	Code    string
+	Message string
+}
+
 func decodeError(t *testing.T, rec *httptest.ResponseRecorder) errorDetail {
 	t.Helper()
 	var body map[string]json.RawMessage
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatalf("error body is not JSON: %v: %s", err, rec.Body.String())
 	}
-	if len(body) != 1 {
-		t.Fatalf("error body has unexpected keys: %s", rec.Body.String())
+	if len(body) != 5 {
+		t.Fatalf("problem body has unexpected members: %s", rec.Body.String())
 	}
-	var detail map[string]string
-	if err := json.Unmarshal(body["error"], &detail); err != nil || len(detail) != 2 {
-		t.Fatalf("error detail malformed: %s", rec.Body.String())
+	var p problem
+	if err := json.Unmarshal(rec.Body.Bytes(), &p); err != nil {
+		t.Fatalf("problem body malformed: %s", rec.Body.String())
 	}
-	return errorDetail{Code: detail["code"], Message: detail["message"]}
+	if p.Type != "about:blank" || p.Status != rec.Code || p.Title != http.StatusText(rec.Code) {
+		t.Fatalf("problem type/title/status do not match the response: %s", rec.Body.String())
+	}
+	return errorDetail{Code: p.Code, Message: p.Detail}
 }
 
 func expectError(t *testing.T, rec *httptest.ResponseRecorder, status int, code string) errorDetail {
@@ -145,7 +154,7 @@ func expectError(t *testing.T, rec *httptest.ResponseRecorder, status int, code 
 	if rec.Code != status {
 		t.Fatalf("status = %d, want %d; body %s", rec.Code, status, rec.Body.String())
 	}
-	if ct := rec.Header().Get("Content-Type"); ct != jsonContentType {
+	if ct := rec.Header().Get("Content-Type"); ct != problemContentType {
 		t.Fatalf("Content-Type = %q", ct)
 	}
 	detail := decodeError(t, rec)
@@ -197,7 +206,7 @@ func TestAuthentication(t *testing.T) {
 				return
 			}
 			expectError(t, rec, tt.status, tt.code)
-			if tt.status == 401 && rec.Header().Get("WWW-Authenticate") != `Bearer realm="avsm-analytics"` {
+			if tt.status == 401 && rec.Header().Get("WWW-Authenticate") != `Bearer realm="avsm-api"` {
 				t.Fatalf("WWW-Authenticate = %q", rec.Header().Get("WWW-Authenticate"))
 			}
 			if tt.status == 403 && rec.Header().Get("WWW-Authenticate") != "" {
@@ -925,7 +934,7 @@ func TestThrottledLogger(t *testing.T) {
 }
 
 func TestOpenAPIDocumentsEveryRoute(t *testing.T) {
-	spec := string(openAPISpec)
+	spec := strings.ReplaceAll(string(openAPISpec), "\r\n", "\n") // tolerate CRLF checkouts
 	s := newTestServer(testConfig(), &fakeStore{})
 	for path := range s.routes {
 		if !strings.Contains(spec, "\n  "+path+":\n") {

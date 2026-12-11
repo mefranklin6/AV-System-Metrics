@@ -140,15 +140,15 @@ func loadProvisionConfig() (provisionConfig, error) {
 	if adminConfig.Password == examplePostgresPassword {
 		return cfg, errors.New("POSTGRES_PASSWORD must be changed from the .env.example value")
 	}
-	cfg.readerPassword = os.Getenv("ANALYTICS_DB_PASSWORD")
+	cfg.readerPassword = os.Getenv("API_DB_PASSWORD")
 	if err := validateReaderPassword(cfg.readerPassword, adminConfig.Password); err != nil {
 		return cfg, err
 	}
 	cfg.timeout = defaultProvision
-	if raw := strings.TrimSpace(os.Getenv("ANALYTICS_PROVISION_TIMEOUT")); raw != "" {
+	if raw := strings.TrimSpace(os.Getenv("API_PROVISION_TIMEOUT")); raw != "" {
 		d, err := time.ParseDuration(raw)
 		if err != nil || d <= 0 {
-			return cfg, errors.New("ANALYTICS_PROVISION_TIMEOUT must be a positive duration (for example 15m or 1h)")
+			return cfg, errors.New("API_PROVISION_TIMEOUT must be a positive duration (for example 15m or 1h)")
 		}
 		cfg.timeout = d
 	}
@@ -160,21 +160,21 @@ func loadProvisionConfig() (provisionConfig, error) {
 func validateReaderPassword(password, adminPassword string) error {
 	switch {
 	case password == "":
-		return errors.New("ANALYTICS_DB_PASSWORD is required")
-	case password == exampleAnalyticsDBPassword:
-		return errors.New("ANALYTICS_DB_PASSWORD must be changed from the .env.example value")
+		return errors.New("API_DB_PASSWORD is required")
+	case password == exampleAPIDBPassword:
+		return errors.New("API_DB_PASSWORD must be changed from the .env.example value")
 	case len(password) < minReaderPasswordLen:
-		return fmt.Errorf("ANALYTICS_DB_PASSWORD must be at least %d characters", minReaderPasswordLen)
+		return fmt.Errorf("API_DB_PASSWORD must be at least %d characters", minReaderPasswordLen)
 	case len(password) > maxReaderPasswordLen:
-		return fmt.Errorf("ANALYTICS_DB_PASSWORD must be at most %d characters", maxReaderPasswordLen)
+		return fmt.Errorf("API_DB_PASSWORD must be at most %d characters", maxReaderPasswordLen)
 	}
 	for i := 0; i < len(password); i++ {
 		if !isURLSafePasswordChar(password[i]) {
-			return errors.New("ANALYTICS_DB_PASSWORD may only contain letters, digits, '.', '_', '~', and '-' (it is embedded in a database URL)")
+			return errors.New("API_DB_PASSWORD may only contain letters, digits, '.', '_', '~', and '-' (it is embedded in a database URL)")
 		}
 	}
 	if adminPassword != "" && password == adminPassword {
-		return errors.New("ANALYTICS_DB_PASSWORD must be different from POSTGRES_PASSWORD")
+		return errors.New("API_DB_PASSWORD must be different from POSTGRES_PASSWORD")
 	}
 	return nil
 }
@@ -221,7 +221,7 @@ func runProvision(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	log.Printf("analytics provisioning complete: %s", summary)
+	log.Printf("api provisioning complete: %s", summary)
 	return nil
 }
 
@@ -246,7 +246,7 @@ func waitForSchema(ctx context.Context, db *sql.DB, timeout, interval time.Durat
 		if time.Now().Add(interval).After(deadline) {
 			return fmt.Errorf("database not ready after %s: %w", timeout, lastErr)
 		}
-		log.Printf("analytics provisioning: waiting for database: %v", lastErr)
+		log.Printf("api provisioning: waiting for database: %v", lastErr)
 		timer := time.NewTimer(interval)
 		select {
 		case <-ctx.Done():
@@ -406,7 +406,7 @@ func provisionIndexesConcurrently(ctx context.Context, conn *sql.Conn, summary *
 		switch state {
 		case indexValid:
 		case indexInvalid:
-			log.Printf("analytics provisioning: index %s is invalid (an earlier build was interrupted); rebuilding", idx.name)
+			log.Printf("api provisioning: index %s is invalid (an earlier build was interrupted); rebuilding", idx.name)
 			if _, err := conn.ExecContext(ctx, `DROP INDEX CONCURRENTLY IF EXISTS public.`+idx.name); err != nil {
 				return fmt.Errorf("drop invalid index %s: %w", idx.name, err)
 			}
@@ -416,7 +416,7 @@ func provisionIndexesConcurrently(ctx context.Context, conn *sql.Conn, summary *
 			if outcome == "present" {
 				outcome = "created"
 			}
-			log.Printf("analytics provisioning: building index %s concurrently (this can take a while on large tables)", idx.name)
+			log.Printf("api provisioning: building index %s concurrently (this can take a while on large tables)", idx.name)
 			if _, err := conn.ExecContext(ctx, idx.createSQL); err != nil {
 				return fmt.Errorf("create index %s: %w (re-run provisioning to repair)", idx.name, err)
 			}

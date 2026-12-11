@@ -25,7 +25,7 @@ concurrency:
 env:
   REGISTRY: ghcr.io
   IMAGE_SUFFIX: metrics-ingest
-  ANALYTICS_IMAGE_SUFFIX: analytics-api
+  API_IMAGE_SUFFIX: avsm-api
 
 jobs:
   stack-tests:
@@ -45,14 +45,14 @@ jobs:
           docker compose version
           validation_env="$(mktemp)"
           trap 'rm -f -- "$validation_env"' EXIT
-          for analytics in false true; do
+          for api in false true; do
             for expose in false true; do
-              sed -e "s/^ENABLE_ANALYTICS_API=.*/ENABLE_ANALYTICS_API=${analytics}/" \
+              sed -e "s/^ENABLE_API=.*/ENABLE_API=${api}/" \
                 -e "s/^EXPOSE_DATABASE=.*/EXPOSE_DATABASE=${expose}/" .env.example > "$validation_env"
               docker compose --env-file "$validation_env" \
                 -f docker-compose.yml \
                 -f "docker-compose.database-expose-${expose}.yml" \
-                -f "docker-compose.analytics-${analytics}.yml" \
+                -f "docker-compose.api-${api}.yml" \
                 config --quiet
             done
           done
@@ -164,8 +164,8 @@ jobs:
             exit 1
           fi
 
-  analytics-api:
-    name: Test and publish analytics-api
+  avsm-api:
+    name: Test and publish avsm-api
     needs: stack-tests
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -180,11 +180,11 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: ./Self_Hosted/analytics_api/go.mod
-          cache-dependency-path: ./Self_Hosted/analytics_api/go.sum
+          go-version-file: ./Self_Hosted/api/go.mod
+          cache-dependency-path: ./Self_Hosted/api/go.sum
 
-      - name: Check Analytics API formatting
-        working-directory: ./Self_Hosted/analytics_api
+      - name: Check API server formatting
+        working-directory: ./Self_Hosted/api
         run: |
           unformatted="$(gofmt -l .)"
           if [ -n "$unformatted" ]; then
@@ -192,23 +192,23 @@ jobs:
             exit 1
           fi
 
-      - name: Vet Analytics API
-        working-directory: ./Self_Hosted/analytics_api
+      - name: Vet API server
+        working-directory: ./Self_Hosted/api
         run: go vet ./...
 
-      - name: Test Analytics API (race detector)
-        working-directory: ./Self_Hosted/analytics_api
+      - name: Test API server (race detector)
+        working-directory: ./Self_Hosted/api
         run: go test -race -count=1 ./...
 
-      - name: Test Analytics API with PostgreSQL
-        run: bash ./Self_Hosted/analytics_api/analytics_integration_test.sh
+      - name: Test API server with PostgreSQL
+        run: bash ./Self_Hosted/api/api_integration_test.sh
 
       - name: Normalize image name
         id: image
         shell: bash
         run: |
           repository="${GITHUB_REPOSITORY,,}"
-          echo "name=${REGISTRY}/${repository}/${ANALYTICS_IMAGE_SUFFIX}" >> "$GITHUB_OUTPUT"
+          echo "name=${REGISTRY}/${repository}/${API_IMAGE_SUFFIX}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -234,13 +234,13 @@ jobs:
       - name: Build and publish image
         uses: docker/build-push-action@v6
         with:
-          context: ./Self_Hosted/analytics_api
-          file: ./Self_Hosted/analytics_api/Dockerfile
+          context: ./Self_Hosted/api
+          file: ./Self_Hosted/api/Dockerfile
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=analytics-api
-          cache-to: type=gha,mode=max,scope=analytics-api
+          cache-from: type=gha,scope=avsm-api
+          cache-to: type=gha,mode=max,scope=avsm-api
 
       - name: Check the image can be pulled anonymously
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'

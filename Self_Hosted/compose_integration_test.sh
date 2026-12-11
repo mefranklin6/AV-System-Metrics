@@ -5,9 +5,9 @@ set -Eeuo pipefail
 # docker-compose*.yml files selected through COMPOSE_FILE in a .env made from
 # .env.example, locally built images, and "docker compose up --wait" exactly as
 # update.sh runs it. It checks, in order:
-#   1. the default install (ENABLE_ANALYTICS_API=false) becomes healthy and the
-#      one-shot analytics-db-disable job exits 0,
-#   2. enabling the Analytics API provisions metrics_reader and serves requests,
+#   1. the default install (ENABLE_API=false) becomes healthy and the
+#      one-shot api-db-disable job exits 0,
+#   2. enabling the API server provisions metrics_reader and serves requests,
 #   3. disabling it removes the API containers and disables the database login,
 #   4. stopping ingestion and restarting it by container ID (as maintenance.sh
 #      does) works even after the exited one-shot job has been pruned.
@@ -18,9 +18,9 @@ SOURCE_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 RUN_ID="$$-$RANDOM"
 export COMPOSE_PROJECT_NAME="avsm-compose-it-$RUN_ID"
 INGEST_IMAGE="avsm-compose-it/metrics-ingest:$RUN_ID"
-ANALYTICS_IMAGE="avsm-compose-it/analytics-api:$RUN_ID"
+API_IMAGE_TAG="avsm-compose-it/avsm-api:$RUN_ID"
 APP_PORT="${AVSM_IT_APP_PORT:-18080}"
-ANALYTICS_PORT="${AVSM_IT_ANALYTICS_PORT:-18081}"
+API_PORT="${AVSM_IT_API_PORT:-18081}"
 WORK_DIR="$(mktemp -d)"
 
 docker() { MSYS_NO_PATHCONV=1 command docker "$@"; }
@@ -30,7 +30,7 @@ step() { printf '==> %s\n' "$*"; }
 
 BEARER="ingest-$(random_hex)$(random_hex)"
 DATABASE_PASSWORD="db_$(random_hex)"
-ANALYTICS_TOKEN="analytics-$(random_hex)$(random_hex)"
+API_TOKEN="api-$(random_hex)$(random_hex)"
 READER_PASSWORD="reader_$(random_hex)"
 
 cleanup() {
@@ -39,18 +39,18 @@ cleanup() {
     (cd "$WORK_DIR" && docker compose ps --all >&2 && docker compose logs --tail 40 >&2) || true
   fi
   (cd "$WORK_DIR" && docker compose down --volumes --remove-orphans >/dev/null 2>&1) || true
-  docker image rm "$INGEST_IMAGE" "$ANALYTICS_IMAGE" >/dev/null 2>&1 || true
+  docker image rm "$INGEST_IMAGE" "$API_IMAGE_TAG" >/dev/null 2>&1 || true
   rm -rf -- "$WORK_DIR"
   exit "$status"
 }
 trap cleanup EXIT
 
-step "Building the ingest and Analytics API images"
+step "Building the ingest and API server images"
 docker build --quiet --tag "$INGEST_IMAGE" "$SOURCE_DIR" >/dev/null
-docker build --quiet --tag "$ANALYTICS_IMAGE" "$SOURCE_DIR/analytics_api" >/dev/null
+docker build --quiet --tag "$API_IMAGE_TAG" "$SOURCE_DIR/api" >/dev/null
 
 for stack_file in docker-compose.yml docker-compose.database-expose-false.yml docker-compose.database-expose-true.yml \
-  docker-compose.analytics-false.yml docker-compose.analytics-true.yml .env.example; do
+  docker-compose.api-false.yml docker-compose.api-true.yml .env.example; do
   tr -d '\r' < "$SOURCE_DIR/$stack_file" > "$WORK_DIR/$stack_file"
 done
 cd "$WORK_DIR"
@@ -66,11 +66,11 @@ set_env POSTGRES_PASSWORD "$DATABASE_PASSWORD"
 set_env APP_PORT "$APP_PORT"
 set_env METRICS_INGEST_IMAGE "$INGEST_IMAGE"
 set_env METRICS_INGEST_PULL_POLICY never
-set_env ANALYTICS_API_IMAGE "$ANALYTICS_IMAGE"
-set_env ANALYTICS_API_PULL_POLICY never
-set_env ANALYTICS_PORT "$ANALYTICS_PORT"
-set_env ANALYTICS_API_TOKEN "$ANALYTICS_TOKEN"
-set_env ANALYTICS_DB_PASSWORD "$READER_PASSWORD"
+set_env API_IMAGE "$API_IMAGE_TAG"
+set_env API_PULL_POLICY never
+set_env API_PORT "$API_PORT"
+set_env API_TOKENS "$API_TOKEN"
+set_env API_DB_PASSWORD "$READER_PASSWORD"
 
 # The same command update.sh runs after installing the files.
 compose_up() { docker compose up -d --remove-orphans --wait --wait-timeout 300; }
@@ -100,13 +100,13 @@ expect_ingest_healthy() {
   curl -fsS "http://127.0.0.1:$APP_PORT/health" >/dev/null || fail "ingest /health failed"
 }
 
-step "Starting the default stack (Analytics API disabled)"
-grep -qx 'ENABLE_ANALYTICS_API=false' .env || fail ".env.example must default to ENABLE_ANALYTICS_API=false"
+step "Starting the default stack (API server disabled)"
+grep -qx 'ENABLE_API=false' .env || fail ".env.example must default to ENABLE_API=false"
 compose_up
 expect_ingest_healthy
-expect_exited_zero analytics-db-disable
+expect_exited_zero api-db-disable
 [[ "$(reader_can_login)" == missing ]] || fail "metrics_reader exists on a fresh install"
-[[ -z "$(service_containers analytics-api)" ]] || fail "analytics-api runs while disabled"
+[[ -z "$(service_containers avsm-api)" ]] || fail "avsm-api runs while disabled"
 
 step "Sending a heartbeat status snapshot"
 now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -125,34 +125,34 @@ client_row="$(docker compose exec -T postgres psql -X -U metrics_user -d metrics
    FROM client_status WHERE clientname = 'IT-ROOM'")"
 [[ "$client_row" == '60|it/1.0|Disconnected|t' ]] || fail "client_status row is '$client_row'"
 
-step "Enabling the Analytics API"
-set_env ENABLE_ANALYTICS_API true
+step "Enabling the API server"
+set_env ENABLE_API true
 compose_up
 expect_ingest_healthy
-expect_exited_zero analytics-db-provision
-[[ -z "$(service_containers analytics-db-disable)" ]] || fail "--remove-orphans kept analytics-db-disable"
+expect_exited_zero api-db-provision
+[[ -z "$(service_containers api-db-disable)" ]] || fail "--remove-orphans kept api-db-disable"
 [[ "$(reader_can_login)" == true ]] || fail "metrics_reader cannot log in after enabling"
-curl -fsS "http://127.0.0.1:$ANALYTICS_PORT/health" >/dev/null || fail "analytics /health failed"
-curl -fsS -H "Authorization: Bearer $ANALYTICS_TOKEN" "http://127.0.0.1:$ANALYTICS_PORT/api/v1/info" | grep -q '"api_version":"1"' \
+curl -fsS "http://127.0.0.1:$API_PORT/health" >/dev/null || fail "API /health failed"
+curl -fsS -H "Authorization: Bearer $API_TOKEN" "http://127.0.0.1:$API_PORT/api/v1/info" | grep -q '"api_version":"1"' \
   || fail "authenticated /api/v1/info failed"
-status="$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer wrong-token-wrong-token-wrong-token-0' \
-  "http://127.0.0.1:$ANALYTICS_PORT/api/v1/info")"
-[[ "$status" == 403 ]] || fail "wrong token returned HTTP $status, want 403"
-api_logs="$(docker compose logs analytics-db-provision analytics-api 2>&1)"
-[[ "$api_logs" != *"$ANALYTICS_TOKEN"* && "$api_logs" != *"$READER_PASSWORD"* && "$api_logs" != *"$DATABASE_PASSWORD"* ]] \
-  || fail "Analytics API logs contain a secret"
+status="$(curl -s -o /dev/null -w '%{http_code} %{content_type}' -H 'Authorization: Bearer wrong-token-wrong-token-wrong-token-0' \
+  "http://127.0.0.1:$API_PORT/api/v1/info")"
+[[ "$status" == '403 application/problem+json'* ]] || fail "wrong token returned '$status', want 403 application/problem+json"
+api_logs="$(docker compose logs api-db-provision avsm-api 2>&1)"
+[[ "$api_logs" != *"$API_TOKEN"* && "$api_logs" != *"$READER_PASSWORD"* && "$api_logs" != *"$DATABASE_PASSWORD"* ]] \
+  || fail "API server logs contain a secret"
 
-step "Disabling the Analytics API"
-set_env ENABLE_ANALYTICS_API false
+step "Disabling the API server"
+set_env ENABLE_API false
 compose_up
 expect_ingest_healthy
-expect_exited_zero analytics-db-disable
-[[ -z "$(service_containers analytics-api)" && -z "$(service_containers analytics-db-provision)" ]] \
-  || fail "Analytics API containers remain after disabling"
+expect_exited_zero api-db-disable
+[[ -z "$(service_containers avsm-api)" && -z "$(service_containers api-db-provision)" ]] \
+  || fail "API server containers remain after disabling"
 [[ "$(reader_can_login)" == false ]] || fail "metrics_reader can still log in after disabling"
 
 step "Restarting ingestion by container ID after pruning the one-shot job"
-docker rm "$(service_containers analytics-db-disable)" >/dev/null
+docker rm "$(service_containers api-db-disable)" >/dev/null
 ingest_container="$(docker compose ps --all --quiet metrics-ingest)"
 docker compose stop --timeout 30 metrics-ingest >/dev/null
 docker start "$ingest_container" >/dev/null

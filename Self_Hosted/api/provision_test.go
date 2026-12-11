@@ -20,7 +20,7 @@ func TestValidateReaderPassword(t *testing.T) {
 	}
 	bad := map[string]string{
 		"":                                 "is required",
-		exampleAnalyticsDBPassword:         "must be changed from the .env.example value",
+		exampleAPIDBPassword:               "must be changed from the .env.example value",
 		strings.Repeat("a", 15):            "at least 16",
 		strings.Repeat("a", 129):           "at most 128",
 		"has space in the password":        "may only contain",
@@ -45,8 +45,8 @@ func TestValidateReaderPassword(t *testing.T) {
 func TestLoadProvisionConfig(t *testing.T) {
 	set := func(dbURL, pw, timeout string) {
 		t.Setenv("PROVISION_DATABASE_URL", dbURL)
-		t.Setenv("ANALYTICS_DB_PASSWORD", pw)
-		t.Setenv("ANALYTICS_PROVISION_TIMEOUT", timeout)
+		t.Setenv("API_DB_PASSWORD", pw)
+		t.Setenv("API_PROVISION_TIMEOUT", timeout)
 	}
 	admin := "postgres://metrics_user:admin_password_value_1@postgres:5432/metrics?sslmode=disable"
 
@@ -64,8 +64,8 @@ func TestLoadProvisionConfig(t *testing.T) {
 		{"", testReaderPassword, "", "PROVISION_DATABASE_URL is required"},
 		{"postgres://u:p@h:bad/db", testReaderPassword, "", "valid PostgreSQL connection string"},
 		{"postgres://metrics_user:" + examplePostgresPassword + "@postgres/metrics", testReaderPassword, "", "POSTGRES_PASSWORD must be changed"},
-		{admin, "", "", "ANALYTICS_DB_PASSWORD is required"},
-		{admin, exampleAnalyticsDBPassword, "", "must be changed"},
+		{admin, "", "", "API_DB_PASSWORD is required"},
+		{admin, exampleAPIDBPassword, "", "must be changed"},
 		{admin, "admin_password_value_1", "", "must be different"},
 		{admin, testReaderPassword, "0s", "positive duration"},
 		{admin, testReaderPassword, "15", "positive duration"},

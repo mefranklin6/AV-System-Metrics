@@ -44,7 +44,7 @@ func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), healthTimeout)
 	defer cancel()
 	if err := s.store.Ping(ctx); err != nil {
-		s.denyLog.printf("analytics api: health check failed: %v", err)
+		s.denyLog.printf("avsm-api: health check failed: %v", err)
 		writeJSON(w, http.StatusServiceUnavailable, map[string]bool{"ok": false})
 		return
 	}

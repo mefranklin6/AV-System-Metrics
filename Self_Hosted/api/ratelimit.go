@@ -27,7 +27,7 @@ const (
 // authenticated with a valid token (health probes, preflights, failed
 // sign-ins) are keyed on the client address alone (token 0). Requests with a
 // valid token are keyed on the token (its 1-based position in
-// ANALYTICS_API_TOKEN) plus the client address, so failed or tokenless
+// API_TOKENS) plus the client address, so failed or tokenless
 // requests from the same address, such as a shared reverse proxy, can never
 // use up the budget of authenticated users.
 type limitKey struct {
@@ -148,7 +148,7 @@ func (l *limiter) recordAuthFailure(addr netip.Addr, now time.Time) {
 	state.lockedUntil = now.Add(authLockoutDuration)
 	state.failures = [authFailureLimit]time.Time{}
 	state.failureNext = 0
-	l.logf("analytics api: %s locked out of failing sign-ins for %s after %d failed authentication attempts within %s",
+	l.logf("avsm-api: %s locked out of failing sign-ins for %s after %d failed authentication attempts within %s",
 		key.addr, authLockoutDuration, authFailureLimit, authFailureWindow)
 }
 

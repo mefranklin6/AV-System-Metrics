@@ -12,8 +12,8 @@ AV control processors (Extron, Crestron, AMX, Q-SYS) send usage events (`clientn
 | `AWS_Serverless/` | Alternative backend: single-file Python Lambda (`lambda_function.py`) writing to DynamoDB; deployed by pasting into the AWS console |
 | `Clients/` | Per-platform client modules that run on control processors. `Clients/Extron ECS/metrics_client.py` is the reference implementation; the others are AI-generated and not field-tested |
 | `Self_Hosted_OLD/` | Deprecated adapter that keeps the archived ExtronDatabaseConnector HTTP contract (no auth header) but writes the same `metric_events` schema. Leave it alone unless the task is about it |
-| `Self_Hosted/analytics_api/` | Optional, read-only Analytics API: a separate Go module and image that serves `metric_events` to the visualizer and third-party apps (OpenAPI 3.1 spec in `openapi.yaml`). Off by default (`ENABLE_ANALYTICS_API` in `.env`) |
-| `visualizer_app/metrics_visualizer/` | Flutter "Metrics Visualizer" for AV managers: loads a CSV/psql export or reads from the Analytics API, then computes usage, issue flags and forecasts on the client |
+| `Self_Hosted/api/` | Optional API server (`avsm-api`): a separate Go module and image that serves `metric_events` read-only to the visualizer and third-party apps (OpenAPI 3.1 spec in `openapi.yaml`). Off by default (`ENABLE_API` in `.env`). The visualizer's UI still calls it the "Analytics API" |
+| `visualizer_app/metrics_visualizer/` | Flutter "Metrics Visualizer" for AV managers: loads a CSV/psql export or reads from the API server, then computes usage, issue flags and forecasts on the client |
 
 ## Commands
 
@@ -26,14 +26,14 @@ go vet ./...
 docker build -t metrics-ingest .               # image (Go 1.27 alpine -> distroless static)
 ```
 
-Analytics API (run from `Self_Hosted/analytics_api/`; it is its own Go module, so `go test` in `Self_Hosted/` does not cover it):
+API server (run from `Self_Hosted/api/`; it is its own Go module, so `go test` in `Self_Hosted/` does not cover it):
 
 ```sh
 gofmt -l . && go vet ./... && go test ./...
-bash ./Self_Hosted/analytics_api/analytics_integration_test.sh   # from repo root; needs Docker
+bash ./Self_Hosted/api/api_integration_test.sh   # from repo root; needs Docker
 ```
 
-`db_integration_test.go` is skipped unless `ANALYTICS_TEST_DATABASE_URL` points at an admin connection to a throwaway Postgres.
+`db_integration_test.go` is skipped unless `API_TEST_DATABASE_URL` points at an admin connection to a throwaway Postgres.
 
 Self-hosted shell-script tests (run from repo root; need Bash, and on Windows Git Bash). CI runs all of them:
 
@@ -115,13 +115,14 @@ A change to limits, payload shape, or status codes needs to be made in both back
 
 Every client exposes the same API: `heartbeat()`, `start()`, `stop()`, `trace()`, `connected()`, `disconnected()`, `custom(action, metric)`, `flush()`. Each one queues events, flushes on batch size (default 20, max 25) or on a timer, requeues failed batches ahead of newer events, and caps its cache. The Extron client falls back to mock `extronlib` classes when that library isn't installed, so it also runs as a plain Python 3 client on a workstation. A client never needs to know which backend it is talking to; only the endpoint URI changes.
 
-### Analytics API and visualizer
+### API server and visualizer
 
-- The Analytics API is optional and fully separate from ingest. `COMPOSE_FILE` also includes `docker-compose.analytics-${ENABLE_ANALYTICS_API}.yml`. The `-true` overlay runs a one-shot `analytics-db-provision` (the image's `provision` subcommand; it is the only analytics container that gets owner credentials) and then `analytics-api`. The `-false` overlay runs a one-shot that sets `metrics_reader` to `NOLOGIN` and ends its sessions, so turning the feature off revokes database access.
+- The API server is optional and fully separate from ingest. `COMPOSE_FILE` also includes `docker-compose.api-${ENABLE_API}.yml`. The `-true` overlay runs a one-shot `api-db-provision` (the image's `provision` subcommand; it is the only API container that gets owner credentials) and then `avsm-api`. The `-false` overlay runs `api-db-disable`, which sets the API's database roles (`metrics_reader`, and `avsm_auth` once it exists) to `NOLOGIN` and ends their sessions, so turning the feature off revokes database access.
+- `update.sh` renames settings through `RENAMED_SETTINGS` (old `ANALYTICS_*` keys to `API_*`) in both the local `.env` and the previous template before the three-way merge, so values carry over.
 - Provisioning is idempotent. It creates the `metrics_reader` role with column-level `SELECT` that excludes `source_ip` and `sort_key`, read-only session defaults and a statement timeout, and builds two partial indexes `CONCURRENTLY`. The indexes live in provisioning rather than `schema.sql` because the ingest service applies the schema under a short startup timeout.
-- At startup the API checks that its role cannot write and refuses to run if it can. Every query runs in a `READ ONLY` transaction. Requests need `Authorization: Bearer` with one of the comma-separated `ANALYTICS_API_TOKEN` values (at least 32 characters each).
-- A change to endpoints, parameters or error codes must be made in `handlers.go`/`store.go`, `openapi.yaml`, `analytics_api/README.md`, and the Flutter client `lib/data/api_client.dart`.
-- `update.sh` duplicates the analytics secret checks from `config.go`/`provision.go`, and `analytics_integration_test.sh` repeats the `NOLOGIN` statement from the `-false` overlay. Keep those copies in sync.
+- At startup the API checks that its role cannot write and refuses to run if it can. Every query runs in a `READ ONLY` transaction. Requests need `Authorization: Bearer` with one of the comma-separated `API_TOKENS` values (at least 32 characters each).
+- Errors are RFC 9457 `application/problem+json` with a `code` extension member. A change to endpoints, parameters or error codes must be made in `handlers.go`/`store.go`, `openapi.yaml`, `api/README.md`, and the Flutter client `lib/data/api_client.dart`.
+- `update.sh` duplicates the API secret checks from `config.go`/`provision.go`, and `api_integration_test.sh` repeats the `NOLOGIN` statement from the `-false` overlay. Keep those copies in sync.
 - Visualizer layout:
   - `lib/data`: models, the CSV/psql importer, the API client, demo data.
   - `lib/analytics`: a pure-Dart engine with no Flutter imports; it runs in an isolate. Its `README.md` documents session semantics.

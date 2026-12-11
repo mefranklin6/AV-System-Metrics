@@ -19,19 +19,21 @@ import (
 )
 
 const (
-	requestTimeout   = 20 * time.Second
-	healthTimeout    = 2 * time.Second
-	corsMaxAgeSecs   = "600"
-	allowedMethods   = "GET, HEAD, OPTIONS"
-	wwwAuthenticate  = `Bearer realm="avsm-analytics"`
-	apiPathPrefix    = "/api/"
-	jsonContentType  = "application/json; charset=utf-8"
-	yamlContentType  = "application/yaml"
-	maxHeaderBytes   = 16 << 10
-	logThrottleEvery = 10 * time.Second
+	requestTimeout  = 20 * time.Second
+	healthTimeout   = 2 * time.Second
+	corsMaxAgeSecs  = "600"
+	allowedMethods  = "GET, HEAD, OPTIONS"
+	wwwAuthenticate = `Bearer realm="avsm-api"`
+	apiPathPrefix   = "/api/"
+	jsonContentType = "application/json; charset=utf-8"
+	// RFC 9457 problem details, used for every error the API writes.
+	problemContentType = "application/problem+json"
+	yamlContentType    = "application/yaml"
+	maxHeaderBytes     = 16 << 10
+	logThrottleEvery   = 10 * time.Second
 )
 
-// Error codes returned in {"error":{"code":...,"message":...}}.
+// Error codes returned in the "code" member of every problem response.
 const (
 	codeBadRequest       = "bad_request"
 	codeUnauthorized     = "unauthorized"
@@ -100,7 +102,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// /health stays reachable for container and load-balancer probes; it only
 	// reports whether the database is reachable.
 	if path != "/health" && !s.peerAllowed(peer) {
-		s.denyLog.printf("analytics api: rejected request from address outside ANALYTICS_ALLOWED_NET: %s", peer)
+		s.denyLog.printf("avsm-api: rejected request from address outside API_ALLOWED_NET: %s", peer)
 		writeError(w, http.StatusForbidden, codeForbidden, "Your network address is not allowed to use this API.")
 		return
 	}
@@ -213,7 +215,7 @@ func (s *server) handleOptions(w http.ResponseWriter, r *http.Request, origin st
 		return
 	}
 	if !corsAllowed {
-		writeError(w, http.StatusForbidden, codeForbidden, "This origin is not allowed. Add it to ANALYTICS_CORS_ORIGINS on the server.")
+		writeError(w, http.StatusForbidden, codeForbidden, "This origin is not allowed. Add it to API_CORS_ORIGINS on the server.")
 		return
 	}
 	if r.Header.Get("Access-Control-Request-Method") != "" {
@@ -247,7 +249,7 @@ func peerAddr(remoteAddr string) (netip.Addr, bool) {
 }
 
 // authenticate returns a zero status and the 1-based position of the
-// matching token in ANALYTICS_API_TOKEN when the bearer token is valid.
+// matching token in API_TOKENS when the bearer token is valid.
 // The presented token is hashed and compared against every configured digest
 // in constant time without an early exit, so timing reveals neither which
 // token matched nor token lengths.
@@ -277,29 +279,41 @@ func (s *server) authenticate(r *http.Request) (int, int, string, string) {
 
 // ---- Responses ----
 
-type errorBody struct {
-	Error errorDetail `json:"error"`
+// problem is an RFC 9457 problem details object. "type" is always
+// about:blank, so "title" is the HTTP status text; "code" is an extension
+// member with a stable, machine-readable error code, and "detail" explains
+// the problem with a suggested fix without echoing request values.
+type problem struct {
+	Type   string `json:"type"`
+	Title  string `json:"title"`
+	Status int    `json:"status"`
+	Detail string `json:"detail"`
+	Code   string `json:"code"`
 }
 
-type errorDetail struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
+func newProblem(status int, code, detail string) problem {
+	return problem{Type: "about:blank", Title: http.StatusText(status), Status: status, Detail: detail, Code: code}
 }
 
 func writeError(w http.ResponseWriter, status int, code, message string) {
-	writeJSON(w, status, errorBody{Error: errorDetail{Code: code, Message: message}})
+	writeBody(w, status, problemContentType, newProblem(status, code, message))
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {
+	writeBody(w, status, jsonContentType, body)
+}
+
+func writeBody(w http.ResponseWriter, status int, contentType string, body any) {
 	var buf bytes.Buffer
 	if err := json.NewEncoder(&buf).Encode(body); err != nil {
-		log.Printf("analytics api: could not encode response: %v", err)
+		log.Printf("avsm-api: could not encode response: %v", err)
 		buf.Reset()
 		status = http.StatusInternalServerError
-		_ = json.NewEncoder(&buf).Encode(errorBody{Error: errorDetail{Code: codeInternal, Message: "Internal server error."}})
+		contentType = problemContentType
+		_ = json.NewEncoder(&buf).Encode(newProblem(status, codeInternal, "Internal server error."))
 	}
 	h := w.Header()
-	h.Set("Content-Type", jsonContentType)
+	h.Set("Content-Type", contentType)
 	h.Set("Content-Length", strconv.Itoa(buf.Len()))
 	w.WriteHeader(status)
 	_, _ = w.Write(buf.Bytes())
@@ -321,14 +335,14 @@ func (s *server) writeStoreError(w http.ResponseWriter, r *http.Request, route s
 	switch {
 	case errors.Is(err, context.DeadlineExceeded), code == "57014", code == "55P03":
 		// 57014 query_canceled (statement_timeout), 55P03 lock_not_available (lock_timeout).
-		log.Printf("analytics api: %s query timed out: %v", route, err)
+		log.Printf("avsm-api: %s query timed out: %v", route, err)
 		writeError(w, http.StatusServiceUnavailable, codeUnavailable, "The query took too long. Narrow the date range or filter by fewer rooms and try again.")
 	case strings.HasPrefix(code, "08"), code == "53300", code == "57P01", code == "57P03",
 		!isPG && isConnectionError(err):
-		log.Printf("analytics api: %s database unavailable: %v", route, err)
+		log.Printf("avsm-api: %s database unavailable: %v", route, err)
 		writeError(w, http.StatusServiceUnavailable, codeUnavailable, "The database is temporarily unavailable. Try again shortly.")
 	default:
-		log.Printf("analytics api: %s query failed: %v", route, err)
+		log.Printf("avsm-api: %s query failed: %v", route, err)
 		writeError(w, http.StatusInternalServerError, codeInternal, "Internal server error.")
 	}
 }

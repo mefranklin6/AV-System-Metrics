@@ -1,5 +1,5 @@
 // Client for the optional, read-only AV System Metrics Analytics API
-// (Self_Hosted/analytics_api). See that folder's README.md and openapi.yaml
+// (Self_Hosted/api). See that folder's README.md and openapi.yaml
 // for the server contract.
 //
 // Security notes:
@@ -216,7 +216,7 @@ class AnalyticsApiClient {
   /// line) and the server's 16 KiB header limit.
   static const int maxQueryBytes = 6 * 1024;
 
-  /// Server limits on tokens (Self_Hosted/analytics_api/config.go).
+  /// Server limits on tokens (Self_Hosted/api/config.go).
   static const int minTokenLength = 32;
   static const int maxTokenLength = 512;
 
@@ -620,7 +620,7 @@ class AnalyticsApiClient {
   }
 
   /// Most buckets the server returns from one `/api/v1/heartbeats` request
-  /// (Self_Hosted/analytics_api/store.go `maxHeartbeatBuckets`).
+  /// (Self_Hosted/api/store.go `maxHeartbeatBuckets`).
   static const int maxHeartbeatBucketsPerResponse = 200000;
 
   /// One `/api/v1/heartbeats` request, parsed. `truncated` is required by
@@ -960,7 +960,7 @@ class AnalyticsApiClient {
             'https:// address instead.'
         : '';
     return "$base In a web browser the server must also list this app's "
-        'address in ANALYTICS_CORS_ORIGINS.$https';
+        'address in API_CORS_ORIGINS.$https';
   }
 
   static ApiException _errorFromResponse(http.Response response) {
@@ -979,11 +979,12 @@ class AnalyticsApiClient {
     String? code;
     String? serverMessage;
     try {
+      // RFC 9457 problem details: `code` is the server's extension member
+      // and `detail` the human-readable explanation.
       final j = jsonDecode(utf8.decode(response.bodyBytes));
-      if (j is Map && j['error'] is Map) {
-        final err = j['error'] as Map;
-        code = err['code'] as String?;
-        serverMessage = err['message'] as String?;
+      if (j is Map) {
+        if (j['code'] is String) code = j['code'] as String;
+        if (j['detail'] is String) serverMessage = j['detail'] as String;
       }
     } catch (_) {
       // Not a JSON error body (for example a proxy error page): fall back
@@ -1066,7 +1067,7 @@ class AnalyticsApiClient {
         return (
           'Access was denied.',
           'Check that the token is correct and current, and that this '
-              "computer's network is allowed by ANALYTICS_ALLOWED_NET."
+              "computer's network is allowed by API_ALLOWED_NET."
         );
       case ApiErrorKind.notFound:
         return (
@@ -1091,7 +1092,7 @@ class AnalyticsApiClient {
       case ApiErrorKind.internal:
         return (
           'The Analytics API had an internal error.',
-          'Try again later. If it keeps happening, ask the administrator to check the analytics-api logs.'
+          'Try again later. If it keeps happening, ask the administrator to check the avsm-api logs.'
         );
       case ApiErrorKind.unavailable:
         return (

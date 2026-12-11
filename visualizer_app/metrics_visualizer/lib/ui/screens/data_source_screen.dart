@@ -661,7 +661,7 @@ class _ApiCardState extends State<_ApiCard> {
       title: 'Connect to the Analytics API',
       children: [
         Text(
-          'Read-only access to the server database through the optional analytics-api service. '
+          'Read-only access to the server database through the optional avsm-api service. '
           'Ask your server administrator for the address and a token.',
           style: theme.textTheme.bodyMedium?.copyWith(color: cs.onSurface),
         ),

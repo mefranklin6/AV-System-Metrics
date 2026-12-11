@@ -9,5 +9,5 @@ secrets/
 *_test.go
 *.sh
 *.md
-analytics-api
-analytics-api.exe
+avsm-api
+avsm-api.exe

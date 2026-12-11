@@ -24,7 +24,7 @@ Finder button(String label) =>
 MockClient fakeServer({int status = 200, int eventCount = 3, List<Uri>? requests}) => MockClient((req) async {
       requests?.add(req.url);
       if (status != 200) {
-        return http.Response(jsonEncode({'error': {'code': 'forbidden', 'message': 'invalid token'}}), status);
+        return http.Response(jsonEncode({'type': 'about:blank', 'code': 'forbidden', 'detail': 'invalid token'}), status);
       }
       final body = switch (req.url.pathSegments.last) {
         'info' => {
@@ -303,7 +303,7 @@ void main() {
     await tester.enterText(field('API address'), 'http://10.20.30.40:8081');
     await tester.pump();
     expect(find.textContaining('TLS reverse proxy'), findsOneWidget);
-    expect(find.textContaining('ANALYTICS_TLS_CERT_FILE'), findsNothing);
+    expect(find.textContaining('TLS_CERT_FILE'), findsNothing);
   });
 
   test('remember-token wording matches where the token is kept', () {

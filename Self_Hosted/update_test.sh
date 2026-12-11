@@ -30,8 +30,8 @@ for fixture_file in \
   docker-compose.yml \
   docker-compose.database-expose-false.yml \
   docker-compose.database-expose-true.yml \
-  docker-compose.analytics-false.yml \
-  docker-compose.analytics-true.yml \
+  docker-compose.api-false.yml \
+  docker-compose.api-true.yml \
   update.sh \
   maintenance.sh \
   lifecycle-events.sh; do
@@ -51,7 +51,7 @@ COMPOSE_PATH_SEPARATOR=:
 COMPOSE_FILE=docker-compose.yml:docker-compose.database-expose-${EXPOSE_DATABASE}.yml
 EOF
 
-NEW_COMPOSE_FILE='docker-compose.yml:docker-compose.database-expose-${EXPOSE_DATABASE}.yml:docker-compose.analytics-${ENABLE_ANALYTICS_API}.yml'
+NEW_COMPOSE_FILE='docker-compose.yml:docker-compose.database-expose-${EXPOSE_DATABASE}.yml:docker-compose.api-${ENABLE_API}.yml'
 cat > "$FIXTURE_DIR/.env.example" <<EOF
 A=new-default
 B=old-default
@@ -59,10 +59,10 @@ CONFLICT=new-default
 NEW_SETTING=new-value
 EXPOSE_DATABASE=false
 METRICS_INGEST_IMAGE=ghcr.io/example/metrics-ingest:main
-ENABLE_ANALYTICS_API=false
-ANALYTICS_API_TOKEN=change-me-long-random-analytics-token
-ANALYTICS_DB_PASSWORD=change_me_url_safe_analytics_password
-ANALYTICS_API_IMAGE=ghcr.io/example/analytics-api:main
+ENABLE_API=false
+API_TOKENS=change-me-long-random-api-token
+API_DB_PASSWORD=change_me_url_safe_api_password
+API_IMAGE=ghcr.io/example/avsm-api:main
 
 #### Do not modify below this line ####
 COMPOSE_PATH_SEPARATOR=:
@@ -73,7 +73,7 @@ EOF
 # every overlay that update.sh validates.
 grep -qx '#### Do not modify below this line ####' <(tr -d '\r' < "$SOURCE_DIR/.env.example")
 grep -qx "COMPOSE_FILE=$NEW_COMPOSE_FILE" <(tr -d '\r' < "$SOURCE_DIR/.env.example")
-grep -qx 'ENABLE_ANALYTICS_API=false' <(tr -d '\r' < "$SOURCE_DIR/.env.example")
+grep -qx 'ENABLE_API=false' <(tr -d '\r' < "$SOURCE_DIR/.env.example")
 
 cat > "$MOCK_BIN/curl" <<'EOF'
 #!/usr/bin/env bash
@@ -221,12 +221,12 @@ grep -qF "Managed settings below '#### Do not modify below this line ####' repla
 grep -qx '  - COMPOSE_FILE' <<< "$normal_output"
 grep -qxF "COMPOSE_FILE=$NEW_COMPOSE_FILE" "$NORMAL_INSTALL/.env"
 grep -qx 'COMPOSE_PATH_SEPARATOR=:' "$NORMAL_INSTALL/.env"
-grep -qx 'ENABLE_ANALYTICS_API=false' "$NORMAL_INSTALL/.env"
-cmp -- "$SOURCE_DIR/docker-compose.analytics-false.yml" "$NORMAL_INSTALL/docker-compose.analytics-false.yml"
-cmp -- "$SOURCE_DIR/docker-compose.analytics-true.yml" "$NORMAL_INSTALL/docker-compose.analytics-true.yml"
+grep -qx 'ENABLE_API=false' "$NORMAL_INSTALL/.env"
+cmp -- "$SOURCE_DIR/docker-compose.api-false.yml" "$NORMAL_INSTALL/docker-compose.api-false.yml"
+cmp -- "$SOURCE_DIR/docker-compose.api-true.yml" "$NORMAL_INSTALL/docker-compose.api-true.yml"
 # Validation uses the overlays selected by the merged flags, in COMPOSE_FILE order.
-grep -q 'docker-compose.yml -f .*docker-compose.database-expose-false.yml -f .*docker-compose.analytics-false.yml config --quiet' "$DOCKER_LOG.config"
-refute grep -q 'analytics-true' "$DOCKER_LOG.config"
+grep -q 'docker-compose.yml -f .*docker-compose.database-expose-false.yml -f .*docker-compose.api-false.yml config --quiet' "$DOCKER_LOG.config"
+refute grep -q 'api-true' "$DOCKER_LOG.config"
 grep -q '^pull$' "$DOCKER_LOG"
 grep -q '^up$' "$DOCKER_LOG"
 cmp -- "$SOURCE_DIR/maintenance.sh" "$NORMAL_INSTALL/maintenance.sh"
@@ -241,7 +241,7 @@ up_line="$(grep -n '^up$' "$DOCKER_LOG" | cut -d: -f1)"
 # Images are pulled with the validated new files before anything changes.
 ((pull_line < marker_start_line && marker_start_line < up_line && up_line < marker_stop_line))
 [[ "$(grep -c '^pull$' "$DOCKER_LOG")" -eq 1 ]]
-grep -q '\.avsm-update\.tmp\..*/docker-compose.yml .*docker-compose.analytics-false.yml pull' "$DOCKER_LOG.pull"
+grep -q '\.avsm-update\.tmp\..*/docker-compose.yml .*docker-compose.api-false.yml pull' "$DOCKER_LOG.pull"
 # The Postgres major-version guard reads the postgres service's image only.
 grep -q 'config --images postgres' "$DOCKER_LOG.config"
 # Files are installed by atomic rename, with the expected modes, and no
@@ -443,7 +443,7 @@ for scenario in deferred-start pull-failure stop-marker-failure; do
       refute grep -q 'lifecycle_metric=' "$DOCKER_LOG"
       refute grep -q '^up$' "$DOCKER_LOG"
       grep -q '^A=old-default$' "$scenario_install/.env"
-      [[ ! -e "$scenario_install/docker-compose.analytics-false.yml" ]]
+      [[ ! -e "$scenario_install/docker-compose.api-false.yml" ]]
       ;;
     stop-marker-failure)
       [[ "$scenario_status" -eq 1 ]]
@@ -472,30 +472,30 @@ grep -qx 'COMPOSE_PATH_SEPARATOR=:' "$FIRST_INSTALL/.env"
 grep -qx 'A=old-default' "$FIRST_INSTALL/.env"
 grep -qx 'CONFLICT=local-value' "$FIRST_INSTALL/.env"
 
-# Enabling the Analytics API validates its overlay, allows longer for first-time
+# Enabling the API server validates its overlay, allows longer for first-time
 # provisioning, removes orphans, and never prints the secrets.
-ANALYTICS_TOKEN_ONE='analytics-token-one-0123456789abcdefghijklmnop'
-ANALYTICS_TOKEN_TWO='analytics-token-two-0123456789abcdefghijklmnop'
-ANALYTICS_PASSWORD='Reader.Password_0123~xyz-'
+API_TOKEN_ONE='api-token-one-0123456789abcdefghijklmnop'
+API_TOKEN_TWO='api-token-two-0123456789abcdefghijklmnop'
+API_PASSWORD='Reader.Password_0123~xyz-'
 INGEST_TOKEN='ingest-token-0123456789abcdefghijklmnopqrstuv'
 DATABASE_PASSWORD='database_password_0123456789'
-analytics_settings() {
+api_settings() {
   local enabled="${1:-true}"
-  local tokens="${2-$ANALYTICS_TOKEN_ONE, $ANALYTICS_TOKEN_TWO}"
-  local password="${3-$ANALYTICS_PASSWORD}"
-  local image="${4:-ghcr.io/example/analytics-api:main}"
+  local tokens="${2-$API_TOKEN_ONE, $API_TOKEN_TWO}"
+  local password="${3-$API_PASSWORD}"
+  local image="${4:-ghcr.io/example/avsm-api:main}"
   printf '%s\n' \
     "BEARER_TOKEN=$INGEST_TOKEN" \
     "POSTGRES_PASSWORD=$DATABASE_PASSWORD" \
-    "ENABLE_ANALYTICS_API=$enabled" \
-    "ANALYTICS_API_TOKEN=$tokens" \
-    "ANALYTICS_DB_PASSWORD=$password" \
-    "ANALYTICS_API_IMAGE=$image"
+    "ENABLE_API=$enabled" \
+    "API_TOKENS=$tokens" \
+    "API_DB_PASSWORD=$password" \
+    "API_IMAGE=$image"
 }
 assert_no_secrets() {
   local text="$1"
   local secret
-  for secret in "$ANALYTICS_TOKEN_ONE" "$ANALYTICS_TOKEN_TWO" "$ANALYTICS_PASSWORD" "$INGEST_TOKEN" "$DATABASE_PASSWORD"; do
+  for secret in "$API_TOKEN_ONE" "$API_TOKEN_TWO" "$API_PASSWORD" "$INGEST_TOKEN" "$DATABASE_PASSWORD"; do
     if grep -qF -- "$secret" <<< "$text"; then
       printf 'A secret value was printed by update.sh\n' >&2
       exit 1
@@ -503,137 +503,200 @@ assert_no_secrets() {
   done
 }
 
-ANALYTICS_INSTALL="$TEST_ROOT/analytics-install"
-DOCKER_LOG="$TEST_ROOT/analytics-docker.log"
+API_INSTALL="$TEST_ROOT/api-install"
+DOCKER_LOG="$TEST_ROOT/api-docker.log"
 : > "$DOCKER_LOG"
-make_install "$ANALYTICS_INSTALL" 'ghcr.io/example/metrics-ingest:main' "$(analytics_settings)"
-analytics_output="$(PATH="$MOCK_BIN:$PATH" AVSM_REPOSITORY_URL='https://example.invalid/repository' \
-  bash "$ANALYTICS_INSTALL/update.sh" 2>&1)"
-grep -qx 'ENABLE_ANALYTICS_API=true' "$ANALYTICS_INSTALL/.env"
-grep -qxF "ANALYTICS_API_TOKEN=$ANALYTICS_TOKEN_ONE, $ANALYTICS_TOKEN_TWO" "$ANALYTICS_INSTALL/.env"
-grep -q 'docker-compose.database-expose-false.yml -f .*docker-compose.analytics-true.yml config --quiet' "$DOCKER_LOG.config"
-refute grep -q 'analytics-false' "$DOCKER_LOG.config"
-# Default ANALYTICS_PROVISION_TIMEOUT (15m) plus 3 minutes.
+make_install "$API_INSTALL" 'ghcr.io/example/metrics-ingest:main' "$(api_settings)"
+api_output="$(PATH="$MOCK_BIN:$PATH" AVSM_REPOSITORY_URL='https://example.invalid/repository' \
+  bash "$API_INSTALL/update.sh" 2>&1)"
+grep -qx 'ENABLE_API=true' "$API_INSTALL/.env"
+grep -qxF "API_TOKENS=$API_TOKEN_ONE, $API_TOKEN_TWO" "$API_INSTALL/.env"
+grep -q 'docker-compose.database-expose-false.yml -f .*docker-compose.api-true.yml config --quiet' "$DOCKER_LOG.config"
+refute grep -q 'api-false' "$DOCKER_LOG.config"
+# Default API_PROVISION_TIMEOUT (15m) plus 3 minutes.
 grep -q 'up -d --remove-orphans --wait --wait-timeout 1080' "$DOCKER_LOG"
-grep -q 'first-time database provisioning may take several minutes' <<< "$analytics_output"
+grep -q 'first-time database provisioning may take several minutes' <<< "$api_output"
 grep -q 'lifecycle_metric=Update stopped: completed' "$DOCKER_LOG"
-assert_no_secrets "$analytics_output"
+assert_no_secrets "$api_output"
 
 # A preview validates the enabled overlay without changes.
 : > "$DOCKER_LOG"
 rm -f -- "$DOCKER_LOG.config"
 check_output="$(PATH="$MOCK_BIN:$PATH" AVSM_REPOSITORY_URL='https://example.invalid/repository' \
-  bash "$ANALYTICS_INSTALL/update.sh" --check 2>&1)"
+  bash "$API_INSTALL/update.sh" --check 2>&1)"
 grep -q 'Check complete' <<< "$check_output"
-grep -q 'analytics-true.yml config --quiet' "$DOCKER_LOG.config"
+grep -q 'api-true.yml config --quiet' "$DOCKER_LOG.config"
 [[ ! -s "$DOCKER_LOG" ]]
 assert_no_secrets "$check_output"
 
-# Invalid flags and unsafe Analytics API settings stop before any backup or change.
-run_rejected_analytics() {
+# Invalid flags and unsafe API server settings stop before any backup or change.
+run_rejected_api() {
   local expected_message="$1"
   local settings="$2"
-  local rejected_install="$TEST_ROOT/rejected-analytics-install"
+  local rejected_install="$TEST_ROOT/rejected-api-install"
   local rejected_output
   rm -rf -- "$rejected_install"
   make_install "$rejected_install" 'ghcr.io/example/metrics-ingest:main' "$settings"
-  cp -- "$rejected_install/.env" "$TEST_ROOT/rejected-analytics.env"
+  cp -- "$rejected_install/.env" "$TEST_ROOT/rejected-api.env"
   : > "$DOCKER_LOG"
   if rejected_output="$(PATH="$MOCK_BIN:$PATH" AVSM_REPOSITORY_URL='https://example.invalid/repository' \
     bash "$rejected_install/update.sh" --backup-location server 2>&1)"; then
-    printf 'Invalid Analytics API settings accepted: %s\n' "$expected_message" >&2
+    printf 'Invalid API server settings accepted: %s\n' "$expected_message" >&2
     exit 1
   fi
   grep -qF -- "$expected_message" <<< "$rejected_output" || {
     printf 'Missing rejection message: %s\n%s\n' "$expected_message" "$rejected_output" >&2
     exit 1
   }
-  cmp -- "$TEST_ROOT/rejected-analytics.env" "$rejected_install/.env"
+  cmp -- "$TEST_ROOT/rejected-api.env" "$rejected_install/.env"
   [[ ! -e "$rejected_install/.avsm-backups" ]]
   [[ ! -s "$DOCKER_LOG" ]]
-  [[ ! -e "$rejected_install/docker-compose.analytics-true.yml" ]]
+  [[ ! -e "$rejected_install/docker-compose.api-true.yml" ]]
   assert_no_secrets "$rejected_output"
 }
-run_rejected_analytics 'ENABLE_ANALYTICS_API must be either true or false' "$(analytics_settings yes)"
-run_rejected_analytics 'ENABLE_ANALYTICS_API must be either true or false' "$(analytics_settings True)"
-run_rejected_analytics 'ANALYTICS_API_TOKEN must be changed from the .env.example value' \
-  "$(analytics_settings true "$ANALYTICS_TOKEN_ONE,change-me-long-random-analytics-token")"
-run_rejected_analytics 'ANALYTICS_API_TOKEN entry 2 must be 32 to 512 characters' \
-  "$(analytics_settings true "$ANALYTICS_TOKEN_ONE,short-token")"
-run_rejected_analytics 'ANALYTICS_API_TOKEN entry 1 must be 32 to 512 characters' \
-  "$(analytics_settings true "$(printf 'x%.0s' {1..513})")"
-run_rejected_analytics 'ANALYTICS_API_TOKEN entry 1 may only contain letters, digits' \
-  "$(analytics_settings true 'analytics token with spaces 0123456789abcdef')"
+run_rejected_api 'ENABLE_API must be either true or false' "$(api_settings yes)"
+run_rejected_api 'ENABLE_API must be either true or false' "$(api_settings True)"
+run_rejected_api 'API_TOKENS must be changed from the .env.example value' \
+  "$(api_settings true "$API_TOKEN_ONE,change-me-long-random-api-token")"
+run_rejected_api 'API_TOKENS entry 2 must be 32 to 512 characters' \
+  "$(api_settings true "$API_TOKEN_ONE,short-token")"
+run_rejected_api 'API_TOKENS entry 1 must be 32 to 512 characters' \
+  "$(api_settings true "$(printf 'x%.0s' {1..513})")"
+run_rejected_api 'API_TOKENS entry 1 may only contain letters, digits' \
+  "$(api_settings true 'api token with spaces 0123456789abcdef')"
 # Compose would interpolate $NAME in .env, so the API would get another token.
-run_rejected_analytics 'ANALYTICS_API_TOKEN entry 2 may only contain letters, digits' \
-  "$(analytics_settings true "$ANALYTICS_TOKEN_ONE,"'analytics-token-$HOME-0123456789abcdefghij')"
-run_rejected_analytics 'ANALYTICS_API_TOKEN entry 1 may only contain letters, digits' \
-  "$(analytics_settings true 'analytics-token-with#hash-0123456789abcdef')"
-run_rejected_analytics 'ANALYTICS_PROVISION_TIMEOUT must be whole hours, minutes, or seconds' \
-  "$(analytics_settings)"$'\n''ANALYTICS_PROVISION_TIMEOUT=1.5h'
-run_rejected_analytics 'ANALYTICS_PROVISION_TIMEOUT must be longer than zero' \
-  "$(analytics_settings)"$'\n''ANALYTICS_PROVISION_TIMEOUT=0m'
+run_rejected_api 'API_TOKENS entry 2 may only contain letters, digits' \
+  "$(api_settings true "$API_TOKEN_ONE,"'api-token-$HOME-0123456789abcdefghij')"
+run_rejected_api 'API_TOKENS entry 1 may only contain letters, digits' \
+  "$(api_settings true 'api-token-with#hash-0123456789abcdef')"
+run_rejected_api 'API_PROVISION_TIMEOUT must be whole hours, minutes, or seconds' \
+  "$(api_settings)"$'\n''API_PROVISION_TIMEOUT=1.5h'
+run_rejected_api 'API_PROVISION_TIMEOUT must be longer than zero' \
+  "$(api_settings)"$'\n''API_PROVISION_TIMEOUT=0m'
 
-run_rejected_analytics 'ANALYTICS_API_TOKEN entry 2 must not reuse BEARER_TOKEN' \
-  "$(analytics_settings true "$ANALYTICS_TOKEN_ONE,$INGEST_TOKEN")"
-run_rejected_analytics 'ANALYTICS_API_TOKEN is required' "$(analytics_settings true '')"
-run_rejected_analytics 'ANALYTICS_API_TOKEN entry 1 is empty' "$(analytics_settings true ' , ')"
-run_rejected_analytics 'ANALYTICS_API_TOKEN entry 2 is empty' "$(analytics_settings true "$ANALYTICS_TOKEN_ONE,")"
-run_rejected_analytics 'ANALYTICS_API_TOKEN may list at most 64 tokens' \
-  "$(analytics_settings true "$(printf "$ANALYTICS_TOKEN_ONE,%.0s" {1..64})$ANALYTICS_TOKEN_TWO")"
-run_rejected_analytics 'ANALYTICS_DB_PASSWORD is required' "$(analytics_settings true "$ANALYTICS_TOKEN_ONE" '')"
-run_rejected_analytics 'ANALYTICS_DB_PASSWORD must be changed from the .env.example value' \
-  "$(analytics_settings true "$ANALYTICS_TOKEN_ONE" 'change_me_url_safe_analytics_password')"
-run_rejected_analytics 'ANALYTICS_DB_PASSWORD must be 16 to 128 characters' \
-  "$(analytics_settings true "$ANALYTICS_TOKEN_ONE" 'Short_pw.123')"
-run_rejected_analytics 'ANALYTICS_DB_PASSWORD must be 16 to 128 characters' \
-  "$(analytics_settings true "$ANALYTICS_TOKEN_ONE" 'has@unsafe/characters#0123')"
-run_rejected_analytics 'ANALYTICS_DB_PASSWORD must be 16 to 128 characters' \
-  "$(analytics_settings true "$ANALYTICS_TOKEN_ONE" "$(printf 'p%.0s' {1..129})")"
-run_rejected_analytics 'ANALYTICS_DB_PASSWORD must not reuse POSTGRES_PASSWORD' \
-  "$(analytics_settings true "$ANALYTICS_TOKEN_ONE" "$DATABASE_PASSWORD")"
+run_rejected_api 'API_TOKENS entry 2 must not reuse BEARER_TOKEN' \
+  "$(api_settings true "$API_TOKEN_ONE,$INGEST_TOKEN")"
+run_rejected_api 'API_TOKENS is required' "$(api_settings true '')"
+run_rejected_api 'API_TOKENS entry 1 is empty' "$(api_settings true ' , ')"
+run_rejected_api 'API_TOKENS entry 2 is empty' "$(api_settings true "$API_TOKEN_ONE,")"
+run_rejected_api 'API_TOKENS may list at most 64 tokens' \
+  "$(api_settings true "$(printf "$API_TOKEN_ONE,%.0s" {1..64})$API_TOKEN_TWO")"
+run_rejected_api 'API_DB_PASSWORD is required' "$(api_settings true "$API_TOKEN_ONE" '')"
+run_rejected_api 'API_DB_PASSWORD must be changed from the .env.example value' \
+  "$(api_settings true "$API_TOKEN_ONE" 'change_me_url_safe_api_password')"
+run_rejected_api 'API_DB_PASSWORD must be 16 to 128 characters' \
+  "$(api_settings true "$API_TOKEN_ONE" 'Short_pw.123')"
+run_rejected_api 'API_DB_PASSWORD must be 16 to 128 characters' \
+  "$(api_settings true "$API_TOKEN_ONE" 'has@unsafe/characters#0123')"
+run_rejected_api 'API_DB_PASSWORD must be 16 to 128 characters' \
+  "$(api_settings true "$API_TOKEN_ONE" "$(printf 'p%.0s' {1..129})")"
+run_rejected_api 'API_DB_PASSWORD must not reuse POSTGRES_PASSWORD' \
+  "$(api_settings true "$API_TOKEN_ONE" "$DATABASE_PASSWORD")"
 
-# Disabled installs never need Analytics API secrets, even the example values.
+# Disabled installs never need API server secrets, even the example values.
 DISABLED_INSTALL="$TEST_ROOT/disabled-install"
 DOCKER_LOG="$TEST_ROOT/disabled-docker.log"
 : > "$DOCKER_LOG"
 make_install "$DISABLED_INSTALL" 'ghcr.io/example/metrics-ingest:main' \
-  "$(analytics_settings false 'change-me-long-random-analytics-token' 'change_me_url_safe_analytics_password' 'ghcr.io/example/analytics-api:sha-deadbeef')"
+  "$(api_settings false 'change-me-long-random-api-token' 'change_me_url_safe_api_password' 'ghcr.io/example/avsm-api:sha-deadbeef')"
 PATH="$MOCK_BIN:$PATH" AVSM_REPOSITORY_URL='https://example.invalid/repository' \
   bash "$DISABLED_INSTALL/update.sh" >/dev/null 2>&1
-grep -q 'analytics-false.yml config --quiet' "$DOCKER_LOG.config"
+grep -q 'api-false.yml config --quiet' "$DOCKER_LOG.config"
 grep -q 'up -d --remove-orphans --wait --wait-timeout 120' "$DOCKER_LOG"
 
-# A pinned Analytics API image stops before containers change, like the ingest image.
-PINNED_ANALYTICS_INSTALL="$TEST_ROOT/pinned-analytics-install"
-DOCKER_LOG="$TEST_ROOT/pinned-analytics-docker.log"
+# A pinned API server image stops before containers change, like the ingest image.
+PINNED_API_INSTALL="$TEST_ROOT/pinned-api-install"
+DOCKER_LOG="$TEST_ROOT/pinned-api-docker.log"
 : > "$DOCKER_LOG"
-make_install "$PINNED_ANALYTICS_INSTALL" 'ghcr.io/example/metrics-ingest:main' \
-  "$(analytics_settings true "$ANALYTICS_TOKEN_ONE" "$ANALYTICS_PASSWORD" 'ghcr.io/example/analytics-api@sha256:0123456789abcdef')"
+make_install "$PINNED_API_INSTALL" 'ghcr.io/example/metrics-ingest:main' \
+  "$(api_settings true "$API_TOKEN_ONE" "$API_PASSWORD" 'ghcr.io/example/avsm-api@sha256:0123456789abcdef')"
 set +e
-pinned_analytics_output="$(PATH="$MOCK_BIN:$PATH" AVSM_REPOSITORY_URL='https://example.invalid/repository' \
-  bash "$PINNED_ANALYTICS_INSTALL/update.sh" 2>&1)"
-pinned_analytics_status=$?
+pinned_api_output="$(PATH="$MOCK_BIN:$PATH" AVSM_REPOSITORY_URL='https://example.invalid/repository' \
+  bash "$PINNED_API_INSTALL/update.sh" 2>&1)"
+pinned_api_status=$?
 set -e
-[[ "$pinned_analytics_status" -eq 2 ]]
-grep -q 'ANALYTICS_API_IMAGE is pinned to an immutable digest or commit tag' <<< "$pinned_analytics_output"
-refute grep -q 'METRICS_INGEST_IMAGE is pinned' <<< "$pinned_analytics_output"
+[[ "$pinned_api_status" -eq 2 ]]
+grep -q 'API_IMAGE is pinned to an immutable digest or commit tag' <<< "$pinned_api_output"
+refute grep -q 'METRICS_INGEST_IMAGE is pinned' <<< "$pinned_api_output"
 refute grep -qE '^(pull|up)$' "$DOCKER_LOG"
-grep -qx 'ENABLE_ANALYTICS_API=true' "$PINNED_ANALYTICS_INSTALL/.env"
+grep -qx 'ENABLE_API=true' "$PINNED_API_INSTALL/.env"
 
 # A longer provisioning limit lengthens the wait for the stack to become healthy.
 TIMEOUT_INSTALL="$TEST_ROOT/timeout-install"
 DOCKER_LOG="$TEST_ROOT/timeout-docker.log"
 : > "$DOCKER_LOG"
 make_install "$TIMEOUT_INSTALL" 'ghcr.io/example/metrics-ingest:main' \
-  "$(analytics_settings)"$'\n''ANALYTICS_PROVISION_TIMEOUT=1h'
+  "$(api_settings)"$'\n''API_PROVISION_TIMEOUT=1h'
 PATH="$MOCK_BIN:$PATH" AVSM_REPOSITORY_URL='https://example.invalid/repository' \
   bash "$TIMEOUT_INSTALL/update.sh" >/dev/null 2>&1
 grep -q 'up -d --remove-orphans --wait --wait-timeout 3780' "$DOCKER_LOG"
-grep -qx 'ANALYTICS_PROVISION_TIMEOUT=1h' "$TIMEOUT_INSTALL/.env"
+grep -qx 'API_PROVISION_TIMEOUT=1h' "$TIMEOUT_INSTALL/.env"
 
-# The real template carries ANALYTICS_PROVISION_TIMEOUT so it is never "retired".
-grep -qx 'ANALYTICS_PROVISION_TIMEOUT=15m' <(tr -d '\r' < "$SOURCE_DIR/.env.example")
+# The real template carries API_PROVISION_TIMEOUT so it is never "retired".
+grep -qx 'API_PROVISION_TIMEOUT=15m' <(tr -d '\r' < "$SOURCE_DIR/.env.example")
+
+# Installs from before the Analytics API became the API server keep their values
+# under the new names. ANALYTICS_API_IMAGE names the retired image, so it is kept
+# for review instead of being renamed.
+RENAMED_INSTALL="$TEST_ROOT/renamed-install"
+DOCKER_LOG="$TEST_ROOT/renamed-docker.log"
+: > "$DOCKER_LOG"
+make_install "$RENAMED_INSTALL" 'ghcr.io/example/metrics-ingest:main' "$(printf '%s\n' \
+  "BEARER_TOKEN=$INGEST_TOKEN" \
+  "POSTGRES_PASSWORD=$DATABASE_PASSWORD" \
+  'ENABLE_ANALYTICS_API=true' \
+  "ANALYTICS_API_TOKEN=$API_TOKEN_ONE" \
+  "ANALYTICS_DB_PASSWORD=$API_PASSWORD" \
+  'ANALYTICS_API_IMAGE=ghcr.io/example/analytics-api:main')"
+OLD_COMPOSE_FILE='docker-compose.yml:docker-compose.database-expose-${EXPOSE_DATABASE}.yml:docker-compose.analytics-${ENABLE_ANALYTICS_API}.yml'
+sed -i "s/^COMPOSE_FILE=.*/COMPOSE_FILE=$OLD_COMPOSE_FILE/" "$RENAMED_INSTALL/.env"
+cat > "$RENAMED_INSTALL/.env.example" <<EOF
+A=old-default
+B=old-default
+CONFLICT=old-default
+RETIRED=old-default
+EXPOSE_DATABASE=false
+METRICS_INGEST_IMAGE=ghcr.io/example/metrics-ingest:main
+ENABLE_ANALYTICS_API=false
+ANALYTICS_API_TOKEN=change-me-long-random-analytics-token
+ANALYTICS_DB_PASSWORD=change_me_url_safe_analytics_password
+ANALYTICS_API_IMAGE=ghcr.io/example/analytics-api:main
+
+#### Do not modify below this line ####
+COMPOSE_PATH_SEPARATOR=:
+COMPOSE_FILE=$OLD_COMPOSE_FILE
+EOF
+renamed_output="$(PATH="$MOCK_BIN:$PATH" AVSM_REPOSITORY_URL='https://example.invalid/repository' \
+  bash "$RENAMED_INSTALL/update.sh" 2>&1)"
+grep -q 'Settings renamed (values kept) (3)' <<< "$renamed_output"
+grep -qx '  - ENABLE_ANALYTICS_API -> ENABLE_API' <<< "$renamed_output"
+grep -qx '  - ANALYTICS_API_TOKEN -> API_TOKENS' <<< "$renamed_output"
+grep -qx '  - ANALYTICS_DB_PASSWORD -> API_DB_PASSWORD' <<< "$renamed_output"
+refute grep -q 'changed locally' <<< "$renamed_output"
+grep -qx 'ENABLE_API=true' "$RENAMED_INSTALL/.env"
+grep -qxF "API_TOKENS=$API_TOKEN_ONE" "$RENAMED_INSTALL/.env"
+grep -qxF "API_DB_PASSWORD=$API_PASSWORD" "$RENAMED_INSTALL/.env"
+grep -qx 'API_IMAGE=ghcr.io/example/avsm-api:main' "$RENAMED_INSTALL/.env"
+grep -qx 'ANALYTICS_API_IMAGE=ghcr.io/example/analytics-api:main' "$RENAMED_INSTALL/.env"
+refute grep -qE '^(ENABLE_ANALYTICS_API|ANALYTICS_API_TOKEN|ANALYTICS_DB_PASSWORD)=' "$RENAMED_INSTALL/.env"
+grep -qxF "COMPOSE_FILE=$NEW_COMPOSE_FILE" "$RENAMED_INSTALL/.env"
+grep -q 'api-true.yml config --quiet' "$DOCKER_LOG.config"
+grep -q 'up -d --remove-orphans --wait --wait-timeout 1080' "$DOCKER_LOG"
+assert_no_secrets "$renamed_output"
+
+# A setting already present under its new name is never overwritten by the old one.
+BOTH_NAMES_INSTALL="$TEST_ROOT/both-names-install"
+DOCKER_LOG="$TEST_ROOT/both-names-docker.log"
+: > "$DOCKER_LOG"
+make_install "$BOTH_NAMES_INSTALL" 'ghcr.io/example/metrics-ingest:main' "$(printf '%s\n' \
+  'ENABLE_ANALYTICS_API=true' \
+  'ENABLE_API=false')"
+both_names_output="$(PATH="$MOCK_BIN:$PATH" AVSM_REPOSITORY_URL='https://example.invalid/repository' \
+  bash "$BOTH_NAMES_INSTALL/update.sh" 2>&1)"
+refute grep -q 'Settings renamed' <<< "$both_names_output"
+grep -qx 'ENABLE_API=false' "$BOTH_NAMES_INSTALL/.env"
+grep -qx 'ENABLE_ANALYTICS_API=true' "$BOTH_NAMES_INSTALL/.env"
+grep -q 'api-false.yml config --quiet' "$DOCKER_LOG.config"
 
 # Docker Compose older than 2.20 is refused before any backup or change.
 for old_version in 2.19.1 v2.17.3 1.29.2; do
@@ -680,19 +743,19 @@ grep -q 'removes the containers of their services' <<< "$edited_output"
 refute grep -q 'changed locally' <<< "$normal_output"
 
 # With a pinned image the update stops before containers change, so a running
-# Analytics API is not restarted and the operator is told access was not revoked.
+# API server is not restarted and the operator is told access was not revoked.
 PINNED_RUNNING_INSTALL="$TEST_ROOT/pinned-running-install"
 DOCKER_LOG="$TEST_ROOT/pinned-running-docker.log"
 : > "$DOCKER_LOG"
-make_install "$PINNED_RUNNING_INSTALL" 'ghcr.io/example/metrics-ingest:sha-deadbeef' "$(analytics_settings false)"
+make_install "$PINNED_RUNNING_INSTALL" 'ghcr.io/example/metrics-ingest:sha-deadbeef' "$(api_settings false)"
 set +e
 pinned_running_output="$(PATH="$MOCK_BIN:$PATH" AVSM_REPOSITORY_URL='https://example.invalid/repository' \
-  RUNNING_SERVICES='postgres metrics-ingest analytics-api' bash "$PINNED_RUNNING_INSTALL/update.sh" 2>&1)"
+  RUNNING_SERVICES='postgres metrics-ingest avsm-api' bash "$PINNED_RUNNING_INSTALL/update.sh" 2>&1)"
 pinned_running_status=$?
 set -e
 [[ "$pinned_running_status" -eq 2 ]]
 grep -q 'no access was revoked' <<< "$pinned_running_output"
-grep -q 'docker compose stop analytics-api' <<< "$pinned_running_output"
+grep -q 'docker compose stop avsm-api' <<< "$pinned_running_output"
 refute grep -q 'no access was revoked' <<< "$pinned_output"
 assert_no_secrets "$pinned_running_output"
 

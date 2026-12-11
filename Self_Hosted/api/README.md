@@ -1,14 +1,14 @@
-# AV-System-Metrics: Analytics API (optional)
+# AV-System-Metrics: API server (optional)
 
-The Analytics API is an **optional, read-only** web service that lets the
+The API server is an **optional, read-only** web service that lets the
 [Metrics Visualizer](../../visualizer_app/) and your own reporting tools read
 the room and device usage events stored by the self-hosted ingest service.
 
 - It is **off by default**. Turning it on or off never affects data collection.
 - It **only reads**. It cannot add, change, or delete data, and it never exposes
   the IP addresses of your control processors.
-- It is a separate program (`analytics-api`) in its own container image
-  (`ghcr.io/mefranklin6/av-system-metrics/analytics-api`) with its own token
+- It is a separate program (`avsm-api`) in its own container image
+  (`ghcr.io/mefranklin6/av-system-metrics/avsm-api`) with its own token
   and its own database account.
 
 The machine-readable API description is [`openapi.yaml`](openapi.yaml)
@@ -16,7 +16,7 @@ The machine-readable API description is [`openapi.yaml`](openapi.yaml)
 load it into Swagger UI, Postman, Insomnia, or a client code generator.
 
 ```text
-Visualizer / your app ──HTTPS──> reverse proxy ──> analytics-api ──(metrics_reader, read-only)──> PostgreSQL
+Visualizer / your app ──HTTPS──> reverse proxy ──> avsm-api ──(metrics_reader, read-only)──> PostgreSQL
 Control processors ──HTTP──> metrics-ingest ──(metrics_user)──────────────────────────────────────┘
 ```
 
@@ -43,17 +43,17 @@ cannot change or destroy your data. Each layer works on its own:
 
 | Layer | What it does |
 | --- | --- |
-| Disabled by default | `ENABLE_ANALYTICS_API=false` in `.env`. Nothing listens and the database login stays disabled until you opt in. |
-| Separate API token | `ANALYTICS_API_TOKEN` is different from the ingest `BEARER_TOKEN`, so a control processor token cannot read data and an analytics token cannot write data (the updater refuses an analytics token equal to `BEARER_TOKEN`). Tokens are 32 to 512 characters from `A-Z a-z 0-9 . _ ~ + / = -`, compared in constant time as SHA-256 digests, and never logged. Up to 64 comma-separated tokens are allowed for rotation or per-person access. |
-| Separate database role | The API connects as `metrics_reader`, never as the database owner. The one-shot `analytics-db-provision` container creates it with `NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`, a connection limit of 10, and no role memberships. Its password (`ANALYTICS_DB_PASSWORD`) is set by PostgreSQL's own `format('%L')` quoting, with statement logging disabled for that transaction. |
+| Disabled by default | `ENABLE_API=false` in `.env`. Nothing listens and the database login stays disabled until you opt in. |
+| Separate API token | `API_TOKENS` is different from the ingest `BEARER_TOKEN`, so a control processor token cannot read data and an API token cannot write data (the updater refuses an API token equal to `BEARER_TOKEN`). Tokens are 32 to 512 characters from `A-Z a-z 0-9 . _ ~ + / = -`, compared in constant time as SHA-256 digests, and never logged. Up to 64 comma-separated tokens are allowed for rotation or per-person access. |
+| Separate database role | The API connects as `metrics_reader`, never as the database owner. The one-shot `api-db-provision` container creates it with `NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`, a connection limit of 10, and no role memberships. Its password (`API_DB_PASSWORD`) is set by PostgreSQL's own `format('%L')` quoting, with statement logging disabled for that transaction. |
 | Column-level grants | `metrics_reader` may `SELECT` only `id, clientname, event_timestamp, metric, action, event_id, received_at` from `metric_events`, plus `heartbeat_purge_status`. It cannot read `source_ip` or `sort_key`, and holds no `INSERT`, `UPDATE`, `DELETE`, or `TRUNCATE` privilege. It cannot create tables or schemas, temporary tables, or large objects: provisioning revokes PostgreSQL's default `TEMPORARY` database privilege and `EXECUTE` on `lo_create`, `lo_creat`, `lo_from_bytea`, and `lo_put` from `PUBLIC` (only the database owner, a superuser, keeps them). |
 | Read-only by default | The role's sessions default to `default_transaction_read_only = on` with `statement_timeout = 30s`, `idle_in_transaction_session_timeout = 60s`, and `lock_timeout = 5s`. These are defaults a session could change, so the grants above are what actually prevent writes. Every API query also runs in an explicit `READ ONLY` transaction, fully parameterized, with a 20-second request deadline and at most 5 database connections. |
 | Startup self-check | Before listening, the API checks its own database session. It **refuses to start** if the session is not read-only by default, if the role is a superuser or can create roles/databases, bypass row-level security, replicate, or `SET ROLE` to another role, if it holds any table- or column-level `INSERT` or `UPDATE` privilege or `DELETE`/`TRUNCATE` on the tables it reads, if it can create objects in `public`, schemas or temporary tables in the database, or large objects, or if it can read `source_ip` or `sort_key`. There is no override. |
-| Network allow-list | `ANALYTICS_ALLOWED_NET` limits which client IP addresses may use the API (CIDR list). `X-Forwarded-For` is ignored on purpose, so behind a reverse proxy the API sees the proxy (see [Publish it safely](#enable-the-api)). |
+| Network allow-list | `API_ALLOWED_NET` limits which client IP addresses may use the API (CIDR list). `X-Forwarded-For` is ignored on purpose, so behind a reverse proxy the API sees the proxy (see [Publish it safely](#enable-the-api)). |
 | Rate limiting | Requests with a valid token: about 10 per second (bursts of 40) and at most 3 at a time, per token and client address. Requests without a valid token: about 10 per second per client address, and ten failed sign-ins within 5 minutes block further failing attempts from that address for 15 minutes. A valid token is never blocked by that lockout, so wrong tokens sent through a shared reverse proxy cannot lock out everyone else. |
-| Browser hardening | No CORS by default; only exact origins listed in `ANALYTICS_CORS_ORIGINS` are allowed (never `*`). Every response the API writes carries `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, and `X-Frame-Options: DENY`. Only `GET`, `HEAD`, and `OPTIONS` are accepted. |
-| Encryption in transit | With the bundled Compose files the API serves plain HTTP; publish it through a TLS reverse proxy. (`ANALYTICS_TLS_CERT_FILE` and `ANALYTICS_TLS_KEY_FILE` apply only when you run the binary or image yourself; the Compose files do not pass them or mount certificates.) Use plain HTTP only on a trusted network: the token travels in every request. |
-| Disabling revokes access | Setting `ENABLE_ANALYTICS_API=false` and restarting runs `analytics-db-disable`, which sets `metrics_reader` to `NOLOGIN` and ends its open sessions. |
+| Browser hardening | No CORS by default; only exact origins listed in `API_CORS_ORIGINS` are allowed (never `*`). Every response the API writes carries `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, and `X-Frame-Options: DENY`. Only `GET`, `HEAD`, and `OPTIONS` are accepted. |
+| Encryption in transit | With the bundled Compose files the API serves plain HTTP; publish it through a TLS reverse proxy. (`TLS_CERT_FILE` and `TLS_KEY_FILE` apply only when you run the binary or image yourself; the Compose files do not pass them or mount certificates.) Use plain HTTP only on a trusted network: the token travels in every request. |
+| Disabling revokes access | Setting `ENABLE_API=false` and restarting runs `api-db-disable`, which sets `metrics_reader` to `NOLOGIN` and ends its open sessions. |
 | No secrets in output | Error responses never repeat request values or database errors. Logs never contain tokens or passwords. |
 
 Requests are checked in this order:
@@ -78,8 +78,8 @@ already running.
 1. **Create two long random secrets** on the server.
 
    ```bash
-   openssl rand -hex 32   # use as ANALYTICS_API_TOKEN (64 characters)
-   openssl rand -hex 24   # use as ANALYTICS_DB_PASSWORD (48 characters)
+   openssl rand -hex 32   # use as API_TOKENS (64 characters)
+   openssl rand -hex 24   # use as API_DB_PASSWORD (48 characters)
    ```
 
    On Windows (PowerShell 7+):
@@ -89,9 +89,9 @@ already running.
    [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(24)).ToLower()
    ```
 
-   `ANALYTICS_DB_PASSWORD` must be 16 to 128 characters of letters, digits,
+   `API_DB_PASSWORD` must be 16 to 128 characters of letters, digits,
    `.`, `_`, `~`, or `-` (it is placed inside a database URL) and must differ
-   from `POSTGRES_PASSWORD`. Each `ANALYTICS_API_TOKEN` must be 32 to 512
+   from `POSTGRES_PASSWORD`. Each `API_TOKENS` must be 32 to 512
    characters of letters, digits, `.`, `_`, `~`, `+`, `/`, `=`, or `-`, and
    must differ from `BEARER_TOKEN`. Other characters, such as `$`, quotes, or
    `#`, are refused because Docker Compose would change them when it reads
@@ -100,13 +100,13 @@ already running.
 2. **Edit `.env`** in your install directory:
 
    ```dotenv
-   ENABLE_ANALYTICS_API=true
-   ANALYTICS_API_TOKEN=<first secret>
-   ANALYTICS_DB_PASSWORD=<second secret>
-   ANALYTICS_HOST=127.0.0.1      # keep for a reverse proxy on the same host
-   ANALYTICS_PORT=8081
-   ANALYTICS_ALLOWED_NET=        # e.g. 10.50.0.0/16 (see below)
-   ANALYTICS_CORS_ORIGINS=       # e.g. https://viz.example.edu for the web Visualizer
+   ENABLE_API=true
+   API_TOKENS=<first secret>
+   API_DB_PASSWORD=<second secret>
+   API_HOST=127.0.0.1      # keep for a reverse proxy on the same host
+   API_PORT=8081
+   API_ALLOWED_NET=        # e.g. 10.50.0.0/16 (see below)
+   API_CORS_ORIGINS=       # e.g. https://viz.example.edu for the web Visualizer
    ```
 
    Put each value on its own line: Compose does not strip comments after a
@@ -116,7 +116,7 @@ already running.
    **Using the web build of the Metrics Visualizer?** A browser only lets the
    app read the API when the app's exact origin (scheme, host, and port, such
    as `https://viz.example.edu` or `http://localhost:8080`) is listed in
-   `ANALYTICS_CORS_ORIGINS`. Without it the web app reports a network error.
+   `API_CORS_ORIGINS`. Without it the web app reports a network error.
    The Windows and macOS desktop builds do not need it.
 
 3. **Apply the change.** Always include `--remove-orphans` so switching the
@@ -127,32 +127,32 @@ already running.
    ```
 
    Compose first waits for the ingest service to be healthy (it creates the
-   tables), then runs the one-shot `analytics-db-provision` container, then
-   starts `analytics-api`. On a large database the first provisioning run can
+   tables), then runs the one-shot `api-db-provision` container, then
+   starts `avsm-api`. On a large database the first provisioning run can
    take several minutes while it builds two indexes without blocking ingestion.
-   `ANALYTICS_PROVISION_TIMEOUT` (default `15m`) bounds it; the updater waits
+   `API_PROVISION_TIMEOUT` (default `15m`) bounds it; the updater waits
    that long plus three minutes.
 
 4. **Check it.**
 
    ```bash
-   docker compose ps analytics-api
-   docker compose logs analytics-db-provision analytics-api
+   docker compose ps avsm-api
+   docker compose logs api-db-provision avsm-api
    curl -fsS http://127.0.0.1:8081/health
    ```
 
-   The provisioning log ends with `analytics provisioning complete`, and the API
+   The provisioning log ends with `api provisioning complete`, and the API
    log shows `passed the read-only self-check`.
 
 5. **Publish it safely.** Put the API behind your TLS reverse proxy (nginx,
    Caddy, IIS ARR, a campus load balancer) and point the proxy at
    `127.0.0.1:8081`. This is the only supported way to add TLS with the
    bundled Compose files. If you must expose the port directly, set
-   `ANALYTICS_HOST=0.0.0.0` only on a trusted network and restrict it with
-   `ANALYTICS_ALLOWED_NET` and your firewall.
+   `API_HOST=0.0.0.0` only on a trusted network and restrict it with
+   `API_ALLOWED_NET` and your firewall.
 
    Firewall rule to add: **trusted admin / reporting workstations (or your
-   reverse proxy) to the analytics port only.** Control processors never need
+   reverse proxy) to the API port only.** Control processors never need
    access to it.
 
    Let the proxy pass query strings of at least 8 KiB. Apps that filter by
@@ -165,22 +165,22 @@ already running.
    See [Reverse proxy examples](#reverse-proxy-examples) for nginx, Caddy,
    and IIS configurations.
 
-> `ANALYTICS_ALLOWED_NET` matches the address the API sees, and
+> `API_ALLOWED_NET` matches the address the API sees, and
 > `X-Forwarded-For` is ignored. Behind a reverse proxy every request comes from
 > the proxy, so do the per-user address filtering, rate limiting, and failed
 > sign-in limiting at the proxy too.
 >
 > - A proxy on **another host** appears with its own address: list it, for
->   example `ANALYTICS_ALLOWED_NET=10.20.0.15/32`.
+>   example `API_ALLOWED_NET=10.20.0.15/32`.
 > - A proxy on **the same host** that connects to `127.0.0.1:8081` does not
 >   appear as `127.0.0.1`: Docker forwards the connection from the gateway of
 >   the API's network, an address such as `172.19.0.1`. Listing `127.0.0.1/32`
 >   blocks every request. List the gateway of each of the API's networks with
->   `docker inspect --format '{{range $name, $net := .NetworkSettings.Networks}}{{println $name $net.Gateway}}{{end}}' "$(docker compose ps -q analytics-api)"`
->   and use the gateway of the network whose name ends in `_analytics_net` (as `/32`), or read
+>   `docker inspect --format '{{range $name, $net := .NetworkSettings.Networks}}{{println $name $net.Gateway}}{{end}}' "$(docker compose ps -q avsm-api)"`
+>   and use the gateway of the network whose name ends in `_api_net` (as `/32`), or read
 >   it from the API log line `rejected request from address outside
->   ANALYTICS_ALLOWED_NET: <address>`. The gateway can change if the network is
->   recreated, so the firewall and `ANALYTICS_HOST=127.0.0.1` remain the main
+>   API_ALLOWED_NET: <address>`. The gateway can change if the network is
+>   recreated, so the firewall and `API_HOST=127.0.0.1` remain the main
 >   protection.
 >
 > Health probes (`/health`) are always allowed so Docker and load balancers can
@@ -190,7 +190,7 @@ already running.
 
 These are minimal starting points for a TLS reverse proxy **on the same
 host** as the Compose stack, forwarding to the API at `127.0.0.1:8081`
-(`ANALYTICS_HOST=127.0.0.1`, the default). Replace the host name and
+(`API_HOST=127.0.0.1`, the default). Replace the host name and
 certificate paths with your own. They are not exercised by this repository's
 tests, so check the result with the `curl` commands at the end.
 
@@ -207,14 +207,14 @@ Whatever proxy you use:
 - **Pass long query strings** (at least 8 KiB) and leave the `Authorization`
   header untouched.
 - **Do the per-user limits at the proxy.** The API sees every request coming
-  from the proxy (see the note on `ANALYTICS_ALLOWED_NET` above), so address
+  from the proxy (see the note on `API_ALLOWED_NET` above), so address
   filtering and request rate limiting by client belong at the proxy.
 - **Path prefix.** Serving the API under a path such as
   `https://avsm.example.edu/analytics/` works: strip the prefix at the proxy,
   and give apps the address with the prefix (the Metrics Visualizer accepts
   `https://avsm.example.edu/analytics`).
 - **Web Visualizer.** If the web build of the Metrics Visualizer calls the
-  API, list its origin in `ANALYTICS_CORS_ORIGINS`. The API answers CORS
+  API, list its origin in `API_CORS_ORIGINS`. The API answers CORS
   itself, so the proxy must pass `OPTIONS` requests and the `Origin` header
   through unchanged and must not add its own CORS headers.
 
@@ -290,8 +290,8 @@ Caddy redacts the `Authorization` header in its access logs unless the
 ### IIS (Application Request Routing)
 
 IIS normally runs on a separate Windows server. Then the hop from IIS to the
-API is plain HTTP: set `ANALYTICS_HOST=0.0.0.0` on the metrics server, set
-`ANALYTICS_ALLOWED_NET` to the IIS server's address (for example
+API is plain HTTP: set `API_HOST=0.0.0.0` on the metrics server, set
+`API_ALLOWED_NET` to the IIS server's address (for example
 `10.20.0.15/32`), allow only that address to port 8081 in the firewall, and
 keep both servers on a trusted network segment.
 
@@ -309,7 +309,7 @@ keep both servers on a trusted network segment.
      <system.webServer>
        <rewrite>
          <rules>
-           <rule name="AVSM Analytics API" stopProcessing="true">
+           <rule name="AVSM API" stopProcessing="true">
              <match url="(.*)" />
              <action type="Rewrite" url="http://10.20.0.20:8081/{R:1}" appendQueryString="true" />
            </rule>
@@ -344,42 +344,42 @@ The first prints `{"ok":true}` and the second the server
 information. A `401` or `403` on the second means the token is wrong; a
 `404.15` (IIS) or `414` means the proxy refuses long query strings; a network
 error from the web Visualizer usually means its origin is missing from
-`ANALYTICS_CORS_ORIGINS`.
+`API_CORS_ORIGINS`.
 
 ### Rotating the token
 
-`ANALYTICS_API_TOKEN` accepts a comma-separated list. Add the new token next to
+`API_TOKENS` accepts a comma-separated list. Add the new token next to
 the old one, run `docker compose up -d --remove-orphans`, move your apps to the
 new token, then remove the old one and apply again. You can also give each
 person or app its own token and remove it when they leave.
 
 ### Rotating the database password
 
-Change `ANALYTICS_DB_PASSWORD` and run `docker compose up -d --remove-orphans`.
+Change `API_DB_PASSWORD` and run `docker compose up -d --remove-orphans`.
 The provisioning container sets the new password before the API restarts.
 
 ## Disable the API
 
 ```dotenv
-ENABLE_ANALYTICS_API=false
+ENABLE_API=false
 ```
 
 ```bash
 docker compose up -d --remove-orphans
 ```
 
-The API container is removed, and the one-shot `analytics-db-disable`
+The API container is removed, and the one-shot `api-db-disable`
 container sets `metrics_reader` to `NOLOGIN` and ends its open database
 sessions. Data collection is unaffected. Turning the feature back on
 re-enables the login.
 
-- Do not disable the API while `analytics-db-provision` is still running
-  (`docker compose ps analytics-db-provision`). Stopping it in the middle of an
+- Do not disable the API while `api-db-provision` is still running
+  (`docker compose ps api-db-provision`). Stopping it in the middle of an
   index build leaves an invalid index behind until provisioning runs again.
 - If you apply the change with `update.sh` while `METRICS_INGEST_IMAGE` is
   pinned to an image digest (`@sha256:`) or a `sha-<commit>` tag, the updater
   installs the new `.env` but stops before restarting containers, so the API
-  keeps running with its old settings. Run `docker compose stop analytics-api`
+  keeps running with its old settings. Run `docker compose stop avsm-api`
   to revoke access at once, then `docker compose up -d --remove-orphans`.
 - The two supporting indexes stay in place (see
   [Database indexes and maintenance](#database-indexes-and-maintenance) to
@@ -388,45 +388,45 @@ re-enables the login.
 ## Configuration reference
 
 With the bundled Compose files you only edit `.env`. The overlay passes
-`ANALYTICS_API_TOKEN`, `ANALYTICS_ALLOWED_NET`, and `ANALYTICS_CORS_ORIGINS`
-from `.env`, builds `ANALYTICS_DATABASE_URL` from `ANALYTICS_DB_PASSWORD`, and
-sets `ADDR=:8081`. It does **not** pass `ANALYTICS_TLS_CERT_FILE` or
-`ANALYTICS_TLS_KEY_FILE` or mount certificates, so adding them to `.env` has no
+`API_TOKENS`, `API_ALLOWED_NET`, and `API_CORS_ORIGINS`
+from `.env`, builds `API_DATABASE_URL` from `API_DB_PASSWORD`, and
+sets `ADDR=:8081`. It does **not** pass `TLS_CERT_FILE` or
+`TLS_KEY_FILE` or mount certificates, so adding them to `.env` has no
 effect: use a TLS reverse proxy.
 
 **Compose settings in `.env`** (besides the ones passed to the API)
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `ENABLE_ANALYTICS_API` | `false` | `true` selects `docker-compose.analytics-true.yml`; `false` selects `docker-compose.analytics-false.yml`, which runs `analytics-db-disable`. |
-| `ANALYTICS_DB_PASSWORD` | none | Password of `metrics_reader`; required when enabled (rules in [Enable the API](#enable-the-api)). |
-| `ANALYTICS_HOST`, `ANALYTICS_PORT` | `127.0.0.1`, `8081` | Host address and port where Docker publishes the API. |
-| `ANALYTICS_PROVISION_TIMEOUT` | `15m` | Upper bound for the provisioning job (see below). |
-| `ANALYTICS_API_IMAGE`, `ANALYTICS_API_PULL_POLICY` | `ghcr.io/mefranklin6/av-system-metrics/analytics-api:main`, `always` | Image for both `analytics-db-provision` and `analytics-api`. |
-| `ANALYTICS_API_CPUS`, `ANALYTICS_API_MEMORY_LIMIT`, `ANALYTICS_API_PIDS_LIMIT` | `0.50`, `256m`, `100` | Resource limits for both containers. |
+| `ENABLE_API` | `false` | `true` selects `docker-compose.api-true.yml`; `false` selects `docker-compose.api-false.yml`, which runs `api-db-disable`. |
+| `API_DB_PASSWORD` | none | Password of `metrics_reader`; required when enabled (rules in [Enable the API](#enable-the-api)). |
+| `API_HOST`, `API_PORT` | `127.0.0.1`, `8081` | Host address and port where Docker publishes the API. |
+| `API_PROVISION_TIMEOUT` | `15m` | Upper bound for the provisioning job (see below). |
+| `API_IMAGE`, `API_PULL_POLICY` | `ghcr.io/mefranklin6/av-system-metrics/avsm-api:main`, `always` | Image for both `api-db-provision` and `avsm-api`. |
+| `API_CPUS`, `API_MEMORY_LIMIT`, `API_PIDS_LIMIT` | `0.50`, `256m`, `100` | Resource limits for both containers. |
 
 The full list below is for people who run the binary or image directly.
 
-**API server** (`analytics-api`)
+**API server** (`avsm-api`)
 
 | Variable | Required | Description |
 | --- | --- | --- |
-| `ANALYTICS_API_TOKEN` | yes | One token, or up to 64 separated by commas. Each 32 to 512 characters from `A-Z a-z 0-9 . _ ~ + / = -` (for example `openssl rand -hex 32`). |
-| `ANALYTICS_DATABASE_URL` | yes | PostgreSQL URL for `metrics_reader`, e.g. `postgres://metrics_reader:<pw>@postgres:5432/metrics?sslmode=disable&connect_timeout=5`. |
+| `API_TOKENS` | yes | One token, or up to 64 separated by commas. Each 32 to 512 characters from `A-Z a-z 0-9 . _ ~ + / = -` (for example `openssl rand -hex 32`). |
+| `API_DATABASE_URL` | yes | PostgreSQL URL for `metrics_reader`, e.g. `postgres://metrics_reader:<pw>@postgres:5432/metrics?sslmode=disable&connect_timeout=5`. |
 | `ADDR` | no | Listen address. Default `:8081`. |
-| `ANALYTICS_ALLOWED_NET` | no | Comma-separated CIDR allow-list (at most 256 entries), e.g. `10.20.0.0/16,192.0.2.10/32`. Empty allows any address that can reach the port. |
-| `ANALYTICS_CORS_ORIGINS` | no | Comma-separated exact origins (at most 32) allowed to call the API from a browser, e.g. `https://viz.example.edu`. Required for the web build of the Metrics Visualizer. Empty disables CORS. Wildcards and `null` are rejected. |
-| `ANALYTICS_TLS_CERT_FILE`, `ANALYTICS_TLS_KEY_FILE` | no | Direct runs only (not passed by the Compose files). PEM certificate and key readable by UID 65532. When both are set the API serves HTTPS only (TLS 1.2+) and sends `Strict-Transport-Security`. |
+| `API_ALLOWED_NET` | no | Comma-separated CIDR allow-list (at most 256 entries), e.g. `10.20.0.0/16,192.0.2.10/32`. Empty allows any address that can reach the port. |
+| `API_CORS_ORIGINS` | no | Comma-separated exact origins (at most 32) allowed to call the API from a browser, e.g. `https://viz.example.edu`. Required for the web build of the Metrics Visualizer. Empty disables CORS. Wildcards and `null` are rejected. |
+| `TLS_CERT_FILE`, `TLS_KEY_FILE` | no | Direct runs only (not passed by the Compose files). PEM certificate and key readable by UID 65532. When both are set the API serves HTTPS only (TLS 1.2+) and sends `Strict-Transport-Security`. |
 | `GOMEMLIMIT` | no | Go heap limit. When unset, the API sets it to 80% of the container's memory limit. |
-| `HEALTHCHECK_URL` | no | Override the URL used by `analytics-api healthcheck`. |
+| `HEALTHCHECK_URL` | no | Override the URL used by `avsm-api healthcheck`. |
 
-**Provisioning** (`analytics-api provision`)
+**Provisioning** (`avsm-api provision`)
 
 | Variable | Required | Description |
 | --- | --- | --- |
 | `PROVISION_DATABASE_URL` | yes | Admin (database owner) URL, e.g. `postgres://metrics_user:<POSTGRES_PASSWORD>@postgres:5432/metrics?sslmode=disable`. |
-| `ANALYTICS_DB_PASSWORD` | yes | Password to set for `metrics_reader` (rules above). |
-| `ANALYTICS_PROVISION_TIMEOUT` | no | Upper bound for the role changes and index builds. Default `15m`. In `.env`, use whole hours, minutes, or seconds (such as `15m` or `1h30m`); the updater waits this long plus three minutes. |
+| `API_DB_PASSWORD` | yes | Password to set for `metrics_reader` (rules above). |
+| `API_PROVISION_TIMEOUT` | no | Upper bound for the role changes and index builds. Default `15m`. In `.env`, use whole hours, minutes, or seconds (such as `15m` or `1h30m`); the updater waits this long plus three minutes. |
 
 Provisioning is idempotent: every run re-applies the role attributes, password,
 session defaults, and grants, removes any role memberships, and creates (or
@@ -444,14 +444,14 @@ All examples below read the token from an environment variable so it does not
 end up in your shell history:
 
 ```bash
-export AVSM_ANALYTICS_TOKEN='<token>'
-export AVSM_ANALYTICS_URL='http://127.0.0.1:8081'
+export AVSM_API_TOKEN='<token>'
+export AVSM_API_URL='http://127.0.0.1:8081'
 ```
 
 ```powershell
-$env:AVSM_ANALYTICS_TOKEN = Read-Host -Prompt 'Analytics API token' -MaskInput   # PowerShell 7
-$env:AVSM_ANALYTICS_URL   = 'https://analytics.example.edu'
-$headers = @{ Authorization = "Bearer $env:AVSM_ANALYTICS_TOKEN" }
+$env:AVSM_API_TOKEN = Read-Host -Prompt 'API token' -MaskInput   # PowerShell 7
+$env:AVSM_API_URL   = 'https://avsm.example.edu'
+$headers = @{ Authorization = "Bearer $env:AVSM_API_TOKEN" }
 ```
 
 On Windows PowerShell 5.1 use `Read-Host -AsSecureString` or paste the token,
@@ -499,11 +499,11 @@ session before calling an HTTPS address.
 ### `GET /health`
 
 ```bash
-curl -fsS "$AVSM_ANALYTICS_URL/health"
+curl -fsS "$AVSM_API_URL/health"
 ```
 
 ```powershell
-Invoke-RestMethod "$env:AVSM_ANALYTICS_URL/health"
+Invoke-RestMethod "$env:AVSM_API_URL/health"
 ```
 
 ### `GET /api/v1/info`
@@ -511,11 +511,11 @@ Invoke-RestMethod "$env:AVSM_ANALYTICS_URL/health"
 No query parameters.
 
 ```bash
-curl -fsS -H "Authorization: Bearer $AVSM_ANALYTICS_TOKEN" "$AVSM_ANALYTICS_URL/api/v1/info"
+curl -fsS -H "Authorization: Bearer $AVSM_API_TOKEN" "$AVSM_API_URL/api/v1/info"
 ```
 
 ```powershell
-Invoke-RestMethod "$env:AVSM_ANALYTICS_URL/api/v1/info" -Headers $headers
+Invoke-RestMethod "$env:AVSM_API_URL/api/v1/info" -Headers $headers
 ```
 
 ```json
@@ -538,14 +538,14 @@ ingest service's latest heartbeat cleanup (`running`, `succeeded`, or
 Parameters: `from`, `to`.
 
 ```bash
-curl -fsS -G -H "Authorization: Bearer $AVSM_ANALYTICS_TOKEN" "$AVSM_ANALYTICS_URL/api/v1/clients" \
+curl -fsS -G -H "Authorization: Bearer $AVSM_API_TOKEN" "$AVSM_API_URL/api/v1/clients" \
   --data-urlencode 'from=2026-10-01T00:00:00-07:00' --data-urlencode 'to=2026-11-01T00:00:00-07:00'
 ```
 
 ```powershell
 $from = [uri]::EscapeDataString('2026-10-01T00:00:00-07:00')
 $to   = [uri]::EscapeDataString('2026-11-01T00:00:00-07:00')
-(Invoke-RestMethod "$env:AVSM_ANALYTICS_URL/api/v1/clients?from=$from&to=$to" -Headers $headers).clients |
+(Invoke-RestMethod "$env:AVSM_API_URL/api/v1/clients?from=$from&to=$to" -Headers $headers).clients |
   Format-Table clientname, event_count, heartbeat_count, last_event, last_heartbeat
 ```
 
@@ -568,7 +568,7 @@ Parameters: `from`, `to`, `client` (repeatable), `metric` (repeatable, max 50),
 
 ```bash
 # Every input selection and power event in two rooms during September
-curl -fsS -G -H "Authorization: Bearer $AVSM_ANALYTICS_TOKEN" "$AVSM_ANALYTICS_URL/api/v1/events" \
+curl -fsS -G -H "Authorization: Bearer $AVSM_API_TOKEN" "$AVSM_API_URL/api/v1/events" \
   --data-urlencode 'from=2026-09-01T00:00:00Z' --data-urlencode 'to=2026-10-01T00:00:00Z' \
   -d client=BSS_245 -d client=HOLT_155 -d action=Started -d action=Stopped -d limit=5000
 ```
@@ -576,7 +576,7 @@ curl -fsS -G -H "Authorization: Bearer $AVSM_ANALYTICS_TOKEN" "$AVSM_ANALYTICS_U
 ```powershell
 $q = 'from={0}&to={1}&client=BSS_245&client=HOLT_155&action=Started&action=Stopped&limit=5000' -f `
   [uri]::EscapeDataString('2026-09-01T00:00:00Z'), [uri]::EscapeDataString('2026-10-01T00:00:00Z')
-$page = Invoke-RestMethod "$env:AVSM_ANALYTICS_URL/api/v1/events?$q" -Headers $headers
+$page = Invoke-RestMethod "$env:AVSM_API_URL/api/v1/events?$q" -Headers $headers
 $page.events | Select-Object -First 5
 $page.next_cursor
 ```
@@ -597,12 +597,12 @@ Events are ordered by `event_timestamp`, then `event_id`. See
 Parameters: `from`, `to`, `client` (repeatable), `include_heartbeats`.
 
 ```bash
-curl -fsS -G -H "Authorization: Bearer $AVSM_ANALYTICS_TOKEN" "$AVSM_ANALYTICS_URL/api/v1/summary" \
+curl -fsS -G -H "Authorization: Bearer $AVSM_API_TOKEN" "$AVSM_API_URL/api/v1/summary" \
   --data-urlencode 'from=2026-08-24T00:00:00Z' --data-urlencode 'to=2026-12-12T00:00:00Z'
 ```
 
 ```powershell
-$s = Invoke-RestMethod "$env:AVSM_ANALYTICS_URL/api/v1/summary" -Headers $headers
+$s = Invoke-RestMethod "$env:AVSM_API_URL/api/v1/summary" -Headers $headers
 # Most-selected video inputs campus-wide over the last 30 days
 $inputs = 'pc','hdmi','usb','VGA','wireless','doc_cam','dvd','blu_ray'
 $s.rows | Where-Object { $_.action -eq 'Started' -and $_.metric -in $inputs } |
@@ -628,12 +628,12 @@ Parameters: `from`, `to`, `client` (repeatable), `bucket` (`hour` default, or
 `day`). With `bucket=hour` the range may span at most 92 days.
 
 ```bash
-curl -fsS -G -H "Authorization: Bearer $AVSM_ANALYTICS_TOKEN" "$AVSM_ANALYTICS_URL/api/v1/heartbeats" \
+curl -fsS -G -H "Authorization: Bearer $AVSM_API_TOKEN" "$AVSM_API_URL/api/v1/heartbeats" \
   --data-urlencode 'from=2026-11-01T00:00:00Z' -d client=BSS_245 -d bucket=hour
 ```
 
 ```powershell
-$hb = Invoke-RestMethod "$env:AVSM_ANALYTICS_URL/api/v1/heartbeats?client=BSS_245&bucket=day" -Headers $headers
+$hb = Invoke-RestMethod "$env:AVSM_API_URL/api/v1/heartbeats?client=BSS_245&bucket=day" -Headers $headers
 $hb.series | ForEach-Object { [pscustomobject]@{ room = $_.clientname; days_online = $_.buckets.Count } }
 ```
 
@@ -681,7 +681,7 @@ cursor=''
 while :; do
   args=(-G --data-urlencode 'from=2026-09-01T00:00:00Z' --data-urlencode 'to=2026-10-01T00:00:00Z' -d limit=5000)
   [[ -n "$cursor" ]] && args+=(--data-urlencode "cursor=$cursor")
-  page="$(curl -fsS -H "Authorization: Bearer $AVSM_ANALYTICS_TOKEN" "${args[@]}" "$AVSM_ANALYTICS_URL/api/v1/events")"
+  page="$(curl -fsS -H "Authorization: Bearer $AVSM_API_TOKEN" "${args[@]}" "$AVSM_API_URL/api/v1/events")"
   jq -c '.events[]' <<<"$page" >> events.jsonl
   cursor="$(jq -r '.next_cursor // empty' <<<"$page")"
   [[ -n "$cursor" ]] || break
@@ -689,7 +689,7 @@ done
 ```
 
 ```powershell
-$base  = "$env:AVSM_ANALYTICS_URL/api/v1/events?limit=5000&from={0}&to={1}" -f `
+$base  = "$env:AVSM_API_URL/api/v1/events?limit=5000&from={0}&to={1}" -f `
   [uri]::EscapeDataString('2026-09-01T00:00:00Z'), [uri]::EscapeDataString('2026-10-01T00:00:00Z')
 $all = [System.Collections.Generic.List[object]]::new()
 $cursor = $null
@@ -717,23 +717,26 @@ read.)
 
 ## Errors
 
-Every error response has the same shape and never repeats your input:
+Every error response is an RFC 9457 problem document
+(`Content-Type: application/problem+json`) and never repeats your input. Read
+`code` to decide what to do; `detail` explains it for people:
 
 ```json
-{"error": {"code": "bad_request", "message": "Parameter 'from' must be earlier than 'to' (the range is [from, to))."}}
+{"type": "about:blank", "title": "Bad Request", "status": 400, "code": "bad_request",
+ "detail": "Parameter 'from' must be earlier than 'to' (the range is [from, to))."}
 ```
 
 | HTTP | `code` | Meaning and fix |
 | --- | --- | --- |
 | 400 | `bad_request` | A parameter is unknown, repeated, malformed, or out of range. The message names the parameter and the rule. |
-| 401 | `unauthorized` | `Authorization` header missing or malformed. Comes with `WWW-Authenticate: Bearer realm="avsm-analytics"`. |
-| 403 | `forbidden` | Token not valid, client address outside `ANALYTICS_ALLOWED_NET`, or browser origin not in `ANALYTICS_CORS_ORIGINS`. |
+| 401 | `unauthorized` | `Authorization` header missing or malformed. Comes with `WWW-Authenticate: Bearer realm="avsm-api"`. |
+| 403 | `forbidden` | Token not valid, client address outside `API_ALLOWED_NET`, or browser origin not in `API_CORS_ORIGINS`. |
 | 404 | `not_found` | No such endpoint. |
 | 405 | `method_not_allowed` | Only `GET`, `HEAD`, and `OPTIONS` exist. See the `Allow` header. |
 | 414 | none (not JSON) | URI Too Long, from a reverse proxy: the query string is longer than the proxy allows. Split the `client` list across several requests. |
 | 429 | `too_many_requests` | Rate limit, too many requests in progress at once, or failed-sign-in lockout. See [Rate limits and lockout](#rate-limits-and-lockout) for which is which and how to retry. |
 | 431 | none (not JSON) | Request Header Fields Too Large, from the API (request line plus headers over about 16 KiB) or a reverse proxy. Split the `client` list across several requests. |
-| 500 | `internal` | Unexpected server error. Details are only in the server log (`docker compose logs analytics-api`). |
+| 500 | `internal` | Unexpected server error. Details are only in the server log (`docker compose logs avsm-api`). |
 | 503 | `unavailable` | Database unreachable, or the query exceeded its time limit. Narrow the range, filter by room, or retry later. |
 
 `414` and `431` are produced by the HTTP server or a proxy before the request
@@ -773,7 +776,7 @@ Three different limits answer `429 too_many_requests`. Every `429` carries a
 ## Build your own app
 
 1. **Ask for a token.** Ask your server administrator to add a token for your
-   app to `ANALYTICS_API_TOKEN` (one per app or person makes it easy to revoke).
+   app to `API_TOKENS` (one per app or person makes it easy to revoke).
    Keep it out of source control and out of URLs.
 2. **Start with `/api/v1/info`** to learn the data coverage and the heartbeat
    retention, then `/api/v1/clients` to list rooms.
@@ -797,7 +800,7 @@ Three different limits answer `429 too_many_requests`. Every `429` carries a
    [OpenAPI Generator](https://openapi-generator.tech/) or your language's
    tooling at `/openapi.yaml`.
 8. **From a browser** (including the web build of the Metrics Visualizer), add
-   your app's exact origin to `ANALYTICS_CORS_ORIGINS`; otherwise the browser
+   your app's exact origin to `API_CORS_ORIGINS`; otherwise the browser
    blocks every response. Never put a token into a public web page: use a
    sign-in proxy or keep the app on trusted staff machines.
 
@@ -806,8 +809,8 @@ Minimal Python example (standard library only):
 ```python
 import json, os, time, urllib.error, urllib.parse, urllib.request
 
-BASE = os.environ["AVSM_ANALYTICS_URL"]
-HEADERS = {"Authorization": f"Bearer {os.environ['AVSM_ANALYTICS_TOKEN']}"}
+BASE = os.environ["AVSM_API_URL"]
+HEADERS = {"Authorization": f"Bearer {os.environ['AVSM_API_TOKEN']}"}
 
 def get(path, **params):
     query = urllib.parse.urlencode(params, doseq=True)
@@ -848,7 +851,7 @@ Provisioning adds two partial indexes, built with
 - `idx_metric_events_heartbeat_client_ts` on `(clientname, event_timestamp)`
   for heartbeat rows (online coverage).
 
-If a build is interrupted (for example by `ANALYTICS_PROVISION_TIMEOUT` or a
+If a build is interrupted (for example by `API_PROVISION_TIMEOUT` or a
 restart), PostgreSQL leaves an invalid index behind; the next provisioning run
 detects it, drops it concurrently, and rebuilds it. The indexes are ordinary
 indexes of `metric_events`, so `maintenance.sh` (`VACUUM FULL`) rebuilds and
@@ -867,25 +870,25 @@ Enabling the API again rebuilds them.
 ## Development and testing
 
 ```bash
-cd Self_Hosted/analytics_api
+cd Self_Hosted/api
 gofmt -l .        # must print nothing
 go vet ./...
 go test ./...     # unit tests, no database needed (CI also runs them with -race)
-go build -o analytics-api .
+go build -o avsm-api .
 ```
 
 Database-backed tests (`db_integration_test.go`) run when
-`ANALYTICS_TEST_DATABASE_URL` points at an **admin** connection to a disposable
+`API_TEST_DATABASE_URL` points at an **admin** connection to a disposable
 database. They apply `../schema.sql`, provision `metrics_reader`, and prove it
 cannot `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, create tables or temporary
 tables, create large objects, `SET ROLE`, or read `source_ip`/`sort_key`, then
 exercise every query and the pagination end to end.
 
-`analytics_integration_test.sh` runs everything in throwaway containers on an
+`api_integration_test.sh` runs everything in throwaway containers on an
 internal Docker network (CI runs it on every change):
 
 ```bash
-bash Self_Hosted/analytics_api/analytics_integration_test.sh
+bash Self_Hosted/api/api_integration_test.sh
 ```
 
 It builds the image, provisions twice, checks that the server refuses to start
