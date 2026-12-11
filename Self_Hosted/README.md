@@ -304,7 +304,7 @@ When `ENABLE_API=true`, Compose adds two services from `docker-compose.api-true.
 
    In the app they open **Data source > Connect to the Analytics API**, enter the address and token, and choose **Test connection**, then **Load data**. For the web build of the Visualizer, also list the site it is served from in `API_CORS_ORIGINS` (step 2). To revoke access later, see the [security notes](#api-server-security-notes). Users who should not have API access can still use a [CSV export](#exporting-a-csv-for-the-metrics-visualizer).
 
-The API server also keeps a live status of every room (online or offline, device connections, and attention items). `MONITOR_OFFLINE_MIN`, `MONITOR_FLAP_WINDOW`, `MONITOR_FLAP_MIN_CHANGES`, and `STATUS_LOOKBACK_DAYS` tune its rules; the defaults suit most sites. See [Live status](/Self_Hosted/api/README.md#live-status).
+The API server also keeps a live status of every room (online or offline, device connections, and attention items) and streams each change to apps as it happens. `MONITOR_OFFLINE_MIN`, `MONITOR_FLAP_WINDOW`, `MONITOR_FLAP_MIN_CHANGES`, and `STATUS_LOOKBACK_DAYS` tune its rules; the defaults suit most sites. See [Live status](/Self_Hosted/api/README.md#live-status).
 
 Optional resource and image settings are `API_IMAGE`, `API_PULL_POLICY`, `API_CPUS`, `API_MEMORY_LIMIT`, and `API_PIDS_LIMIT`. `API_PROVISION_TIMEOUT` (default `15m`, in whole hours, minutes, or seconds) bounds the provisioning job; the API starts only after provisioning finishes, and the updater waits that long plus three minutes. Raise it for a very large `metric_events` table.
 

@@ -53,8 +53,8 @@ API, still cannot change or destroy your data. Each layer works on its own:
 | Layer | What it does |
 | --- | --- |
 | Disabled by default | `ENABLE_API=false` in `.env`. Nothing listens and the database login stays disabled until you opt in. |
-| Named API tokens | Each app gets its own token from `avsm-api token create`, separate from the ingest `BEARER_TOKEN`: a control processor token cannot read data and an API token cannot write data. Tokens are random (`avsm_` plus 43 characters), shown once, and stored only as SHA-256 digests. Revoking one stops that app within 30 seconds and leaves the others working. Tokens are never logged. |
-| Dashboard accounts | People sign in with a username and password you create with `avsm-api user add`. Passwords are at least 12 characters and stored only as argon2id hashes. A session is a random cookie (`__Host-avsm_session`: `Secure`, `HttpOnly`, `SameSite=Strict`) stored only as a SHA-256 digest; it ends after `SESSION_IDLE_TIMEOUT` without use, `SESSION_MAX_AGE` after sign-in, at sign-out, or within 30 seconds of the user being disabled. Sign-in accepts only same-origin `POST` requests with a JSON body. |
+| Named API tokens | Each app gets its own token from `avsm-api token create`, separate from the ingest `BEARER_TOKEN`: a control processor token cannot read data and an API token cannot write data. Tokens are random (`avsm_` plus 43 characters), shown once, and stored only as SHA-256 digests. Revoking one stops that app within 30 seconds (its open live streams within a minute) and leaves the others working. Tokens are never logged. |
+| Dashboard accounts | People sign in with a username and password you create with `avsm-api user add`. Passwords are at least 12 characters and stored only as argon2id hashes. A session is a random cookie (`__Host-avsm_session`: `Secure`, `HttpOnly`, `SameSite=Strict`) stored only as a SHA-256 digest; it ends after `SESSION_IDLE_TIMEOUT` without use, `SESSION_MAX_AGE` after sign-in, at sign-out, or within 30 seconds of the user being disabled (open live streams within a minute). Sign-in accepts only same-origin `POST` requests with a JSON body. |
 | Separate database roles | The API reads events as `metrics_reader`, never as the database owner. Users, sessions, and token digests live in the `avsm_auth` schema, reached through the `avsm_auth` role, which cannot read events. The one-shot `api-db-provision` container creates both roles with `NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`, a connection limit of 10, and no role memberships. Their passwords (`API_DB_PASSWORD`, `API_AUTH_DB_PASSWORD`) are set by PostgreSQL's own `format('%L')` quoting, with statement logging disabled for that transaction. |
 | Column-level grants | `metrics_reader` may `SELECT` only `id, clientname, event_timestamp, metric, action, event_id, received_at` from `metric_events`, plus `heartbeat_purge_status` and `client_status` (each room's last-seen times and latest heartbeat status, without addresses). It cannot read `source_ip` or `sort_key`, and holds no `INSERT`, `UPDATE`, `DELETE`, or `TRUNCATE` privilege. It cannot create tables or schemas, temporary tables, or large objects: provisioning revokes PostgreSQL's default `TEMPORARY` database privilege and `EXECUTE` on `lo_create`, `lo_creat`, `lo_from_bytea`, and `lo_put` from `PUBLIC` (only the database owner, a superuser, keeps them). |
 | Read-only by default | The role's sessions default to `default_transaction_read_only = on` with `statement_timeout = 30s`, `idle_in_transaction_session_timeout = 60s`, and `lock_timeout = 5s`. These are defaults a session could change, so the grants above are what actually prevent writes. Every API query also runs in an explicit `READ ONLY` transaction, fully parameterized, with a 20-second request deadline and at most 5 database connections. |
@@ -368,6 +368,13 @@ Whatever proxy you use:
   `maxQueryString` to `8192` for the API's site.
 - **Pass the client address.** Set `X-Forwarded-For` at the proxy (the
   examples below do) and list the proxy in `TRUSTED_PROXY_NET`.
+- **Do not buffer or compress the live stream.** `/api/v1/stream` stays open
+  and sends small messages. A proxy that buffers or compresses
+  `text/event-stream` holds them back. nginx stops buffering by itself
+  because the API sends `X-Accel-Buffering: no`, and Caddy flushes event
+  streams immediately. For IIS, see step 2 below. The read timeout must be
+  longer than 15 seconds, the interval of the stream's keep-alive comments;
+  the examples below already are.
 - **Sign-in needs its own host name.** The session cookie is always for the
   whole host (`Path=/`), so serve sign-in on a host name of its own, such as
   `https://avsm.example.edu/`, with no path prefix. Apps that use only API
@@ -472,8 +479,10 @@ firewall. For the hop from IIS to the API, either:
 2. In IIS Manager, select the server, open **Application Request Routing
    Cache > Server Proxy Settings**, tick **Enable proxy** and **Preserve
    client IP in the following header** (`X-Forwarded-For`), and leave disk
-   caching off for the API. Then keep the original host name, which the
-   sign-in check compares with the browser's `Origin`:
+   caching off for the API. Set **Response buffer threshold (KB)** to `0`
+   so the live stream is passed through as it arrives. Then keep the
+   original host name, which the sign-in check compares with the browser's
+   `Origin`:
 
    ```bat
    %windir%\system32\inetsrv\appcmd.exe set config -section:system.webServer/proxy -preserveHostHeader:true /commit:apphost
@@ -506,7 +515,10 @@ firewall. For the hop from IIS to the API, either:
    For a prefix, create an application (for example `/analytics`) and put
    the same `web.config` in it; the rule then sees the path without the
    prefix.
-4. Optionally use **Dynamic IP Restrictions** and **IP Address and Domain
+4. Leave **dynamic compression** off for this site (or at least for
+   `text/event-stream`), because compressing the live stream holds its
+   messages back.
+5. Optionally use **Dynamic IP Restrictions** and **IP Address and Domain
    Restrictions** in IIS as well. Do not add `Authorization` or `Cookie` as a
    custom field in IIS logging.
 
@@ -686,7 +698,7 @@ session before calling an HTTPS address.
   8 KiB: split longer room lists across several requests and merge the results
   (see [Errors](#errors) for `414` and `431`).
 - Single-value parameters (`from`, `to`, `limit`, `cursor`, `bucket`,
-  `include_heartbeats`) may appear only once.
+  `include_heartbeats`, `last_event_id`) may appear only once.
 - Unknown query parameters are rejected, so typos are caught instead of being
   silently ignored.
 - Heartbeat rows (`action` = `Heartbeat`) are excluded unless
@@ -710,6 +722,7 @@ session before calling an HTTPS address.
 | `GET /api/v1/status/clients` | token | [Live status](#live-status) of every room |
 | `GET /api/v1/status/clients/{clientname}` | token | One room's devices, attention items, and recent events |
 | `GET /api/v1/status/attention` | token | Open attention items |
+| `GET /api/v1/stream` | token | [Live stream](#live-stream) of status changes (Server-Sent Events) |
 
 ### `GET /health`
 
@@ -941,6 +954,64 @@ A room's detail lists its devices, its open attention items, and its newest
 name; a room that has not reported within `STATUS_LOOKBACK_DAYS` returns
 `404`.
 
+### Live stream
+
+`GET /api/v1/stream` sends every change to live status as it happens, as
+[Server-Sent Events](https://html.spec.whatwg.org/multipage/server-sent-events.html).
+Each message has an `id`, an `event` type, and one line of JSON `data`:
+
+| `event` | Sent when |
+| --- | --- |
+| `event` | The server accepts a non-heartbeat event. |
+| `device` | A device's connection or power state changes. |
+| `client` | A room's presence, device counts, system power, or attention count changes. |
+| `attention` | An attention item opens, changes, or closes (`op`). |
+| `monitor` | Live status starts reconnecting to the database, or is live again. |
+| `reset` | The stream cannot continue where the app left off. |
+
+To follow live status without missing a change, an app performs the
+following:
+
+1. Loads a snapshot (`/api/v1/status/clients`, a room's detail, or
+   `/api/v1/status/attention`) and keeps its `stream_position`.
+2. Opens the stream with `last_event_id=<stream_position>`. The stream
+   starts with every change made after the snapshot.
+3. Applies each message. On `reset`, it loads the snapshot again and keeps
+   reading the same stream.
+4. After a dropped connection, reconnects with the last `id` it received.
+   A browser's `EventSource` does this by itself after 5 seconds.
+
+```bash
+curl -fsSN -H "Authorization: Bearer $AVSM_API_TOKEN" "$AVSM_API_URL/api/v1/stream?client=SCI-101"
+```
+
+```powershell
+# PowerShell 7. Invoke-RestMethod waits for the whole response, so read the stream with HttpClient.
+$http = [System.Net.Http.HttpClient]::new()
+$http.Timeout = [System.Threading.Timeout]::InfiniteTimeSpan
+$http.DefaultRequestHeaders.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $env:AVSM_API_TOKEN)
+$reader = [System.IO.StreamReader]::new($http.GetStreamAsync("$env:AVSM_API_URL/api/v1/stream").GetAwaiter().GetResult())
+while ($null -ne ($line = $reader.ReadLine())) {
+  if ($line.StartsWith('event: ')) { $type = $line.Substring(7) }
+  if ($line.StartsWith('data: ')) { "$type $($line.Substring(6))" }
+}
+```
+
+- Repeat `client=<name>` to receive only some rooms. `monitor` and `reset`
+  messages are always sent.
+- Individual heartbeats are not sent; a room's presence change is.
+- The server sends a `: keep-alive` comment every 15 seconds, so 30 seconds
+  without anything means the connection is gone.
+- The server keeps the newest 10,000 messages for resuming. An older
+  position, or one from before the API restarted, starts with a `reset`.
+- At most 5 streams may be open per token or user and client address, and
+  200 on the server. Streams do not count toward the 3 requests in progress.
+- A stream ends when the API stops, and within a minute of its token being
+  revoked, its user being disabled, or its session ending. Reconnecting then
+  gets the `401` or `403` that says why.
+- Behind a reverse proxy, the proxy must pass the stream through without
+  buffering it (see [Reverse proxy examples](#reverse-proxy-examples)).
+
 ## Pagination
 
 `/api/v1/events` returns at most `limit` events and a `next_cursor`. Repeat the
@@ -1018,7 +1089,7 @@ Every error response is an RFC 9457 problem document
 | 405 | `method_not_allowed` | `/api/` paths accept only `GET`, `HEAD`, and `OPTIONS`; each `/auth/` path accepts the method in [Users and API tokens](#users-and-api-tokens). See the `Allow` header. |
 | 503 | `unavailable` | Also: the sign-in database is unreachable, or live status is still starting (`Retry-After: 5`). |
 | 414 | none (not JSON) | URI Too Long, from a reverse proxy: the query string is longer than the proxy allows. Split the `client` list across several requests. |
-| 429 | `too_many_requests` | Rate limit, too many requests in progress at once, or failed-sign-in lockout. See [Rate limits and lockout](#rate-limits-and-lockout) for which is which and how to retry. |
+| 429 | `too_many_requests` | Rate limit, too many requests in progress at once, too many live streams, or failed-sign-in lockout. See [Rate limits and lockout](#rate-limits-and-lockout) for which is which and how to retry. |
 | 431 | none (not JSON) | Request Header Fields Too Large, from the API (request line plus headers over about 16 KiB) or a reverse proxy. Split the `client` list across several requests. |
 | 500 | `internal` | Unexpected server error. Details are only in the server log (`docker compose logs avsm-api`). |
 | 503 | `unavailable` | Database unreachable, or the query exceeded its time limit. Narrow the range, filter by room, or retry later. |
@@ -1035,13 +1106,14 @@ about 6 KiB of encoded query and 200 room names per request, and on a `414` or
 
 ## Rate limits and lockout
 
-Four different limits answer `429 too_many_requests`. Every `429` carries a
+Five different limits answer `429 too_many_requests`. Every `429` carries a
 `Retry-After` header in whole seconds.
 
 | Limit | Applies to | `Retry-After` | What to do |
 | --- | --- | --- | --- |
 | Rate limit | Requests with a valid token or session: about 10 per second with bursts up to 40, per token or user and client address. Requests without valid credentials (missing, malformed, or wrong), `/auth/` requests, `/health`, `/openapi.yaml`, and CORS preflights: a separate budget of the same size per client address. | Usually `1` | Wait, then retry the same request. |
-| Requests in progress | At most 3 requests at once per token or user and client address. | Always `1` | Wait, then retry. Better: send one request at a time. |
+| Requests in progress | At most 3 requests at once per token or user and client address. Open live streams do not count. | Always `1` | Wait, then retry. Better: send one request at a time. |
+| Live streams | At most 5 open `/api/v1/stream` connections per token or user and client address, and 200 on the server. | Always `5` | Close streams you no longer need. One stream per app (or browser tab) is enough: filter it with `client` instead of opening one per room. |
 | Failed-sign-in lockout | 10 failed sign-ins (`401` or `403` for the token) within 5 minutes, counting wrong usernames and passwords, block further **failing** requests from that address for 15 minutes; the block is logged once. Requests with a valid token or session are never blocked by it. | Up to `900` | Stop. This `429` means the token you send is missing or wrong; fix it before trying again. |
 | Username lockout | 5 failed sign-ins for one username within 15 minutes block sign-in with that username from every address for 15 minutes, even with the right password; the block is logged once. Sessions that are already open keep working. | Up to `900` | Wait until the time in `Retry-After` has passed, then sign in once with the right password. Restarting the API also ends it. |
 
@@ -1073,7 +1145,10 @@ Four different limits answer `429 too_many_requests`. Every `429` carries a
    `Stopped`: an input stays on screen until another input starts, the system
    powers off, or the processor reboots (`Initialize`).
 5. **Use `/api/v1/heartbeats` for availability** (rooms offline, online %).
-6. **Respect limits.** Page with `limit=5000`, send one request at a time,
+6. **Use the live status endpoints and the stream for what is happening
+   now.** Load a snapshot, then follow `/api/v1/stream` from its
+   `stream_position` (see [Live stream](#live-stream)).
+7. **Respect limits.** Page with `limit=5000`, send one request at a time,
    split long ranges (at most 400 days, or 92 days for hourly heartbeats),
    split long room lists (at most 200 names and well under 8 KiB of encoded
    query per request), follow the retry rules in
@@ -1081,10 +1156,10 @@ Four different limits answer `429 too_many_requests`. Every `429` carries a
    `true` split the request by rooms or time and fetch again. Cache older
    results you have already fetched, but re-fetch the last 48 hours or more
    (see [Pagination](#pagination)) because devices upload buffered events late.
-7. **Generate a client** if you like: point
+8. **Generate a client** if you like: point
    [OpenAPI Generator](https://openapi-generator.tech/) or your language's
    tooling at `/openapi.yaml`.
-8. **From a browser** (including the web build of the Metrics Visualizer), add
+9. **From a browser** (including the web build of the Metrics Visualizer), add
    your app's exact origin to `API_CORS_ORIGINS`; otherwise the browser
    blocks every response. Never put a token into a public web page: use a
    sign-in proxy or keep the app on trusted staff machines.
@@ -1209,7 +1284,7 @@ endpoints), `authstore.go` (sign-in SQL and its self-check), `credentials.go`
 `token` commands), `handlers.go` (endpoints and parameter validation),
 `monitor.go` (live status rules), `monitor_text.go` (attention summaries),
 `monitor_pg.go` (live status queries and change listener),
-`status_handlers.go` (live status endpoints),
+`status_handlers.go` (live status endpoints), `stream.go` (live stream),
 `store.go` (read-only SQL and the startup self-check), `provision.go` (roles,
 grants, indexes), `tlsconf.go`, `ratelimit.go`, `cursor.go`, and
 `openapi.yaml` (embedded into the binary).

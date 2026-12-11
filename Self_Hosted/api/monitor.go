@@ -439,7 +439,22 @@ const (
 	changeDevice    = "device"
 	changeAttention = "attention"
 	changeReset     = "reset"
+	changeMonitor   = "monitor"
 )
+
+// Reasons in a reset message.
+const (
+	// resetReloaded: the server loaded the state again from the database.
+	resetReloaded = "reloaded"
+	// resetResumeUnavailable: the stream cannot resume from the requested
+	// position (too old, or from before a server restart).
+	resetResumeUnavailable = "resume_unavailable"
+)
+
+// streamReset tells clients to load the snapshot endpoints again.
+type streamReset struct {
+	Reason string `json:"reason"`
+}
 
 // Attention operations.
 const (
@@ -527,9 +542,12 @@ type monitor struct {
 	attention  map[string]*attentionItem
 	phase      string
 	phaseSince time.Time
-	// publish receives the changes of each update, outside the lock. It
-	// must not block.
+	// publish receives the changes of each update while the engine is
+	// locked, so a snapshot and its stream position always agree. It must
+	// not block or call back into the engine.
 	publish func([]monitorChange)
+	// position returns the stream position after the last published change.
+	position func() string
 }
 
 func newMonitor(settings monitorSettings, now func() time.Time) *monitor {
@@ -554,6 +572,7 @@ func (m *monitor) setPhase(phase string) {
 	m.mu.Lock()
 	if m.phase != phase {
 		m.phase, m.phaseSince = phase, m.now()
+		m.emit([]monitorChange{{Type: changeMonitor, Data: m.infoLocked()}})
 	}
 	m.mu.Unlock()
 }
@@ -606,8 +625,8 @@ func (m *monitor) load(snap monitorSnapshot) {
 		room.view = m.clientViewLocked(room, now)
 	}
 	m.phase, m.phaseSince = monitorLive, now
+	m.emit([]monitorChange{{Type: changeReset, Data: streamReset{Reason: resetReloaded}}})
 	m.mu.Unlock()
-	m.emit([]monitorChange{{Type: changeReset, Data: map[string]string{"reason": "reloaded"}}})
 }
 
 // applyEvent applies one ingest notification.
@@ -643,8 +662,8 @@ func (m *monitor) applyEvent(n eventNotice) {
 		changes = append(changes, monitorChange{Type: changeEvent, Data: liveEvent(n, at, received)})
 	}
 	m.refreshRoom(room, now, &changes)
-	m.mu.Unlock()
 	m.emit(changes)
+	m.mu.Unlock()
 }
 
 // liveEvent is the stream form of a new event, matching /api/v1/events.
@@ -717,8 +736,8 @@ func (m *monitor) applyStatusRows(rows []clientStatusRow) {
 		m.applyStatusRow(room, row, &changes)
 		m.refreshRoom(room, now, &changes)
 	}
-	m.mu.Unlock()
 	m.emit(changes)
+	m.mu.Unlock()
 }
 
 // applyStatusRow applies a room's stored snapshot and metadata. A snapshot
@@ -784,8 +803,8 @@ func (m *monitor) tick() {
 			m.refreshRoom(room, now, &changes)
 		}
 	}
-	m.mu.Unlock()
 	m.emit(changes)
+	m.mu.Unlock()
 }
 
 // refreshRoom updates presence transitions, windows, and attention items,
@@ -959,7 +978,24 @@ type monitorInfo struct {
 func (m *monitor) info() monitorInfo {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	return m.infoLocked()
+}
+
+func (m *monitor) infoLocked() monitorInfo {
 	return monitorInfo{State: m.phase, Since: newAPITime(m.phaseSince), Rooms: len(m.rooms)}
+}
+
+// snapshot runs read with the engine read-locked and returns the stream
+// position that matches what read saw ("" without a stream).
+func (m *monitor) snapshot(read func(now time.Time)) string {
+	now := m.now()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	read(now)
+	if m.position == nil {
+		return ""
+	}
+	return m.position()
 }
 
 // ready reports whether the engine has loaded its first snapshot.
@@ -971,9 +1007,12 @@ func (m *monitor) ready() bool {
 
 // clients returns every room's summary, sorted by name.
 func (m *monitor) clients() []clientView {
-	now := m.now()
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	var views []clientView
+	m.snapshot(func(now time.Time) { views = m.clientsLocked(now) })
+	return views
+}
+
+func (m *monitor) clientsLocked(now time.Time) []clientView {
 	views := make([]clientView, 0, len(m.rooms))
 	for _, room := range m.rooms {
 		views = append(views, m.clientViewLocked(room, now))
@@ -990,9 +1029,13 @@ type clientDetail struct {
 
 // client returns one room's detail, or false when the room is unknown.
 func (m *monitor) client(name string) (clientDetail, bool) {
-	now := m.now()
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	var detail clientDetail
+	var found bool
+	m.snapshot(func(now time.Time) { detail, found = m.clientLocked(name, now) })
+	return detail, found
+}
+
+func (m *monitor) clientLocked(name string, now time.Time) (clientDetail, bool) {
 	room := m.rooms[name]
 	if room == nil {
 		return clientDetail{}, false
@@ -1015,8 +1058,12 @@ func (m *monitor) client(name string) (clientDetail, bool) {
 
 // attentionItems returns the open items, ordered by kind, then newest first.
 func (m *monitor) attentionItems() []attentionItem {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	var items []attentionItem
+	m.snapshot(func(time.Time) { items = m.attentionLocked() })
+	return items
+}
+
+func (m *monitor) attentionLocked() []attentionItem {
 	items := make([]attentionItem, 0, len(m.attention))
 	for _, item := range m.attention {
 		items = append(items, *item)

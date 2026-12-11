@@ -51,6 +51,7 @@ type server struct {
 	store      store
 	auth       *authenticator
 	monitor    *monitor
+	stream     *streamHub
 	limiter    *limiter
 	now        func() time.Time
 	routes     map[string]routeHandler
@@ -68,6 +69,8 @@ func newServer(cfg config, st store, as authStore) *server {
 	}
 	s.auth = newAuthenticator(cfg, as, func() time.Time { return s.now() }, log.Printf)
 	s.monitor = newMonitor(cfg.monitor, func() time.Time { return s.now() })
+	s.stream = newStreamHub()
+	s.monitor.publish, s.monitor.position = s.stream.publish, s.stream.position
 	s.authRoutes = map[string]authRoute{
 		"/auth/login":    {handler: s.handleLogin, methods: http.MethodPost},
 		"/auth/logout":   {handler: s.handleLogout, methods: http.MethodPost},
@@ -84,6 +87,7 @@ func newServer(cfg config, st store, as authStore) *server {
 		"/api/v1/heartbeats":       s.handleHeartbeats,
 		"/api/v1/status/clients":   s.handleStatusClients,
 		"/api/v1/status/attention": s.handleStatusAttention,
+		streamPath:                 s.handleStream,
 	}
 	return s
 }
@@ -194,6 +198,12 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if !known {
 		writeError(w, http.StatusNotFound, codeNotFound, "Not found.")
+		return
+	}
+	if path == streamPath {
+		// Streams stay open, so they have their own limits instead of the
+		// cap on requests in progress.
+		handler(w, withStreamCaller(r, streamCaller{who: who, key: key, cred: cred}))
 		return
 	}
 	if !s.limiter.acquire(key, s.now()) {

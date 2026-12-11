@@ -16,25 +16,30 @@ const (
 	recentEventsLimit  = 100
 )
 
+// Every snapshot carries stream_position: pass it as last_event_id to
+// /api/v1/stream to receive every change after the snapshot.
 type statusClientsResponse struct {
-	ServerTime apiTime      `json:"server_time"`
-	Monitor    monitorInfo  `json:"monitor"`
-	Clients    []clientView `json:"clients"`
+	ServerTime     apiTime      `json:"server_time"`
+	StreamPosition string       `json:"stream_position"`
+	Monitor        monitorInfo  `json:"monitor"`
+	Clients        []clientView `json:"clients"`
 }
 
 type statusClientResponse struct {
-	ServerTime   apiTime         `json:"server_time"`
-	Monitor      monitorInfo     `json:"monitor"`
-	Client       clientView      `json:"client"`
-	Devices      []deviceView    `json:"devices"`
-	Attention    []attentionItem `json:"attention"`
-	RecentEvents []event         `json:"recent_events"`
+	ServerTime     apiTime         `json:"server_time"`
+	StreamPosition string          `json:"stream_position"`
+	Monitor        monitorInfo     `json:"monitor"`
+	Client         clientView      `json:"client"`
+	Devices        []deviceView    `json:"devices"`
+	Attention      []attentionItem `json:"attention"`
+	RecentEvents   []event         `json:"recent_events"`
 }
 
 type statusAttentionResponse struct {
-	ServerTime apiTime         `json:"server_time"`
-	Monitor    monitorInfo     `json:"monitor"`
-	Attention  []attentionItem `json:"attention"`
+	ServerTime     apiTime         `json:"server_time"`
+	StreamPosition string          `json:"stream_position"`
+	Monitor        monitorInfo     `json:"monitor"`
+	Attention      []attentionItem `json:"attention"`
 }
 
 // monitorReady writes a 503 while the status engine has not loaded its
@@ -56,11 +61,11 @@ func (s *server) handleStatusClients(w http.ResponseWriter, r *http.Request) {
 	if !s.monitorReady(w) {
 		return
 	}
-	writeJSON(w, http.StatusOK, statusClientsResponse{
-		ServerTime: newAPITime(s.now()),
-		Monitor:    s.monitor.info(),
-		Clients:    s.monitor.clients(),
+	var resp statusClientsResponse
+	resp.StreamPosition = s.monitor.snapshot(func(now time.Time) {
+		resp.ServerTime, resp.Monitor, resp.Clients = newAPITime(now), s.monitor.infoLocked(), s.monitor.clientsLocked(now)
 	})
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *server) handleStatusClient(w http.ResponseWriter, r *http.Request) {
@@ -76,7 +81,13 @@ func (s *server) handleStatusClient(w http.ResponseWriter, r *http.Request) {
 	if !s.monitorReady(w) {
 		return
 	}
-	detail, found := s.monitor.client(name)
+	var detail clientDetail
+	var found bool
+	var info monitorInfo
+	position := s.monitor.snapshot(func(now time.Time) {
+		detail, found = s.monitor.clientLocked(name, now)
+		info = s.monitor.infoLocked()
+	})
 	if !found {
 		writeError(w, http.StatusNotFound, codeNotFound, "No live status for that client. It has not reported recently or is not monitored.")
 		return
@@ -89,12 +100,13 @@ func (s *server) handleStatusClient(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, statusClientResponse{
-		ServerTime:   newAPITime(s.now()),
-		Monitor:      s.monitor.info(),
-		Client:       detail.Client,
-		Devices:      detail.Devices,
-		Attention:    detail.Attention,
-		RecentEvents: events,
+		ServerTime:     newAPITime(s.now()),
+		StreamPosition: position,
+		Monitor:        info,
+		Client:         detail.Client,
+		Devices:        detail.Devices,
+		Attention:      detail.Attention,
+		RecentEvents:   events,
 	})
 }
 
@@ -106,11 +118,11 @@ func (s *server) handleStatusAttention(w http.ResponseWriter, r *http.Request) {
 	if !s.monitorReady(w) {
 		return
 	}
-	writeJSON(w, http.StatusOK, statusAttentionResponse{
-		ServerTime: newAPITime(s.now()),
-		Monitor:    s.monitor.info(),
-		Attention:  s.monitor.attentionItems(),
+	var resp statusAttentionResponse
+	resp.StreamPosition = s.monitor.snapshot(func(now time.Time) {
+		resp.ServerTime, resp.Monitor, resp.Attention = newAPITime(now), s.monitor.infoLocked(), s.monitor.attentionLocked()
 	})
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // statusClientName reads the client name from the escaped path, so a name

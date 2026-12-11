@@ -42,6 +42,7 @@ USER_PASSWORD="user pass $(random_hex)"
 
 cleanup() {
   local status=$?
+  if [[ -n "${stream_pid:-}" ]]; then kill "$stream_pid" 2>/dev/null || true; fi
   if ((status != 0)); then
     (cd "$WORK_DIR" && docker compose ps --all >&2 && docker compose logs --tail 40 >&2) || true
   fi
@@ -192,6 +193,17 @@ done
 [[ "$room" == *'"name":"Projector 1","connection":{"state":"Disconnected"'* ]] \
   || fail "live status did not load IT-ROOM's disconnected projector: $room"
 [[ "$room" == *'"id":"device_disconnected/IT-ROOM/Projector%201"'* ]] || fail "no attention item for the disconnected projector: $room"
+# Follow the live stream from the snapshot's position, as the dashboard does.
+position="$(sed -n 's/.*"stream_position":"\([^"]*\)".*/\1/p' <<<"$room")"
+[[ -n "$position" ]] || fail "the room snapshot has no stream_position: $room"
+curl -sSN --max-time 60 --cacert ca.crt -H "Authorization: Bearer $API_TOKEN" \
+  "$API_URL/api/v1/stream?client=IT-ROOM&last_event_id=$position" > stream.out 2>&1 &
+stream_pid=$!
+for _ in $(seq 1 50); do
+  grep -q '^retry: ' stream.out && break
+  sleep 0.1
+done
+grep -q '^retry: ' stream.out || fail "the live stream did not open: $(cat stream.out)"
 later="$(date -u -d "@$(($(date +%s) + 5))" +%Y-%m-%dT%H:%M:%SZ)"
 curl -fsS -H "Authorization: Bearer $BEARER" -H 'Content-Type: application/json' \
   --data '{"clientname":"IT-ROOM","timestamp":"'"$later"'","metric":"Projector 1","action":"Connected"}' \
@@ -206,6 +218,17 @@ done
 attention="$(curl -fsS --cacert ca.crt -H "Authorization: Bearer $API_TOKEN" "$API_URL/api/v1/status/attention")" \
   || fail "GET /api/v1/status/attention failed"
 [[ "$attention" != *'device_disconnected/IT-ROOM/'* ]] || fail "the attention item stayed open: $attention"
+# The stream had the change by the time the status endpoint did; allow 2 s.
+for _ in $(seq 1 20); do
+  grep -q '"op":"closed"' stream.out && break
+  sleep 0.1
+done
+grep -q '^event: device$' stream.out && grep -q '"name":"Projector 1","connection":{"state":"Connected"' stream.out \
+  && grep -q '"op":"closed"' stream.out || fail "the live stream did not deliver the change: $(cat stream.out)"
+! grep -q '^event: reset$' stream.out || fail "the live stream could not resume from the snapshot: $(cat stream.out)"
+kill "$stream_pid" 2>/dev/null || true
+wait "$stream_pid" 2>/dev/null || true
+stream_pid=
 
 step "Switching to a provided certificate and sign-in settings from .env"
 # A private CA and a server certificate, as a campus CA would issue them.

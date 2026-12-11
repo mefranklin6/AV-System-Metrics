@@ -38,7 +38,10 @@ info:
       the same size per client IP address. `Retry-After` is usually `1`.
     * **Concurrency cap.** At most 3 requests per token and client IP address may
       be in progress at once (per user for sessions). Another request gets `429`
-      with `Retry-After: 1`.
+      with `Retry-After: 1`. Open live streams do not count toward it.
+    * **Live stream limits.** At most 5 open `/api/v1/stream` connections per
+      token and client IP address (per user for sessions), and 200 on the
+      server. Another stream gets `429` with `Retry-After: 5`.
     * **Failed-authentication lockout.** Ten failed authentication attempts (`401`
       or `403` for the token, or a wrong username or password) within five
       minutes block further *failing* requests from that address for fifteen
@@ -121,6 +124,11 @@ tags:
       * **Attention items.** What the data shows that someone may want to look
         at, with a one-sentence `summary` and structured `facts`. Summaries
         state counts and states only; they never suggest a cause or an action.
+
+      * **Live stream.** `/api/v1/stream` sends every change as it happens.
+        Each snapshot response carries a `stream_position`; open the stream
+        with `last_event_id` set to it to receive exactly the changes made
+        after that snapshot.
 
       These endpoints answer `503 unavailable` with `Retry-After: 5` until the
       server has loaded the current state after starting.
@@ -575,6 +583,7 @@ paths:
               example:
                 server_time: "2026-11-11T00:22:09.709041Z"
                 monitor: { state: live, since: "2026-11-10T08:00:02.120000Z", rooms: 1 }
+                stream_position: 3f9a1c07b2d4-18342
                 clients:
                   - clientname: SCI-101
                     presence:
@@ -621,6 +630,7 @@ paths:
               example:
                 server_time: "2026-11-11T00:22:09.709041Z"
                 monitor: { state: live, since: "2026-11-10T08:00:02.120000Z", rooms: 412 }
+                stream_position: 3f9a1c07b2d4-18342
                 client:
                   clientname: SCI-101
                   presence:
@@ -692,6 +702,7 @@ paths:
               example:
                 server_time: "2026-11-11T00:22:09.709041Z"
                 monitor: { state: live, since: "2026-11-10T08:00:02.120000Z", rooms: 412 }
+                stream_position: 3f9a1c07b2d4-18342
                 attention:
                   - id: room_offline/LIB-210
                     kind: room_offline
@@ -724,6 +735,96 @@ paths:
         "429": { $ref: "#/components/responses/TooManyRequests" }
         "500": { $ref: "#/components/responses/Internal" }
         "503": { $ref: "#/components/responses/Unavailable" }
+  /api/v1/stream:
+    get:
+      tags: [Live status]
+      operationId: streamStatus
+      summary: Live stream of status changes (Server-Sent Events)
+      description: |
+        A [Server-Sent Events](https://html.spec.whatwg.org/multipage/server-sent-events.html)
+        stream of every change to live status. Browsers can read it with
+        `EventSource`; other clients read the `text/event-stream` body as it
+        arrives (for example `curl -N`). Individual heartbeats are not sent;
+        a room's presence change is.
+
+        Each message has an `id` (its stream position), an `event` type, and
+        one line of JSON `data`:
+
+        | `event` | `data` | Sent when |
+        | --- | --- | --- |
+        | `event` | `Event` | The server accepts a non-heartbeat event. |
+        | `device` | `StreamDeviceChange` | A device's connection or power state changes, or a device leaves the room's heartbeat status. |
+        | `client` | `ClientStatus` | A room's presence, device counts, system power, attention count, or heartbeat status details change. |
+        | `attention` | `StreamAttentionChange` | An attention item opens, changes, or closes. |
+        | `monitor` | `MonitorInfo` | The live status engine starts reconnecting to the database or is live again. |
+        | `reset` | `StreamReset` | The stream cannot continue from where the client left off. Load the snapshot endpoints again and keep reading. |
+
+        Messages for one change arrive together and in order. With `client`
+        filters, the `event`, `device`, `client`, and `attention` messages of
+        other rooms are left out; `monitor` and `reset` are always sent.
+
+        **Resuming.** Load a snapshot (`/api/v1/status/clients`,
+        `/api/v1/status/clients/{clientname}`, or `/api/v1/status/attention`),
+        then open the stream with `last_event_id` set to the snapshot's
+        `stream_position`. The stream starts with every change made after the
+        snapshot. On reconnect, `EventSource` sends the last `id` it received
+        in the `Last-Event-ID` header, which takes precedence over the
+        parameter. The server keeps the most recent 10,000 messages; a position
+        older than that, or from before the server restarted, gets a `reset`
+        first.
+
+        **Keeping the connection open.** The server sends a `: keep-alive`
+        comment every 15 seconds and a `retry: 5000` line at the start, so
+        `EventSource` reconnects after 5 seconds. Treat 30 seconds without a
+        message or comment as a dropped connection. Reverse proxies must not
+        buffer the response; see the README.
+
+        **Ending.** The stream ends when the server shuts down, or within a
+        minute of the token being revoked, the user being disabled, or the
+        session ending. Reconnecting then gets the `401` or `403` that says
+        why.
+      parameters:
+        - $ref: "#/components/parameters/Client"
+        - name: last_event_id
+          in: query
+          required: false
+          description: A stream position (an `id` or a snapshot's `stream_position`) to continue after.
+          schema: { type: string }
+        - name: Last-Event-ID
+          in: header
+          required: false
+          description: Sent by `EventSource` when it reconnects. Takes precedence over `last_event_id`.
+          schema: { type: string }
+      responses:
+        "200":
+          description: The stream. Messages are separated by a blank line.
+          headers:
+            Cache-Control: { $ref: "#/components/headers/CacheControl" }
+          content:
+            text/event-stream:
+              schema: { type: string }
+              example: |
+                retry: 5000
+
+                id: 3f9a1c07b2d4-18343
+                event: device
+                data: {"clientname":"SCI-101","device":{"name":"Projector 1","connection":{"state":"Disconnected","since":"2026-11-11T00:12:31.500000Z","source":"event"},"power":{"state":"Started","since":"2026-11-10T14:00:05.000000Z","source":"event"},"changes_in_window":1,"in_snapshot":true}}
+
+                id: 3f9a1c07b2d4-18344
+                event: event
+                data: {"id":918274,"clientname":"SCI-101","event_timestamp":"2026-11-11T00:12:31.500000Z","metric":"Projector 1","action":"Disconnected","event_id":"0f8c3c6e-5d0a-4b8e-9b1e-2f3c4d5e6f70","received_at":"2026-11-11T00:12:32.004000Z"}
+
+                : keep-alive
+
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "405": { $ref: "#/components/responses/MethodNotAllowed" }
+        "414": { $ref: "#/components/responses/URITooLong" }
+        "431": { $ref: "#/components/responses/RequestHeaderFieldsTooLarge" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
 components:
   securitySchemes:
     bearerAuth:
@@ -746,8 +847,9 @@ components:
       schema: { type: string, const: no-store }
     RetryAfter:
       description: |
-        Whole seconds to wait before retrying. Usually `1` for the rate limit and
-        always `1` for the concurrency cap; up to `900` for the
+        Whole seconds to wait before retrying. Usually `1` for the rate limit,
+        always `1` for the concurrency cap and `5` for the live stream limits;
+        up to `900` for the
         failed-authentication and username lockouts.
       schema: { type: integer, minimum: 1 }
     WWWAuthenticate:
@@ -844,10 +946,12 @@ components:
           example: { type: "about:blank", title: "Method Not Allowed", status: 405, detail: "Only GET, HEAD, and OPTIONS are supported.", code: method_not_allowed }
     TooManyRequests:
       description: |
-        One of four limits applies (see the API description): the rate limit
+        One of five limits applies (see the API description): the rate limit
         (about 10 requests per second, bursts of 40; `Retry-After` usually 1),
         the concurrency cap (more than 3 requests in progress for the same token
-        and client address; `Retry-After: 1`), the failed-authentication
+        and client address; `Retry-After: 1`), the live stream limits (5 open
+        streams per token and client address, 200 per server;
+        `Retry-After: 5`), the failed-authentication
         lockout (only for requests whose credentials are missing or not valid;
         `Retry-After` up to 900), or the username lockout (sign-in only;
         `Retry-After` up to 900). Wait `Retry-After` seconds and retry when it is
@@ -1114,20 +1218,26 @@ components:
     StatusClientsResponse:
       type: object
       additionalProperties: false
-      required: [server_time, monitor, clients]
+      required: [server_time, monitor, stream_position, clients]
       properties:
         server_time: { $ref: "#/components/schemas/Timestamp" }
         monitor: { $ref: "#/components/schemas/MonitorInfo" }
+        stream_position:
+          type: string
+          description: The live stream position at the moment of this snapshot. Pass it as `last_event_id` to `/api/v1/stream`.
         clients:
           type: array
           items: { $ref: "#/components/schemas/ClientStatus" }
     StatusClientResponse:
       type: object
       additionalProperties: false
-      required: [server_time, monitor, client, devices, attention, recent_events]
+      required: [server_time, monitor, stream_position, client, devices, attention, recent_events]
       properties:
         server_time: { $ref: "#/components/schemas/Timestamp" }
         monitor: { $ref: "#/components/schemas/MonitorInfo" }
+        stream_position:
+          type: string
+          description: The live stream position at the moment of this snapshot. Pass it as `last_event_id` to `/api/v1/stream`.
         client: { $ref: "#/components/schemas/ClientStatus" }
         devices:
           type: array
@@ -1142,13 +1252,49 @@ components:
     StatusAttentionResponse:
       type: object
       additionalProperties: false
-      required: [server_time, monitor, attention]
+      required: [server_time, monitor, stream_position, attention]
       properties:
         server_time: { $ref: "#/components/schemas/Timestamp" }
         monitor: { $ref: "#/components/schemas/MonitorInfo" }
+        stream_position:
+          type: string
+          description: The live stream position at the moment of this snapshot. Pass it as `last_event_id` to `/api/v1/stream`.
         attention:
           type: array
           items: { $ref: "#/components/schemas/AttentionItem" }
+    StreamDeviceChange:
+      type: object
+      additionalProperties: false
+      required: [clientname, device]
+      properties:
+        clientname: { type: string, maxLength: 128 }
+        device: { $ref: "#/components/schemas/DeviceStatus" }
+        removed:
+          type: boolean
+          description: Present and `true` when the device is no longer listed for the room. Omitted otherwise.
+    StreamAttentionChange:
+      type: object
+      additionalProperties: false
+      required: [op, item]
+      properties:
+        op:
+          type: string
+          enum: [opened, updated, closed]
+          description: "`closed` carries the item as it was when it closed; remove it by `id`."
+        item: { $ref: "#/components/schemas/AttentionItem" }
+    StreamReset:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        reason:
+          type: string
+          enum: [reloaded, resume_unavailable]
+          description: |
+            `reloaded`: the server loaded the current state again from the
+            database (after starting or reconnecting). `resume_unavailable`:
+            the requested position is too old, from before a server restart,
+            or not valid.
     Client:
       type: object
       additionalProperties: false
