@@ -78,6 +78,22 @@ jobs:
       contents: read
       packages: write
 
+    # Disposable database for the PostgreSQL-backed ingest tests.
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: ingest_test
+          POSTGRES_PASSWORD: ingest_test_password
+          POSTGRES_DB: ingest_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ingest_test -d ingest_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -92,9 +108,11 @@ jobs:
         working-directory: ./Self_Hosted
         run: go vet ./...
 
-      - name: Test Go service
+      - name: Test Go service (including PostgreSQL-backed tests)
         working-directory: ./Self_Hosted
-        run: go test ./...
+        env:
+          INGEST_TEST_DATABASE_URL: postgres://ingest_test:ingest_test_password@127.0.0.1:5432/ingest_test?sslmode=disable
+        run: go test -count=1 ./...
 
       - name: Normalize image name
         id: image

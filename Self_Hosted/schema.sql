@@ -54,3 +54,24 @@ CREATE INDEX IF NOT EXISTS idx_metric_events_received_at
 CREATE INDEX IF NOT EXISTS idx_metric_events_heartbeat_received_at
     ON metric_events (received_at)
     WHERE action = 'Heartbeat';
+
+-- One row per client with what live monitoring needs without scanning
+-- metric_events. Written only by the ingest service, in the same transaction
+-- as the client's events. Times named *_at are server receive times;
+-- *_ts and *_event_timestamp are the processor's own clock.
+CREATE TABLE IF NOT EXISTS client_status (
+    clientname VARCHAR(128) PRIMARY KEY,
+    -- Last accepted message of any kind.
+    last_seen_at TIMESTAMPTZ NOT NULL,
+    last_heartbeat_at TIMESTAMPTZ,
+    -- Event time of the last heartbeat row kept in metric_events
+    -- (HEARTBEAT_STORE_INTERVAL throttling).
+    last_heartbeat_stored_ts TIMESTAMPTZ,
+    -- Latest heartbeat status snapshot, normalized, and its metadata.
+    status JSONB,
+    status_at TIMESTAMPTZ,
+    status_event_timestamp TIMESTAMPTZ,
+    heartbeat_interval_s INTEGER CHECK (heartbeat_interval_s BETWEEN 10 AND 3600),
+    client_version VARCHAR(64),
+    program_start TIMESTAMPTZ
+);

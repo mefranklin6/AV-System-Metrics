@@ -33,15 +33,11 @@ const (
 	heartbeatPurgeInterval      = 24 * time.Hour
 	heartbeatPurgeRetryInterval = 5 * time.Minute
 	heartbeatPurgeBatchDelay    = 100 * time.Millisecond
+	maxHeartbeatStoreInterval   = time.Hour
 
 	exampleBearerToken      = "change-me-long-random-token"
 	examplePostgresPassword = "change_me_url_safe_database_password"
 
-	insertMetricSQL = `
-INSERT INTO metric_events
-    (clientname, sort_key, event_timestamp, metric, action, event_id, received_at, source_ip)
-VALUES
-    ($1, $2, $3, $4, $5, $6, $7, $8)`
 	// Use id = ANY(ARRAY(...)), not a join or IN: with a parameterized LIMIT,
 	// generic plans otherwise hash-join against a full table scan per batch.
 	// Each execution commits independently, preserving progress if a later
@@ -77,6 +73,7 @@ type config struct {
 	heartbeatRetentionDays     int
 	heartbeatPurgeBatchSize    int
 	heartbeatPurgeBatchTimeout time.Duration
+	heartbeatStoreInterval     time.Duration
 }
 
 type server struct {
@@ -109,6 +106,7 @@ type metricItem struct {
 	EventID        string
 	ReceivedAt     time.Time
 	SourceIP       string
+	Status         *statusReport // optional heartbeat snapshot; never stored in metric_events
 }
 
 func main() {
@@ -220,6 +218,16 @@ func loadConfig() (config, error) {
 		return cfg, err
 	}
 
+	// At most one heartbeat row per client per interval; 0 stores every one.
+	// Capped at an hour so hourly heartbeat coverage stays complete.
+	cfg.heartbeatStoreInterval, err = parseNonNegativeDurationSetting("HEARTBEAT_STORE_INTERVAL", 5*time.Minute)
+	if err != nil {
+		return cfg, err
+	}
+	if cfg.heartbeatStoreInterval > maxHeartbeatStoreInterval {
+		return cfg, errors.New("HEARTBEAT_STORE_INTERVAL must be at most 1h")
+	}
+
 	if cidr := os.Getenv("ALLOWED_NET"); cidr != "" {
 		_, network, err := net.ParseCIDR(cidr)
 		if err != nil {
@@ -265,6 +273,18 @@ func parsePositiveDurationSetting(name string, fallback time.Duration) (time.Dur
 	parsed, err := time.ParseDuration(value)
 	if err != nil || parsed <= 0 {
 		return 0, fmt.Errorf("%s must be a positive duration (for example 30s or 2m)", name)
+	}
+	return parsed, nil
+}
+
+func parseNonNegativeDurationSetting(name string, fallback time.Duration) (time.Duration, error) {
+	value := strings.TrimSpace(os.Getenv(name))
+	if value == "" {
+		return fallback, nil
+	}
+	parsed, err := time.ParseDuration(value)
+	if err != nil || parsed < 0 {
+		return 0, fmt.Errorf("%s must be 0 or a positive duration (for example 5m)", name)
 	}
 	return parsed, nil
 }
@@ -523,6 +543,7 @@ func (s *server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 
 	items := make([]metricItem, 0, len(messages))
 	validationErrors := make([]validationError, 0)
+	warnings := make([]messageWarning, 0)
 
 	for i, message := range messages {
 		item, validationMessage, err := buildItem(message, sourceIP.String())
@@ -536,6 +557,12 @@ func (s *server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 			validationErrors = append(validationErrors, validationError{Index: i, Error: validationMessage})
 			continue
 		}
+
+		status, warning := statusFromMessage(message, item.Action)
+		if warning != "" {
+			warnings = append(warnings, messageWarning{Index: i, Warning: warning})
+		}
+		item.Status = status
 
 		items = append(items, item)
 	}
@@ -554,10 +581,15 @@ func (s *server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusCreated, map[string]any{
+	response := map[string]any{
 		"ok":    true,
 		"count": len(items),
-	})
+	}
+	if len(warnings) > 0 {
+		log.Printf("accepted %d messages with %d warnings; first: %s", len(items), len(warnings), warnings[0].Warning)
+		response["warnings"] = warnings
+	}
+	writeJSON(w, http.StatusCreated, response)
 }
 
 func (s *server) sourceIP(r *http.Request) (net.IP, *clientError) {
@@ -776,43 +808,6 @@ func newUUIDv4() (string, error) {
 	b[8] = (b[8] & 0x3f) | 0x80
 
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
-}
-
-func (s *server) insertItems(ctx context.Context, items []metricItem) error {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-
-	stmt, err := tx.PrepareContext(ctx, insertMetricSQL)
-	if err != nil {
-		_ = tx.Rollback()
-		return err
-	}
-	defer stmt.Close()
-
-	for _, item := range items {
-		_, err := stmt.ExecContext(
-			ctx,
-			item.ClientName,
-			item.SortKey,
-			item.EventTimestamp,
-			item.Metric,
-			item.Action,
-			item.EventID,
-			item.ReceivedAt,
-			item.SourceIP,
-		)
-		if err != nil {
-			_ = tx.Rollback()
-			return err
-		}
-	}
-
-	return tx.Commit()
 }
 
 func writeClientError(w http.ResponseWriter, err *clientError) {

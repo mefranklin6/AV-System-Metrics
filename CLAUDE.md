@@ -86,6 +86,7 @@ The same request contract is implemented in `Self_Hosted/main.go` and `AWS_Serve
 - `Authorization: Bearer <token>` (constant-time compare), optional `ALLOWED_NET` CIDR allow-list.
 - Success is `201 {"ok": true, "count": N}`. Validation failures return `400` with a per-index `errors` array, and the whole batch is rejected.
 - Clients retry network errors, `429` and `5xx`, and drop batches on `400/401/403/405/413`. They also check that `count` matches the number of messages sent.
+- Self-hosted only: a `Heartbeat` message may carry an optional `status` snapshot (`status.go`, documented in the Developer Guide). An invalid snapshot is dropped with a `warnings` entry in the `201` response and never rejects the batch. The Lambda ignores the field, so clients stay backend-agnostic.
 
 A change to limits, payload shape, or status codes needs to be made in both backends, the Developer Guide, and the READMEs.
 
@@ -96,6 +97,7 @@ A change to limits, payload shape, or status codes needs to be made in both back
 ### Self-hosted service internals
 
 - `schema.sql` is embedded with `//go:embed` and re-applied on every startup, so it must stay idempotent (`IF NOT EXISTS`, guarded `DO $$` migrations). It is also loaded directly by `maintenance_integration_test.sh`.
+- `store.go` writes each request in one transaction: it upserts the per-client `client_status` row (presence, latest status snapshot), inserts `metric_events`, and sends one `pg_notify('avsm_events', ...)` per accepted message plus one per stored snapshot, for live monitoring. Payloads never include `source_ip`. Heartbeat rows are throttled to one per client per `HEARTBEAT_STORE_INTERVAL` bucket of `event_timestamp`; every heartbeat still updates `client_status`. `db_integration_test.go` covers this and runs only when `INGEST_TEST_DATABASE_URL` is set (CI provides a Postgres service).
 - The heartbeat purge runs as a goroutine at startup and then every 24h. It deletes `action = 'Heartbeat'` rows older than `HEARTBEAT_RETENTION_DAYS` in committed batches, using the `id = ANY(ARRAY(...))` form on purpose; the comment in `main.go` explains the query-plan reason. Each pass records its state in the single-row `heartbeat_purge_status` table. `maintenance.sh` refuses to run unless that row shows a recent successful pass, and a crash that leaves `running` deliberately blocks maintenance.
 - The service refuses to start if `BEARER_TOKEN` or the password in `DATABASE_URL` still has the `.env.example` placeholder value. The Compose `postgres` entrypoint and the Lambda make the same check.
 - `metrics-ingest healthcheck` is a subcommand used by the Docker healthcheck, because the distroless image has no curl.

@@ -11,6 +11,7 @@ set -Eeuo pipefail
 #   3. disabling it removes the API containers and disables the database login,
 #   4. stopping ingestion and restarting it by container ID (as maintenance.sh
 #      does) works even after the exited one-shot job has been pruned.
+# Step 1 also sends a heartbeat status snapshot and checks client_status.
 # Requires Docker with Compose 2.20 or newer. Ports are published on 127.0.0.1.
 
 SOURCE_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -106,6 +107,23 @@ expect_ingest_healthy
 expect_exited_zero analytics-db-disable
 [[ "$(reader_can_login)" == missing ]] || fail "metrics_reader exists on a fresh install"
 [[ -z "$(service_containers analytics-api)" ]] || fail "analytics-api runs while disabled"
+
+step "Sending a heartbeat status snapshot"
+now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+batch='{"messages":[
+  {"clientname":"IT-ROOM","timestamp":"'"$now"'","metric":"Projector 1","action":"Disconnected"},
+  {"clientname":"IT-ROOM","timestamp":"'"$now"'","metric":"Ok","action":"Heartbeat",
+   "status":{"v":1,"interval_s":60,"client":"it/1.0","devices":{"Projector 1":{"connection":"Disconnected"}}}},
+  {"clientname":"IT-ROOM","timestamp":"'"$now"'","metric":"Projector 1","action":"Trace","status":{"v":1}}]}'
+response="$(curl -fsS -H "Authorization: Bearer $BEARER" -H 'Content-Type: application/json' \
+  --data "$batch" "http://127.0.0.1:$APP_PORT/metrics")" || fail "POST /metrics failed"
+[[ "$response" == *'"count":3'* && "$response" == *'"index":2'* ]] \
+  || fail "unexpected ingest response: $response"
+client_row="$(docker compose exec -T postgres psql -X -U metrics_user -d metrics -Atc \
+  "SELECT heartbeat_interval_s, client_version, status->'devices'->'Projector 1'->>'connection',
+          last_heartbeat_at IS NOT NULL
+   FROM client_status WHERE clientname = 'IT-ROOM'")"
+[[ "$client_row" == '60|it/1.0|Disconnected|t' ]] || fail "client_status row is '$client_row'"
 
 step "Enabling the Analytics API"
 set_env ENABLE_ANALYTICS_API true

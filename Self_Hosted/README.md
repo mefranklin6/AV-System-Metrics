@@ -95,6 +95,8 @@ Keep `COMPOSE_PATH_SEPARATOR` and `COMPOSE_FILE` in `.env` and do not edit them.
 
 Heartbeat records are automatically deleted 30 days after receipt. Change `HEARTBEAT_RETENTION_DAYS` to adjust retention, or set `PURGE_HEARTBEAT=false` to keep them indefinitely. Cleanup runs at startup and daily; other metrics are retained. To reclaim disk space after a large cleanup, see [Maintenance](#maintenance).
 
+Every heartbeat updates the room's live status, but only one heartbeat record per room is stored for each `HEARTBEAT_STORE_INTERVAL` (default `5m`, measured on the processor's clock). Processors can then send heartbeats every minute for live monitoring without growing the database. Set it to `0` to store every heartbeat; the maximum is `1h`.
+
 ## Start
 
 Pull and start the full stack from the directory containing `docker-compose.yml`:
@@ -470,6 +472,13 @@ It is best practice to lock down your firewall rules to only the below, and rout
 - Trusted admin workstation to the database port only when `EXPOSE_DATABASE=true`
 - Trusted reporting workstations, or your TLS reverse proxy, to `ANALYTICS_PORT` only when `ENABLE_ANALYTICS_API=true` and `ANALYTICS_HOST` is not `127.0.0.1`. Control processors never need it.
 
+Heartbeat with an optional status snapshot (see the [Client Module Developer Guide](/Clients/Developer%20Guide/README.md#heartbeat-status-snapshot)):
+
+```json
+{"clientname":"workstation","metric":"Ok","action":"Heartbeat","timestamp":"2026-06-16T21:00:00Z",
+ "status":{"v":1,"interval_s":60,"devices":{"Projector 1":{"connection":"Connected","power":"Started"}}}}
+```
+
 ## Limits
 
 - Maximum request body size: 10 KB
@@ -477,3 +486,4 @@ It is best practice to lock down your firewall rules to only the below, and rout
 - Maximum length for `clientname`, `metric`, and `action`: 128 characters each
 - Required message fields: `clientname`, `metric`, `action`, `timestamp`
 - `timestamp` must be an ISO-8601-like string accepted by the service; it is stored as a UTC `TIMESTAMPTZ` value
+- Optional heartbeat `status`: at most 4 KB of JSON and 64 devices. An invalid `status` is dropped with a `warnings` entry in the `201` response; the heartbeat is still stored

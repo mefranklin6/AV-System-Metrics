@@ -645,7 +645,10 @@ $hb.series | ForEach-Object { [pscustomobject]@{ room = $_.clientname; days_onli
 
 Buckets are UTC hours or days. Only buckets with at least one heartbeat are
 returned: a missing hour means the processor did not report (offline, powered
-down, or unreachable). Hourly coverage divided by the hours in the range gives
+down, or unreachable). `count` is the number of stored heartbeat rows. The
+ingest service stores at most one per room every `HEARTBEAT_STORE_INTERVAL`
+(5 minutes by default), so use `count` as a sign of presence, not as the
+number of heartbeats the processor sent. Hourly coverage divided by the hours in the range gives
 an "online %" per room, within the heartbeat retention window.
 
 At most 200,000 buckets are returned per request (for example 500 rooms for
