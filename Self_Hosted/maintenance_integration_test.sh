@@ -11,8 +11,10 @@ trap cleanup EXIT
 docker run --detach --rm --name "$TEST_CONTAINER" --network none \
   -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_USER=metrics_user \
   -e POSTGRES_DB=metrics postgres:18-alpine >/dev/null
+# Check over TCP: the image's init server listens only on the socket and is
+# restarted after initialization, so a socket check can pass too early.
 for attempt in {1..30}; do
-  if docker exec "$TEST_CONTAINER" pg_isready -U metrics_user -d metrics >/dev/null 2>&1; then break; fi
+  if docker exec "$TEST_CONTAINER" pg_isready -h 127.0.0.1 -U metrics_user -d metrics >/dev/null 2>&1; then break; fi
   if [[ "$attempt" == 30 ]]; then printf 'Test PostgreSQL did not start\n' >&2; exit 1; fi
   sleep 1
 done
