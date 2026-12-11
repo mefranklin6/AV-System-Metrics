@@ -45,6 +45,8 @@ dependencies:
   collection: ^1.19.1
 
   material_ui: any
+  avsm_client:
+    path: ../../packages/avsm_client
 dev_dependencies:
   flutter_test:
     sdk: flutter

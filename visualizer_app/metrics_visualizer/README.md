@@ -1,6 +1,6 @@
 # AV Metrics Visualizer
 
-An accessible desktop app that turns AV System Metrics data into usage
+An accessible desktop and web app that turns AV System Metrics data into usage
 figures for AV professionals and analysts: how rooms, sources and devices
 are used, so budget and system-design decisions can be based on evidence.
 
@@ -87,15 +87,19 @@ downloads against.
   ask you to confirm the first time. If Windows reports that
   `VCRUNTIME140.dll` or `MSVCP140.dll` is missing, install the Microsoft
   Visual C++ Redistributable (x64).
-- **Web, macOS and Linux:** the same source compiles for these platforms,
-  but they are not built, tested or released by CI and are unverified. Build
+- **Web:** when the server's API is turned on, the API server hosts the web
+  build at `https://<server>:8443/visualizer/`. Open it in a browser and sign
+  in with the user account your administrator gave you. CI builds it into
+  the API server image.
+- **macOS and Linux:** the same source compiles for these platforms, but
+  they are not built, tested or released by CI and are unverified. Build
   them from source (below) if you need them, and please report any problem
   as an issue.
 
 ## Quick start
 
 Prerequisites: the Flutter SDK, stable channel (the project is built and
-tested with Flutter 3.47.6 / Dart 3.13). Run `flutter doctor` to check the
+tested with Flutter 3.50.1 / Dart 3.14). Run `flutter doctor` to check the
 desktop toolchain for your platform:
 
 - **Windows:** Visual Studio 2022 with the "Desktop development with C++"
@@ -131,16 +135,19 @@ flutter build web --release --no-web-resources-cdn   # build/web/ (static files,
 ```
 
 Platform status: Windows is the platform CI analyzes, tests, builds and
-releases. The web, Linux and macOS builds follow the same code and are kept
-compiling (the macOS build has the sandbox entitlements it needs and keeps a
-remembered token in the login keychain), but none of them is built or
-verified by CI.
+releases. CI also builds the web app into the API server image. The Linux
+and macOS builds follow the same code and are kept compiling (the macOS
+build has the sandbox entitlements it needs and keeps a remembered token in
+the login keychain), but neither is built or verified by CI.
 
 ## Hosting the web build
 
-The web build is unverified (see above). If you build it, it is static
-files that you can host on any HTTPS web server, for example an internal
-IIS or nginx site. Nothing in the build contains credentials.
+The API server already hosts the web build at `/visualizer/`, with the
+settings below, so most sites need nothing else. To host a copy on another
+site instead, build it yourself: it is static files that you can host on any
+HTTPS web server, for example an internal IIS or nginx site. Nothing in the
+build contains credentials. A copy on another site can use API tokens only,
+because sign-in works only on pages the API server serves.
 
 - **Build it with `--no-web-resources-cdn`** (as shown above). The app then
   makes no requests to any site other than the one that hosts it and the
@@ -160,9 +167,9 @@ IIS or nginx site. Nothing in the build contains credentials.
   `https://fonts.gstatic.com/s/` before building. The second option sends
   the visitor's IP address to Google whenever such a character appears, and
   the Content Security Policy below must then allow that origin.
-- **CORS.** If the web app calls the Analytics API, add the site's exact
-  origin (for example `https://avmetrics.example.edu`) to
-  `API_CORS_ORIGINS` on the server. See the
+- **CORS.** A copy hosted on another site can call the Analytics API only
+  when the site's exact origin (for example `https://avmetrics.example.edu`)
+  is listed in `API_CORS_ORIGINS` on the server. See the
   [API server guide](../../Self_Hosted/api/README.md).
 - **Serve it from its own origin** (its own host name), not a path on a site
   that runs other web apps, so other scripts cannot read a token remembered
@@ -233,13 +240,34 @@ See the [API server guide](../../Self_Hosted/api/README.md) for
 setup, the security model and the endpoint reference. The same API can be
 used to build your own reports and apps.
 
-In the app, open **Data source > Connect to the Analytics API**, enter the
-address your administrator gave you (for example
-`https://avsm.example.edu:8443`, or a reverse proxy address such as
-`https://avsm.example.edu/analytics`) and your token, choose **Test connection**, then choose the
-period and rooms to download. The app pages through `/api/v1/events` and
-downloads hourly heartbeat counts in chunks of 92 days or less. You can
-cancel the download at any time.
+In the app, open **Data source > Connect to the Analytics API**:
+
+1. Enter the address your administrator gave you, for example
+   `https://avsm.example.edu:8443`, or a reverse proxy address such as
+   `https://avsm.example.edu/analytics`. The web app served at
+   `/visualizer/` fills it in.
+2. Under **Sign in with**, choose one:
+   - **User account:** the username and password your administrator created
+     with `avsm-api user add` (the same account as the Monitoring
+     Dashboard). Choose **Sign in**. In a browser that is already signed in
+     to the dashboard, the app picks up that session.
+   - **API token:** a token from `avsm-api token create`.
+3. Choose **Test connection**, then the period and rooms to download, then
+   **Load data**.
+
+The app pages through `/api/v1/events` and downloads hourly heartbeat counts
+in chunks of 92 days or less. You can cancel the download at any time.
+
+**Self-signed certificate (desktop).** If the server uses its generated test
+certificate and its certificate authority is not installed on this computer,
+choose **Trust the server's own certificate…** below the address. The app
+downloads the authority from `/ca.crt` and shows its SHA-256 fingerprint.
+Compare it with the one in the server log
+(`docker compose logs avsm-api | grep fingerprint`) and choose **They match:
+trust it** only if they are the same. The app then trusts that authority for
+API connections only; **Remove** forgets it. In a browser, install the
+authority as described under Certificates in the
+[API server guide](../../Self_Hosted/api/README.md).
 
 ### 3. Demo data
 
@@ -361,8 +389,14 @@ are in [ACCESSIBILITY.md](ACCESSIBILITY.md).
 ## Security and privacy
 
 - **No direct database access.** The app reads either a file you choose or
-  the read-only Analytics API. The API uses its own token and its own
-  read-only database role, which cannot see client IP addresses.
+  the read-only Analytics API. The API uses its own accounts and tokens and
+  its own read-only database role, which cannot see client IP addresses.
+- **Passwords are never saved.** The password is sent once, to the server's
+  sign-in endpoint, and the server answers with a session. In a browser the
+  session is an `HttpOnly` cookie that scripts cannot read; on desktop it is
+  kept in memory and ends when you close the app or choose **Sign out**.
+  Only the username is remembered. The server ends idle sessions after
+  `SESSION_IDLE_TIMEOUT`, and the app then asks you to sign in again.
 - **API tokens** are kept in memory only, unless you choose to remember
   them:
   - **Desktop:** **Remember token on this computer** stores the token in the
@@ -396,9 +430,12 @@ are in [ACCESSIBILITY.md](ACCESSIBILITY.md).
 - **Use HTTPS.** The app warns when the API address uses plain `http` to any
   host other than this computer. The API serves HTTPS itself. If your server
   uses a generated test certificate, install its certificate authority on
-  this computer first (see Certificates in the
-  [API server guide](../../Self_Hosted/api/README.md)). Use plain `http://`
-  only on a trusted, isolated management network.
+  this computer (see Certificates in the
+  [API server guide](../../Self_Hosted/api/README.md)), or, on desktop, trust
+  it in the app after comparing its fingerprint. A certificate authority
+  trusted in the app is used only for its API connections, alongside the
+  system's own. Use plain `http://` only on a trusted, isolated management
+  network.
 - **CSV exports from the app are spreadsheet-safe.** Cells that would start
   with `=`, `+`, `-` or `@` are prefixed with an apostrophe, so room or
   device names cannot run as formulas in Excel.
@@ -406,7 +443,8 @@ are in [ACCESSIBILITY.md](ACCESSIBILITY.md).
   are saved locally. Loaded data stays in memory and is gone when you close
   the app or choose Clear data.
 - **No third-party requests.** The app has no analytics or telemetry. The
-  desktop apps connect only to the Analytics API you enter. A web build made
+  desktop apps connect only to the Analytics API you enter, and the web app
+  served by the API server connects only to that server. A web build made
   with `--no-web-resources-cdn` (the documented build) loads everything from
   its own site; see
   [Hosting the web build](#hosting-the-web-build) for the one optional
@@ -437,7 +475,10 @@ technology. See [ACCESSIBILITY.md](ACCESSIBILITY.md#manual-test-procedure).
 
 Continuous integration (`.github/workflows/visualizer-app.yml`) runs on
 Windows with a pinned Flutter release: `flutter analyze`, `flutter test` and
-`flutter build windows --release` on every change under `visualizer_app/`.
+`flutter build windows --release` on every change under `visualizer_app/`
+or `packages/avsm_client/`. `.github/workflows/self-hosted-ghcr.yml` builds
+the web app with `--base-href /visualizer/` into the API server image, so a
+change merged to `main` reaches servers on their next update.
 Pushing a tag named `visualizer-v<version>` runs
 `.github/workflows/visualizer-app-release.yml`, which builds the Windows
 release and attaches it, with checksums, to a GitHub Release.
@@ -447,7 +488,7 @@ Project layout:
 | Path | Contents |
 | --- | --- |
 | `lib/analytics/` | Pure-Dart analytics engine and its [README](lib/analytics/README.md). |
-| `lib/data/` | Data model, CSV importer, Analytics API client, demo data, token storage. |
+| `lib/data/` | Data model, CSV importer, Analytics API client (on the shared [`avsm_client`](../../packages/avsm_client/) package), demo data, token storage. |
 | `lib/state/` | Settings, loaded data and filters, navigation (`provider` ChangeNotifiers). |
 | `lib/ui/theme/` | Themes, chart palettes and patterns, contrast helpers, motion timing. |
 | `lib/ui/widgets/` | Shared accessible widgets: chart card with table view, KPI tile, headings, focus ring overlay, dropdown menu, legend, filter bar, form fields, status widgets. |

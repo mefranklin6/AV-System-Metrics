@@ -1,4 +1,5 @@
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:avsm_client/avsm_client.dart' as avsm;
+import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
@@ -395,6 +396,73 @@ enum _ApiRange {
   final int days;
 }
 
+/// Downloads a server's own certificate authority (desktop only). Replaced
+/// in tests.
+@visibleForTesting
+Future<CaCertificate> Function(Uri baseUrl) caDownloader = avsm.AvsmClient.downloadCa;
+
+/// The origin ("scheme://host[:port]") of [page] as a server address.
+Uri _originOf(Uri page) => Uri(scheme: page.scheme, host: page.host, port: page.hasPort ? page.port : null);
+
+/// On the web, the address of the server this page came from when the API
+/// server serves it at /visualizer/; null elsewhere and on desktop.
+Uri? servedFromServer({bool isWeb = kIsWeb, Uri? page}) {
+  if (!isWeb) return null;
+  final p = page ?? Uri.base;
+  return p.path.startsWith('/visualizer/') ? _originOf(p) : null;
+}
+
+/// Whether a user account can sign in to [url] from here. A browser keeps
+/// the session cookie only for the site the page came from, so on the web
+/// [url] must be on that site.
+bool accountSignInPossible(Uri? url, {bool isWeb = kIsWeb, Uri? page}) {
+  if (!isWeb) return true;
+  if (url == null) return false;
+  return TokenStore.originOf(url) == TokenStore.originOf(_originOf(page ?? Uri.base));
+}
+
+/// Shows a server certificate authority's fingerprint and asks whether to
+/// trust it. Returns true to trust it. The safe choice has focus.
+Future<bool> showTrustCaDialog(BuildContext context, CaCertificate ca) async {
+  final trust = await showDialog<bool>(
+    context: context,
+    builder: (context) {
+      final theme = Theme.of(context);
+      final body = theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.onSurface);
+      return AlertDialog(
+        title: const Text('Trust this certificate authority?'),
+        scrollable: true,
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'The server created its own certificate authority. Trust it only if its SHA-256 '
+              'fingerprint is the same as the one in the server log '
+              '(docker compose logs avsm-api | grep fingerprint).',
+              style: body,
+            ),
+            const SizedBox(height: 12),
+            SelectableText(ca.sha256Fingerprint, style: body?.copyWith(fontFamily: 'monospace')),
+          ],
+        ),
+        actions: [
+          TextButton(
+            autofocus: true,
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('They match: trust it'),
+          ),
+        ],
+      );
+    },
+  );
+  return trust ?? false;
+}
+
 class _ApiCard extends StatefulWidget {
   const _ApiCard();
 
@@ -406,6 +474,20 @@ class _ApiCardState extends State<_ApiCard> {
   final _formKey = GlobalKey<FormState>();
   late final TextEditingController _url;
   final _token = TextEditingController();
+  final _username = TextEditingController();
+  final _password = TextEditingController();
+  final _usernameFocus = FocusNode(debugLabel: 'Username');
+  final _loadFocus = FocusNode(debugLabel: 'Load data');
+  final _trustFocus = FocusNode(debugLabel: 'Trust certificate');
+  final _untrustFocus = FocusNode(debugLabel: 'Remove certificate');
+
+  /// True to sign in with a user account, false to use an API token.
+  late bool _useAccount;
+  bool _signingIn = false;
+  String? _signInError;
+  bool _trusting = false;
+  String? _trustError;
+
   /// One stable focus node per period chip. Activating a chip with the
   /// keyboard must leave focus on that chip (WCAG 2.4.3 / 3.2.2), so the
   /// nodes never move between chips when the selection changes.
@@ -447,10 +529,24 @@ class _ApiCardState extends State<_ApiCard> {
   void initState() {
     super.initState();
     final settings = context.read<SettingsState>();
-    _url = TextEditingController(text: settings.apiBaseUrl);
+    final served = servedFromServer();
+    final saved = settings.apiBaseUrl;
+    _url = TextEditingController(text: saved.isEmpty && served != null ? served.toString() : saved);
     _url.addListener(_onUrlChanged);
     _remember = settings.rememberApiToken;
+    _username.text = settings.apiUsername;
+    // People sign in; a remembered token means this computer used one before.
+    _useAccount = settings.apiUseAccount ?? (kIsWeb ? served != null : !_remember);
     if (_remember) _refreshSavedToken();
+    if (_useAccount) _restoreSession();
+  }
+
+  /// Web: the browser may already hold a session for this server, for
+  /// example from the Monitoring Dashboard.
+  Future<void> _restoreSession() async {
+    final url = _parsedUrl;
+    if (!kIsWeb || url == null || !accountSignInPossible(url)) return;
+    await context.read<AppState>().restoreSession(url);
   }
 
   /// "scheme://host:port" of [url], or null when it is not a valid API
@@ -508,6 +604,12 @@ class _ApiCardState extends State<_ApiCard> {
     _url.removeListener(_onUrlChanged);
     _url.dispose();
     _token.dispose();
+    _username.dispose();
+    _password.dispose();
+    _usernameFocus.dispose();
+    _loadFocus.dispose();
+    _trustFocus.dispose();
+    _untrustFocus.dispose();
     for (final node in _rangeFocus.values) {
       node.dispose();
     }
@@ -546,7 +648,7 @@ class _ApiCardState extends State<_ApiCard> {
     try {
       final (from, to) = _window;
       final (info, clients) = await app.testApiConnection(
-          baseUrl: url, token: _token.text.trim(), from: from, to: to);
+          baseUrl: url, token: _useAccount ? null : _token.text.trim(), from: from, to: to);
       if (!mounted) return;
       // Not Fmt.of: that subscribes to settings and is only valid in build.
       final fmt = Fmt(utc: context.read<SettingsState>().timeDisplay == TimeDisplay.utc);
@@ -594,7 +696,7 @@ class _ApiCardState extends State<_ApiCard> {
     final settings = context.read<SettingsState>();
     final app = context.read<AppState>();
     final (from, to) = _window;
-    final token = _token.text.trim();
+    final token = _useAccount ? null : _token.text.trim();
     final clients = _chosenClients.isEmpty ? null : Set<String>.of(_chosenClients);
 
     // Very large downloads are slow and can exhaust a browser tab's memory:
@@ -619,13 +721,15 @@ class _ApiCardState extends State<_ApiCard> {
     }
 
     await settings.setApiBaseUrl(url.toString());
-    await settings.setRememberApiToken(_remember);
-    // The token is now saved (or deleted) for this address's origin.
-    final origin = TokenStore.originOf(url);
-    _rememberedOrigin = _remember ? origin : null;
-    _filledToken = _remember ? token : null;
-    _filledOrigin = _remember ? origin : null;
-    _tokenNotice = null;
+    if (token != null) {
+      await settings.setRememberApiToken(_remember);
+      // The token is now saved (or deleted) for this address's origin.
+      final origin = TokenStore.originOf(url);
+      _rememberedOrigin = _remember ? origin : null;
+      _filledToken = _remember ? token : null;
+      _filledOrigin = _remember ? origin : null;
+      _tokenNotice = null;
+    }
     // On success the shell switches to the Overview page.
     await app.loadFromApi(
       baseUrl: url,
@@ -633,7 +737,212 @@ class _ApiCardState extends State<_ApiCard> {
       from: from,
       to: to,
       clients: clients,
-      rememberToken: _remember,
+      rememberToken: token != null && _remember,
+    );
+  }
+
+  Future<void> _signIn() async {
+    if (!_formKey.currentState!.validate()) return;
+    final url = _parsedUrl!;
+    if (_username.text.trim().isEmpty || _password.text.isEmpty) {
+      setState(() => _signInError = 'Enter your username and password.');
+      announce(context, _signInError!, assertive: true);
+      return;
+    }
+    final app = context.read<AppState>();
+    await context.read<SettingsState>().setApiBaseUrl(url.toString());
+    if (!mounted) return;
+    setState(() {
+      _signingIn = true;
+      _signInError = null;
+    });
+    final error = await app.signIn(url, _username.text.trim(), _password.text);
+    if (!mounted) return;
+    _password.clear();
+    setState(() {
+      _signingIn = false;
+      _signInError = error;
+    });
+    if (error != null) {
+      announce(context, 'Sign-in failed. $error', assertive: true);
+    } else {
+      // The sign-in fields are gone: continue at the next step.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _loadFocus.requestFocus();
+      });
+    }
+  }
+
+  Future<void> _signOut() async {
+    await context.read<AppState>().signOut();
+    if (!mounted) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _usernameFocus.requestFocus();
+    });
+  }
+
+  Future<void> _setUseAccount(bool useAccount) async {
+    setState(() {
+      _useAccount = useAccount;
+      _signInError = null;
+    });
+    await context.read<SettingsState>().setApiUseAccount(useAccount);
+    if (useAccount && mounted) await _restoreSession();
+  }
+
+  /// Desktop: downloads the server's own certificate authority and trusts
+  /// it once the person confirms its fingerprint.
+  Future<void> _trustCa() async {
+    if (!_formKey.currentState!.validate()) return;
+    final url = _parsedUrl!;
+    final settings = context.read<SettingsState>();
+    setState(() {
+      _trusting = true;
+      _trustError = null;
+    });
+    try {
+      final ca = await caDownloader(url);
+      if (!mounted) return;
+      if (await showTrustCaDialog(context, ca)) {
+        await settings.setTrustedCa(ca);
+        if (mounted) {
+          announce(context, 'The server certificate authority is trusted.');
+          // The trust button is gone: continue at its replacement.
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) _untrustFocus.requestFocus();
+          });
+        }
+      }
+    } on avsm.ApiException catch (e) {
+      if (mounted) {
+        setState(() => _trustError = e.message);
+        announce(context, e.message, assertive: true);
+      }
+    } finally {
+      if (mounted) setState(() => _trusting = false);
+    }
+  }
+
+  Future<void> _untrustCa() async {
+    await context.read<SettingsState>().setTrustedCa(null);
+    if (!mounted) return;
+    announce(context, 'The server certificate authority is no longer trusted.');
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _trustFocus.requestFocus();
+    });
+  }
+
+  List<Widget> _accountFields(AppState app, Uri? url, ThemeData theme) {
+    final cs = theme.colorScheme;
+    final body = theme.textTheme.bodyMedium?.copyWith(color: cs.onSurface);
+    if (!accountSignInPossible(url)) {
+      return [
+        Text(
+          url == null
+              ? 'Enter the server address to sign in.'
+              : 'In a web browser you can sign in only when the visualizer was opened from that server '
+                  '(its address followed by /visualizer/). Open it there, or use an API token here.',
+          style: body,
+        ),
+        const SizedBox(height: 8),
+      ];
+    }
+    if (url != null && app.isSignedInTo(url)) {
+      return [
+        Wrap(
+          spacing: 8,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Icon(Icons.verified_user_outlined, color: cs.primary),
+            Text('Signed in as ${app.signedInUser!.username}.', style: body),
+            TextButton(onPressed: _signOut, child: const Text('Sign out')),
+          ],
+        ),
+        const SizedBox(height: 8),
+      ];
+    }
+    return [
+      if (app.sessionNotice != null) ...[
+        Semantics(liveRegion: true, child: Text(app.sessionNotice!, style: body)),
+        const SizedBox(height: 8),
+      ],
+      AutofillGroup(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            TextField(
+              controller: _username,
+              focusNode: _usernameFocus,
+              autocorrect: false,
+              enableSuggestions: false,
+              autofillHints: const [AutofillHints.username],
+              textInputAction: TextInputAction.next,
+              decoration: const InputDecoration(labelText: 'Username', prefixIcon: Icon(Icons.person_outline)),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _password,
+              obscureText: true,
+              autocorrect: false,
+              enableSuggestions: false,
+              autofillHints: const [AutofillHints.password],
+              decoration: const InputDecoration(
+                labelText: 'Password',
+                helperText: 'Used only to sign in. It is never saved.',
+                helperMaxLines: settingsTextMaxLines,
+                prefixIcon: Icon(Icons.lock_outline),
+              ),
+              onSubmitted: (_) => _signIn(),
+            ),
+          ],
+        ),
+      ),
+      if (_signInError != null) ...[
+        const SizedBox(height: 8),
+        Semantics(liveRegion: true, child: Text(_signInError!, style: body?.copyWith(color: cs.error))),
+      ],
+      const SizedBox(height: 12),
+      Align(
+        alignment: AlignmentDirectional.centerStart,
+        child: FilledButton.tonalIcon(
+          onPressed: _signingIn || app.isLoading ? null : _signIn,
+          icon: const Icon(Icons.login),
+          label: Text(_signingIn ? 'Signing in…' : 'Sign in'),
+        ),
+      ),
+      const SizedBox(height: 8),
+    ];
+  }
+
+  Widget _trustRow(SettingsState settings, ThemeData theme) {
+    final cs = theme.colorScheme;
+    final body = theme.textTheme.bodyMedium?.copyWith(color: cs.onSurface);
+    final ca = settings.trustedCa;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Wrap(
+          spacing: 8,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            if (ca == null)
+              TextButton.icon(
+                focusNode: _trustFocus,
+                onPressed: _trusting ? null : _trustCa,
+                icon: const Icon(Icons.verified_user_outlined),
+                label: const Text("Trust the server's own certificate…"),
+              )
+            else ...[
+              Text('Trusted server certificate authority ${ca.sha256Fingerprint.substring(0, 11)}…', style: body),
+              TextButton(focusNode: _untrustFocus, onPressed: _untrustCa, child: const Text('Remove')),
+            ],
+          ],
+        ),
+        if (_trustError != null)
+          Semantics(liveRegion: true, child: Text(_trustError!, style: body?.copyWith(color: cs.error))),
+      ],
     );
   }
 
@@ -651,18 +960,20 @@ class _ApiCardState extends State<_ApiCard> {
   @override
   Widget build(BuildContext context) {
     final app = context.watch<AppState>();
+    final settings = context.watch<SettingsState>();
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     final url = _parsedUrl;
     final insecure = url != null && AnalyticsApiClient.isInsecure(url);
     final (rememberTitle, rememberDetail) = rememberTokenWording();
+    final ready = !_useAccount || (url != null && app.isSignedInTo(url));
     return _SourceCard(
       icon: Icons.cloud_sync_outlined,
       title: 'Connect to the Analytics API',
       children: [
         Text(
           'Read-only access to the server database through the optional avsm-api service. '
-          'Ask your server administrator for the address and a token.',
+          'Sign in with the user account your server administrator gave you, or use an API token.',
           style: theme.textTheme.bodyMedium?.copyWith(color: cs.onSurface),
         ),
         const SizedBox(height: 16),
@@ -698,57 +1009,77 @@ class _ApiCardState extends State<_ApiCard> {
                 const SizedBox(height: 8),
                 InsecureConnectionWarning(host: url.host),
               ],
-              const SizedBox(height: 16),
-              TextFormField(
-                controller: _token,
-                obscureText: !_showToken,
-                autocorrect: false,
-                enableSuggestions: false,
-                keyboardType: TextInputType.visiblePassword,
-                decoration: InputDecoration(
-                  labelText: 'API token',
-                  helperText: 'Kept in memory only, unless you choose to remember it.',
-                  helperMaxLines: settingsTextMaxLines,
-                  errorMaxLines: settingsTextMaxLines,
-                  prefixIcon: const Icon(Icons.key_outlined),
-                  suffixIcon: IconButton(
-                    tooltip: _showToken ? 'Hide token' : 'Show token',
-                    icon: Icon(_showToken ? Icons.visibility_off_outlined : Icons.visibility_outlined),
-                    onPressed: () => setState(() => _showToken = !_showToken),
-                  ),
-                ),
-                validator: (v) => AnalyticsApiClient.validateToken((v ?? '').trim()),
-              ),
-              if (_tokenNotice != null) ...[
+              if (!kIsWeb) ...[
                 const SizedBox(height: 8),
-                Semantics(
-                  liveRegion: true,
-                  child: Text(_tokenNotice!, style: theme.textTheme.bodyMedium?.copyWith(color: cs.onSurface)),
+                _trustRow(settings, theme),
+              ],
+              const SizedBox(height: 16),
+              Text('Sign in with', style: theme.textTheme.titleSmall?.copyWith(color: cs.onSurface)),
+              const SizedBox(height: 8),
+              Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: SegmentedButton<bool>(
+                  segments: const [
+                    ButtonSegment(value: true, label: Text('User account'), icon: Icon(Icons.person_outline)),
+                    ButtonSegment(value: false, label: Text('API token'), icon: Icon(Icons.key_outlined)),
+                  ],
+                  selected: {_useAccount},
+                  onSelectionChanged: (v) => _setUseAccount(v.single),
+                ),
+              ),
+              const SizedBox(height: 16),
+              if (_useAccount) ..._accountFields(app, url, theme) else ...[
+                TextFormField(
+                  controller: _token,
+                  obscureText: !_showToken,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  keyboardType: TextInputType.visiblePassword,
+                  decoration: InputDecoration(
+                    labelText: 'API token',
+                    helperText: 'Kept in memory only, unless you choose to remember it.',
+                    helperMaxLines: settingsTextMaxLines,
+                    errorMaxLines: settingsTextMaxLines,
+                    prefixIcon: const Icon(Icons.key_outlined),
+                    suffixIcon: IconButton(
+                      tooltip: _showToken ? 'Hide token' : 'Show token',
+                      icon: Icon(_showToken ? Icons.visibility_off_outlined : Icons.visibility_outlined),
+                      onPressed: () => setState(() => _showToken = !_showToken),
+                    ),
+                  ),
+                  validator: (v) => AnalyticsApiClient.validateToken((v ?? '').trim()),
+                ),
+                if (_tokenNotice != null) ...[
+                  const SizedBox(height: 8),
+                  Semantics(
+                    liveRegion: true,
+                    child: Text(_tokenNotice!, style: theme.textTheme.bodyMedium?.copyWith(color: cs.onSurface)),
+                  ),
+                ],
+                const SizedBox(height: 8),
+                CheckboxListTile(
+                  value: _remember,
+                  contentPadding: EdgeInsets.zero,
+                  controlAffinity: ListTileControlAffinity.leading,
+                  title: Text(rememberTitle),
+                  subtitle: Text(rememberDetail),
+                  onChanged: (v) async {
+                    final remember = v ?? false;
+                    setState(() => _remember = remember);
+                    final settings = context.read<SettingsState>();
+                    final app = context.read<AppState>();
+                    await settings.setRememberApiToken(remember);
+                    if (!remember) {
+                      await app.forgetRememberedToken();
+                      _lookup++;
+                      _filledToken = null;
+                      _filledOrigin = null;
+                      _rememberedOrigin = null;
+                      if (mounted) setState(() => _tokenNotice = null);
+                    }
+                  },
                 ),
               ],
-              const SizedBox(height: 8),
-              CheckboxListTile(
-                value: _remember,
-                contentPadding: EdgeInsets.zero,
-                controlAffinity: ListTileControlAffinity.leading,
-                title: Text(rememberTitle),
-                subtitle: Text(rememberDetail),
-                onChanged: (v) async {
-                  final remember = v ?? false;
-                  setState(() => _remember = remember);
-                  final settings = context.read<SettingsState>();
-                  final app = context.read<AppState>();
-                  await settings.setRememberApiToken(remember);
-                  if (!remember) {
-                    await app.forgetRememberedToken();
-                    _lookup++;
-                    _filledToken = null;
-                    _filledOrigin = null;
-                    _rememberedOrigin = null;
-                    if (mounted) setState(() => _tokenNotice = null);
-                  }
-                },
-              ),
               const SizedBox(height: 8),
               Text('Period to download (ending now)',
                   style: theme.textTheme.titleSmall?.copyWith(color: cs.onSurface)),
@@ -819,7 +1150,7 @@ class _ApiCardState extends State<_ApiCard> {
                 runSpacing: 8,
                 children: [
                   OutlinedButton.icon(
-                    onPressed: _testing || app.isLoading ? null : _test,
+                    onPressed: _testing || app.isLoading || !ready ? null : _test,
                     icon: _testing
                         ? const SizedBox(
                             width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
@@ -827,7 +1158,8 @@ class _ApiCardState extends State<_ApiCard> {
                     label: Text(_testing ? 'Testing…' : 'Test connection'),
                   ),
                   FilledButton.icon(
-                    onPressed: _testing || app.isLoading ? null : _load,
+                    focusNode: _loadFocus,
+                    onPressed: _testing || app.isLoading || !ready ? null : _load,
                     icon: const Icon(Icons.download_outlined),
                     label: const Text('Load data'),
                   ),

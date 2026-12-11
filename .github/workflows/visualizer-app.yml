@@ -7,10 +7,12 @@ on:
   push:
     paths:
       - "visualizer_app/**"
+      - "packages/avsm_client/**"
       - ".github/workflows/visualizer-app.yml"
   pull_request:
     paths:
       - "visualizer_app/**"
+      - "packages/avsm_client/**"
       - ".github/workflows/visualizer-app.yml"
   workflow_dispatch:
 
@@ -52,7 +54,7 @@ jobs:
           # stable release can add lints that fail "flutter analyze". Bump it
           # deliberately after running analyze and test locally.
           channel: stable
-          flutter-version: 3.47.6
+          flutter-version: 3.50.1
           cache: true
 
       - name: Show Flutter version

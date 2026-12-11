@@ -17,7 +17,7 @@ concurrency:
 
 env:
   # Keep in step with .github/workflows/visualizer-app.yml.
-  FLUTTER_VERSION: 3.47.6
+  FLUTTER_VERSION: 3.50.1
 
 jobs:
   windows:

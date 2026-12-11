@@ -1,41 +1,34 @@
-// Client for the optional, read-only AV System Metrics Analytics API
-// (Self_Hosted/api). See that folder's README.md and openapi.yaml
-// for the server contract.
+// History downloads from the optional AV System Metrics API server
+// (Self_Hosted/api). See that folder's README.md and openapi.yaml for the
+// server contract.
+//
+// Requests go through the shared AvsmClient (packages/avsm_client), which
+// sends the API token or the signed-in session, checks certificates
+// (including a trusted server CA on desktop), never follows redirects and
+// reads the server's problem documents. This file adds paging, request
+// splitting and the visualizer's wording for errors.
 //
 // Security notes:
 // * The bearer token is only ever sent in the Authorization header, never in
 //   URLs, and is never included in exception messages or toString output.
-// * Redirects are not followed, so the token can never be forwarded to a
+// * Redirects are not followed, so a credential can never be forwarded to a
 //   different host.
 // * Responses are validated before use; malformed JSON becomes an
 //   [ApiException] with kind [ApiErrorKind.invalidResponse].
 
 import 'dart:async';
-import 'dart:convert';
 
+import 'package:avsm_client/avsm_client.dart' as avsm;
+import 'package:avsm_client/avsm_client.dart' show CaCertificate;
 import 'package:http/http.dart' as http;
 
 import 'models.dart';
 import 'timestamp_parser.dart';
 
-/// Broad categories of failures, mapped from the API's error codes plus
-/// client-side conditions.
-enum ApiErrorKind {
-  badRequest,
-  unauthorized,
-  forbidden,
-  notFound,
-  methodNotAllowed,
-  tooManyRequests,
-  internal,
-  unavailable,
-  network,
-  timeout,
-  invalidResponse,
-  redirect,
-  cancelled,
-  unknown,
-}
+export 'package:avsm_client/avsm_client.dart' show CaCertificate;
+
+/// Broad categories of failures (from the shared client).
+typedef ApiErrorKind = avsm.ApiErrorKind;
 
 /// A failed API call. [message] and [suggestion] are written for end users.
 class ApiException implements Exception {
@@ -167,31 +160,52 @@ class AnalyticsApiClient {
   /// plain `http://` address only suits trusted networks. Use
   /// [parseBaseUrl] to validate user input first.
   ///
-  /// [sleep] waits before a rate-limit retry (injectable for tests).
+  /// On desktop, [trustedCa] is trusted in addition to the system's
+  /// certificate authorities. [sleep] waits before a rate-limit retry
+  /// (injectable for tests).
   AnalyticsApiClient({
-    required this.baseUrl,
+    required Uri baseUrl,
     required String token,
     http.Client? httpClient,
-    this.timeout = const Duration(seconds: 45),
-    this.maxEvents = defaultMaxEvents,
+    CaCertificate? trustedCa,
+    Duration timeout = const Duration(seconds: 45),
+    int maxEvents = defaultMaxEvents,
     Future<void> Function(Duration delay)? sleep,
-  })  : _token = token,
-        _http = httpClient ?? http.Client(),
-        _ownsClient = httpClient == null,
-        _sleep = sleep ?? Future<void>.delayed {
+  }) : this._(
+          _tokenClient(baseUrl, token, httpClient, trustedCa, timeout, sleep),
+          true,
+          maxEvents: maxEvents,
+        );
+
+  /// Downloads with a signed-in [session] (see [avsm.AvsmClient.login]).
+  /// [close] leaves the session open.
+  AnalyticsApiClient.session(avsm.AvsmClient session, {int maxEvents = defaultMaxEvents})
+      : this._(session, false, maxEvents: maxEvents);
+
+  AnalyticsApiClient._(this._api, this._ownsClient, {required this.maxEvents});
+
+  static avsm.AvsmClient _tokenClient(Uri baseUrl, String token, http.Client? httpClient,
+      CaCertificate? trustedCa, Duration timeout, Future<void> Function(Duration)? sleep) {
     final problem = validateToken(token);
     if (problem != null) throw ArgumentError(problem);
+    return avsm.AvsmClient(
+      baseUrl: baseUrl,
+      token: token,
+      httpClient: httpClient,
+      trustedCa: trustedCa,
+      timeout: timeout,
+      sleep: sleep,
+    );
   }
 
-  final Uri baseUrl;
-  final String _token;
-  final http.Client _http;
+  final avsm.AvsmClient _api;
   final bool _ownsClient;
-  final Future<void> Function(Duration delay) _sleep;
+
+  Uri get baseUrl => _api.baseUrl;
 
   /// Per-request timeout, covering sending the request and reading the
   /// whole response.
-  final Duration timeout;
+  Duration get timeout => _api.timeout;
 
   /// [fetchAllEvents] stops with an error rather than holding more than
   /// this many events in memory.
@@ -208,8 +222,8 @@ class AnalyticsApiClient {
   /// A `429` whose `Retry-After` is at most this long is a short rate limit:
   /// the client waits and retries (up to [maxRateLimitRetries] times).
   /// Longer waits (the failed sign-in lockout) are reported instead.
-  static const Duration maxAutomaticRetryAfter = Duration(seconds: 60);
-  static const int maxRateLimitRetries = 3;
+  static const Duration maxAutomaticRetryAfter = avsm.AvsmClient.maxAutomaticRetryAfter;
+  static const int maxRateLimitRetries = avsm.AvsmClient.maxRateLimitRetries;
 
   /// Encoded query-string budget per request. Long client lists are split
   /// so a URL stays well under common proxy limits (nginx: 8 KiB request
@@ -217,8 +231,8 @@ class AnalyticsApiClient {
   static const int maxQueryBytes = 6 * 1024;
 
   /// Server limits on tokens (Self_Hosted/api/config.go).
-  static const int minTokenLength = 32;
-  static const int maxTokenLength = 512;
+  static const int minTokenLength = avsm.ServerAddress.minTokenLength;
+  static const int maxTokenLength = avsm.ServerAddress.maxTokenLength;
 
   /// Largest page the server accepts.
   static const int maxPageSize = 5000;
@@ -234,118 +248,24 @@ class AnalyticsApiClient {
 
   /// Validates and normalises a user-entered base URL. Throws
   /// [FormatException] with a user-facing message when it is unusable.
-  static Uri parseBaseUrl(String input) {
-    final trimmed = input.trim();
-    if (trimmed.isEmpty) {
-      throw const FormatException('Enter the Analytics API address.');
-    }
-    final uri = Uri.tryParse(trimmed);
-    if (uri == null || !uri.hasScheme || uri.host.isEmpty) {
-      throw const FormatException(
-          'Enter a full address that starts with https:// such as '
-          'https://avsm.example.edu');
-    }
-    if (uri.scheme != 'https' && uri.scheme != 'http') {
-      throw const FormatException('The address must start with https:// or http://');
-    }
-    if (uri.userInfo.isNotEmpty) {
-      throw const FormatException(
-          'Do not put a user name or password in the address. Enter the token in the token field.');
-    }
-    if (uri.hasQuery || uri.hasFragment) {
-      throw const FormatException(
-          'Remove the ? or # part from the address; enter only the server root.');
-    }
-    // Normalise: drop trailing slashes from the path prefix.
-    final segments = uri.pathSegments.where((s) => s.isNotEmpty).toList();
-    return Uri(
-      scheme: uri.scheme,
-      host: uri.host,
-      port: uri.hasPort ? uri.port : null,
-      pathSegments: segments.isEmpty ? null : segments,
-    );
-  }
+  static Uri parseBaseUrl(String input) => avsm.ServerAddress.parse(input);
 
   /// True when [uri] would send the token unencrypted over a network, that
   /// is plain `http` to anything other than this computer.
-  static bool isInsecure(Uri uri) {
-    if (uri.scheme != 'http') return false;
-    return !isLoopbackHost(uri.host);
-  }
-
-  static final RegExp _ipv4 = RegExp(r'^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$');
+  static bool isInsecure(Uri uri) => avsm.ServerAddress.isInsecure(uri);
 
   /// True only for `localhost` and loopback IP literals (127.0.0.0/8 and
-  /// ::1). Any other name, such as `127.0.0.1.example.org`, may resolve to
-  /// a remote host and is not loopback.
-  static bool isLoopbackHost(String host) {
-    var h = host.toLowerCase();
-    if (h.endsWith('.')) h = h.substring(0, h.length - 1);
-    if (h == 'localhost') return true;
-    if (h.startsWith('[') && h.endsWith(']')) h = h.substring(1, h.length - 1);
-    final v4 = _ipv4.firstMatch(h);
-    if (v4 != null) {
-      for (var i = 1; i <= 4; i++) {
-        final part = v4.group(i)!;
-        // Leading zeros can mean octal to some resolvers: not loopback.
-        if (part.length > 1 && part.startsWith('0')) return false;
-        if (int.parse(part) > 255) return false;
-      }
-      return v4.group(1) == '127';
-    }
-    if (h.contains(':')) {
-      try {
-        final bytes = Uri.parseIPv6Address(h);
-        for (var i = 0; i < 15; i++) {
-          if (bytes[i] != 0) return false;
-        }
-        return bytes[15] == 1;
-      } on FormatException {
-        return false;
-      }
-    }
-    return false;
-  }
+  /// ::1).
+  static bool isLoopbackHost(String host) => avsm.ServerAddress.isLoopbackHost(host);
 
-  /// Returns a user-facing problem with [token], or null when acceptable.
-  /// Tokens must be printable ASCII without whitespace so they cannot
-  /// inject extra HTTP headers, and follow the server's rules (32-512
-  /// letters, digits or `. _ ~ + / = -`, one token only).
-  static String? validateToken(String token) {
-    if (token.isEmpty) return 'Enter the API token.';
-    for (final c in token.codeUnits) {
-      if (c <= 0x20 || c >= 0x7F) {
-        return 'The token contains spaces or unsupported characters. '
-            'Paste it again without extra spaces or line breaks.';
-      }
-    }
-    if (token.contains(',')) {
-      return 'Enter only one token. Check that you copied only the token.';
-    }
-    if (token.length > maxTokenLength) {
-      return 'The token is too long (at most $maxTokenLength characters). '
-          'Check that you copied only the token.';
-    }
-    if (token.length < minTokenLength) {
-      return 'The token is too short (at least $minTokenLength characters). '
-          'Check that you copied all of it.';
-    }
-    for (final c in token.codeUnits) {
-      final ok = (c >= 0x30 && c <= 0x39) ||
-          (c >= 0x41 && c <= 0x5A) ||
-          (c >= 0x61 && c <= 0x7A) ||
-          '._~+/=-'.codeUnits.contains(c);
-      if (!ok) {
-        return 'The token contains a character the server never uses in '
-            'tokens (only letters, digits and . _ ~ + / = - are allowed). '
-            'Check that you copied only the token.';
-      }
-    }
-    return null;
-  }
+  /// Returns a user-facing problem with [token], or null when acceptable:
+  /// one token of 32 to 512 letters, digits or `. _ ~ + / = -`, so it
+  /// cannot inject extra HTTP headers.
+  static String? validateToken(String token) => avsm.ServerAddress.tokenProblem(token);
 
+  /// Closes the connection, unless it belongs to a signed-in session.
   void close() {
-    if (_ownsClient) _http.close();
+    if (_ownsClient) _api.close();
   }
 
   // ---------------------------------------------------------------- calls
@@ -815,155 +735,51 @@ class AnalyticsApiClient {
         suggestion: 'Choose a shorter date range or fewer rooms.',
       );
 
-  Uri _uri(List<String> path, Map<String, Object> query) => Uri(
-        scheme: baseUrl.scheme,
-        host: baseUrl.host,
-        port: baseUrl.hasPort ? baseUrl.port : null,
-        pathSegments: [...baseUrl.pathSegments.where((s) => s.isNotEmpty), ...path],
-        queryParameters: query.isEmpty ? null : query,
-      );
-
-  /// GET with automatic retries for short rate limits: a `429` with a
-  /// `Retry-After` of at most [maxAutomaticRetryAfter] is waited out (the
-  /// wait ends early on cancel) and retried up to [maxRateLimitRetries]
-  /// times, so a long download does not fail on a brief limit.
+  /// One GET through the shared client, which waits out short rate limits
+  /// (a `429` with a `Retry-After` of at most [maxAutomaticRetryAfter]) and
+  /// retries up to [maxRateLimitRetries] times, so a long download does not
+  /// fail on a brief limit. [cancel] aborts the request in flight and ends a
+  /// rate-limit wait early.
   Future<Map<String, Object?>> _getJson(
     List<String> path,
     Map<String, Object> query, {
     bool authenticated = true,
     CancellationToken? cancel,
   }) async {
-    for (var attempt = 0;; attempt++) {
-      try {
-        return await _getJsonOnce(path, query,
-            authenticated: authenticated, cancel: cancel);
-      } on ApiException catch (e) {
-        final wait = e.retryAfter;
-        if (e.kind != ApiErrorKind.tooManyRequests ||
-            wait == null ||
-            wait > maxAutomaticRetryAfter ||
-            attempt >= maxRateLimitRetries) {
-          rethrow;
-        }
-        cancel?.throwIfCancelled();
-        final sleeping = _sleep(wait);
-        if (cancel == null) {
-          await sleeping;
-        } else {
-          await Future.any([sleeping, cancel.whenCancelled]);
-          cancel.throwIfCancelled();
-        }
-      }
+    cancel?.throwIfCancelled();
+    try {
+      final j = await _api.getJson(path,
+          query: query, cancelled: cancel?.whenCancelled, authenticated: authenticated);
+      return j.raw;
+    } on avsm.ApiException catch (e) {
+      throw _translate(e);
     }
   }
 
-  /// One GET. [timeout] covers sending and reading the whole response, and
-  /// both the timeout and [cancel] abort the request in flight.
-  Future<Map<String, Object?>> _getJsonOnce(
-    List<String> path,
-    Map<String, Object> query, {
-    required bool authenticated,
-    CancellationToken? cancel,
-  }) async {
-    cancel?.throwIfCancelled();
-    final abort = Completer<void>();
-    void triggerAbort() {
-      if (!abort.isCompleted) abort.complete();
-    }
-
-    var timedOut = false;
-    final timer = Timer(timeout, () {
-      timedOut = true;
-      triggerAbort();
-    });
-    unawaited(cancel?.whenCancelled.then((_) => triggerAbort()));
-    final request = http.AbortableRequest('GET', _uri(path, query),
-        abortTrigger: abort.future)
-      ..followRedirects = false
-      ..headers['Accept'] = 'application/json';
-    if (authenticated) request.headers['Authorization'] = 'Bearer $_token';
-
-    http.Response response;
-    try {
-      final work = () async {
-        final streamed = await _http.send(request);
-        return http.Response.fromStream(streamed);
-      }();
-      // Do not depend on the client honouring the abort trigger: stop
-      // waiting as soon as it fires.
-      final aborted =
-          abort.future.then<http.Response>((_) => throw const _Aborted());
-      work.ignore();
-      aborted.ignore();
-      response = await Future.any([work, aborted]);
-    } catch (e) {
-      if (cancel != null && cancel.isCancelled) {
-        throw const ApiException(
-            ApiErrorKind.cancelled, 'Loading was cancelled.');
-      }
-      if (timedOut || e is TimeoutException) {
-        throw ApiException(ApiErrorKind.timeout,
+  /// The visualizer's wording for a failure the shared client reported.
+  ApiException _translate(avsm.ApiException e) {
+    switch (e.kind) {
+      case ApiErrorKind.cancelled:
+        return const ApiException(ApiErrorKind.cancelled, 'Loading was cancelled.');
+      case ApiErrorKind.timeout:
+        return ApiException(ApiErrorKind.timeout,
             'The Analytics API did not respond within ${timeout.inSeconds} seconds.',
-            suggestion:
-                'Check that the server is running and reachable, or choose a shorter date range.');
-      }
-      if (e is ApiException) rethrow;
-      if (e is http.ClientException) {
-        throw ApiException(ApiErrorKind.network,
-            'Could not connect to the Analytics API.',
+            suggestion: 'Check that the server is running and reachable, or choose a shorter date range.');
+      case ApiErrorKind.network:
+        return ApiException(ApiErrorKind.network, 'Could not connect to the Analytics API.',
             suggestion: networkSuggestion(baseUrl));
-      }
-      throw const ApiException(ApiErrorKind.network,
-          'Could not connect to the Analytics API.',
-          suggestion:
-              'Check the address and port and that the server is reachable.');
-    } finally {
-      timer.cancel();
+      case ApiErrorKind.redirect:
+        return ApiException(ApiErrorKind.redirect, 'The server answered with a redirect instead of data.',
+            statusCode: e.statusCode,
+            suggestion: 'Enter the final address of the Analytics API (for example '
+                'https:// instead of http://). Redirects are not followed so the '
+                'token is never sent to another server.');
+      case ApiErrorKind.invalidResponse:
+        return ApiException(ApiErrorKind.invalidResponse, e.message);
+      default:
+        break;
     }
-    cancel?.throwIfCancelled();
-
-    final status = response.statusCode;
-    if (status >= 300 && status < 400) {
-      throw ApiException(ApiErrorKind.redirect,
-          'The server answered with a redirect instead of data.',
-          statusCode: status,
-          suggestion:
-              'Enter the final address of the Analytics API (for example '
-              'https:// instead of http://). Redirects are not followed so the '
-              'token is never sent to another server.');
-    }
-    if (status < 200 || status >= 300) {
-      throw _errorFromResponse(response);
-    }
-    Object? decoded;
-    try {
-      decoded = jsonDecode(utf8.decode(response.bodyBytes));
-    } on FormatException {
-      throw _invalid('the response was not JSON');
-    }
-    if (decoded is! Map) throw _invalid('the response was not a JSON object');
-    return decoded.cast<String, Object?>();
-  }
-
-  static const bool _isWeb = bool.fromEnvironment('dart.library.js_interop');
-
-  /// Suggestion for a failed connection to [baseUrl]. On the web, a
-  /// redirect, a CORS refusal and a blocked http:// request all look the
-  /// same to the app, so an http:// address also gets an HTTPS hint.
-  static String networkSuggestion(Uri baseUrl, {bool isWeb = _isWeb}) {
-    const base = 'Check the address and port, your network or VPN connection '
-        'and any firewall.';
-    if (!isWeb) return base;
-    final https = baseUrl.scheme == 'http'
-        ? ' If the server uses HTTPS or redirects to https://, enter the '
-            'https:// address instead.'
-        : '';
-    return "$base In a web browser the server must also list this app's "
-        'address in API_CORS_ORIGINS.$https';
-  }
-
-  static ApiException _errorFromResponse(http.Response response) {
-    final status = response.statusCode;
+    final status = e.statusCode;
     if (status == 414 || status == 431) {
       // Plain-text answer from Go or from a proxy such as nginx.
       return ApiException(
@@ -975,78 +791,30 @@ class AnalyticsApiClient {
             'administrator can also raise the proxy header size limit.',
       );
     }
-    String? code;
-    String? serverMessage;
-    try {
-      // RFC 9457 problem details: `code` is the server's extension member
-      // and `detail` the human-readable explanation.
-      final j = jsonDecode(utf8.decode(response.bodyBytes));
-      if (j is Map) {
-        if (j['code'] is String) code = j['code'] as String;
-        if (j['detail'] is String) serverMessage = j['detail'] as String;
-      }
-    } catch (_) {
-      // Not a JSON error body (for example a proxy error page): fall back
-      // to the status code.
-    }
-    final kind = _kindFor(code, status);
-    Duration? retryAfter;
-    final ra = int.tryParse(response.headers['retry-after']?.trim() ?? '');
-    if (ra != null && ra >= 0) retryAfter = Duration(seconds: ra);
-    final (message, suggestion) = _describe(kind, retryAfter);
-    final detail = serverMessage == null || serverMessage.isEmpty
-        ? ''
-        : ' Server says: "${_sanitize(serverMessage)}".';
-    return ApiException(kind, '$message$detail',
-        statusCode: status,
-        code: code,
-        suggestion: suggestion,
-        retryAfter: retryAfter);
+    final (message, suggestion) = _describe(e.kind, e.retryAfter);
+    final serverMessage = e.detail;
+    final detail = serverMessage == null || serverMessage.isEmpty ? '' : ' Server says: "$serverMessage".';
+    return ApiException(e.kind, '$message$detail',
+        statusCode: status, code: e.code, suggestion: suggestion, retryAfter: e.retryAfter);
   }
 
-  static String _sanitize(String s) {
-    final cleaned = s.replaceAll(RegExp(r'[\x00-\x1F\x7F]'), ' ');
-    return cleaned.length > 200 ? '${cleaned.substring(0, 200)}…' : cleaned;
-  }
+  static const bool _isWeb = bool.fromEnvironment('dart.library.js_interop');
 
-  static ApiErrorKind _kindFor(String? code, int status) {
-    switch (code) {
-      case 'bad_request':
-        return ApiErrorKind.badRequest;
-      case 'unauthorized':
-        return ApiErrorKind.unauthorized;
-      case 'forbidden':
-        return ApiErrorKind.forbidden;
-      case 'not_found':
-        return ApiErrorKind.notFound;
-      case 'method_not_allowed':
-        return ApiErrorKind.methodNotAllowed;
-      case 'too_many_requests':
-        return ApiErrorKind.tooManyRequests;
-      case 'internal':
-        return ApiErrorKind.internal;
-      case 'unavailable':
-        return ApiErrorKind.unavailable;
-    }
-    switch (status) {
-      case 400:
-        return ApiErrorKind.badRequest;
-      case 401:
-        return ApiErrorKind.unauthorized;
-      case 403:
-        return ApiErrorKind.forbidden;
-      case 404:
-        return ApiErrorKind.notFound;
-      case 405:
-        return ApiErrorKind.methodNotAllowed;
-      case 429:
-        return ApiErrorKind.tooManyRequests;
-      case 502:
-      case 503:
-      case 504:
-        return ApiErrorKind.unavailable;
-    }
-    return status >= 500 ? ApiErrorKind.internal : ApiErrorKind.unknown;
+  /// Suggestion for a failed connection to [baseUrl]. On the web, a
+  /// redirect, a CORS refusal, a Content Security Policy block and a blocked
+  /// http:// request all look the same to the app, so an http:// address
+  /// also gets an HTTPS hint.
+  static String networkSuggestion(Uri baseUrl, {bool isWeb = _isWeb}) {
+    const base = 'Check the address and port, your network or VPN connection '
+        'and any firewall.';
+    if (!isWeb) return base;
+    final https = baseUrl.scheme == 'http'
+        ? ' If the server uses HTTPS or redirects to https://, enter the '
+            'https:// address instead.'
+        : '';
+    return '$base In a web browser, open the visualizer from the server itself '
+        '(the server address followed by /visualizer/). A copy hosted on another '
+        "site needs the server to list that site's address in API_CORS_ORIGINS.$https";
   }
 
   static (String, String?) _describe(ApiErrorKind kind, Duration? retryAfter) {
@@ -1058,15 +826,18 @@ class AnalyticsApiClient {
         );
       case ApiErrorKind.unauthorized:
         return (
-          'The token was missing or not in the expected format.',
-          'Enter the API token your server administrator gave you: one '
+          'You are signed out, or the token was missing or not in the expected format.',
+          'Sign in again, or enter the API token your server administrator gave you: one '
               'token, without spaces or line breaks.'
         );
+      case ApiErrorKind.invalidCredentials:
+        return ('The username or password is not correct.', null);
       case ApiErrorKind.forbidden:
         return (
           'Access was denied.',
           'Check that the token is correct and current, and that this '
-              "computer's network is allowed by API_ALLOWED_NET."
+              "computer's network is allowed by API_ALLOWED_NET (DASHBOARD_ALLOWED_NET "
+              'when you sign in with a user account).'
         );
       case ApiErrorKind.notFound:
         return (
@@ -1086,7 +857,8 @@ class AnalyticsApiClient {
         }
         return (
           'Too many requests or failed sign-in attempts.',
-          'Wait $wait and try again. Repeated wrong tokens temporarily block your address.'
+          'Wait $wait and try again. Repeated wrong tokens or passwords temporarily block your '
+              'address.'
         );
       case ApiErrorKind.internal:
         return (
@@ -1104,12 +876,7 @@ class AnalyticsApiClient {
   }
 
   /// `1 second`, `30 seconds`, `1 minute`, `15 minutes` (rounded up).
-  static String waitText(Duration d) {
-    final s = d.inSeconds < 0 ? 0 : d.inSeconds;
-    if (s < 60) return s == 1 ? '1 second' : '$s seconds';
-    final m = (s + 59) ~/ 60;
-    return m == 1 ? '1 minute' : '$m minutes';
-  }
+  static String waitText(Duration d) => avsm.ApiException.waitText(d);
 
   static ApiException _invalid(String why) => ApiException(
         ApiErrorKind.invalidResponse,
@@ -1163,9 +930,4 @@ class _HeartbeatPage {
   const _HeartbeatPage(this.buckets, this.truncated);
   final List<HeartbeatBucket> buckets;
   final bool truncated;
-}
-
-/// Internal marker: the abort trigger fired before a response arrived.
-class _Aborted implements Exception {
-  const _Aborted();
 }

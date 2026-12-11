@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:avsm_client/avsm_client.dart' show CaCertificate;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
@@ -12,9 +13,13 @@ import 'package:metrics_visualizer/state/navigation_state.dart';
 import 'package:metrics_visualizer/ui/screens/about_screen.dart' show aboutTokenStorage;
 import 'package:metrics_visualizer/ui/screens/data_source_screen.dart';
 
+import '../fake_session_server.dart';
 import 'ui_test_helpers.dart';
 
 const token = 'test-token-0123456789abcdefghijklmnopqrstuv';
+
+/// The API card with "API token" chosen instead of a user account.
+const tokenMode = <String, Object>{'v1.apiUseAccount': false};
 
 Finder field(String label) => find.ancestor(of: find.text(label), matching: find.byType(TextFormField));
 
@@ -66,10 +71,10 @@ void main() {
   });
 
   testWidgets('API form validates input and explains errors in text', (tester) async {
-    await pumpApp(tester, size: tallSize);
+    await pumpApp(tester, size: tallSize, prefs: tokenMode);
     await tester.tap(button('Load data'));
     await pumpFrames(tester, 2);
-    expect(find.text('Enter the Analytics API address.'), findsOneWidget);
+    expect(find.text('Enter the server address.'), findsOneWidget);
     expect(find.text('Enter the API token.'), findsOneWidget);
 
     await tester.enterText(field('API address'), 'avsm.example.edu');
@@ -121,7 +126,7 @@ void main() {
 
   for (final size in [narrowSize, const Size(700, 900)]) {
     testWidgets('API field errors are not cut off at 200% text (${size.width.toInt()} px)', (tester) async {
-      await pumpApp(tester, size: size, textScale: 2.0);
+      await pumpApp(tester, size: size, textScale: 2.0, prefs: tokenMode);
       // Helper text first (it is replaced by the error once validated).
       for (final helper in ['Kept in memory only', 'The address your administrator gave you']) {
         expect(tester.renderObject<RenderParagraph>(find.textContaining(helper)).didExceedMaxLines, isFalse,
@@ -161,7 +166,7 @@ void main() {
   });
 
   testWidgets('token can be shown and hidden', (tester) async {
-    await pumpApp(tester, size: tallSize);
+    await pumpApp(tester, size: tallSize, prefs: tokenMode);
     EditableText token() => tester.widget<EditableText>(
         find.descendant(of: field('API token'), matching: find.byType(EditableText)));
     expect(token().obscureText, isTrue);
@@ -174,7 +179,7 @@ void main() {
   });
 
   testWidgets('test connection reports success and enables room choice', (tester) async {
-    final t = await pumpApp(tester, size: tallSize, httpClient: fakeServer());
+    final t = await pumpApp(tester, size: tallSize, httpClient: fakeServer(), prefs: tokenMode);
     await tester.enterText(field('API address'), 'https://avsm.example.edu:8081/');
     await tester.enterText(field('API token'), token);
     await tester.tap(button('Test connection'));
@@ -186,7 +191,7 @@ void main() {
   });
 
   testWidgets('connection failures are shown with the reason', (tester) async {
-    await pumpApp(tester, size: tallSize, httpClient: fakeServer(status: 403));
+    await pumpApp(tester, size: tallSize, httpClient: fakeServer(status: 403), prefs: tokenMode);
     await tester.enterText(field('API address'), 'https://avsm.example.edu');
     await tester.enterText(field('API token'), token);
     await tester.tap(button('Test connection'));
@@ -196,7 +201,7 @@ void main() {
   });
 
   testWidgets('loading from the API remembers the token only when asked', (tester) async {
-    final t = await pumpApp(tester, size: tallSize, httpClient: fakeServer());
+    final t = await pumpApp(tester, size: tallSize, httpClient: fakeServer(), prefs: tokenMode);
     await tester.enterText(field('API address'), 'https://avsm.example.edu');
     await tester.enterText(field('API token'), token);
     await tester.tap(find.text('Remember token on this computer'));
@@ -330,7 +335,7 @@ void main() {
 
   group('large downloads', () {
     Future<TestApp> fillForm(WidgetTester tester, MockClient server) async {
-      final t = await pumpApp(tester, size: tallSize, httpClient: server);
+      final t = await pumpApp(tester, size: tallSize, httpClient: server, prefs: tokenMode);
       await tester.enterText(field('API address'), 'https://avsm.example.edu');
       await tester.enterText(field('API token'), token);
       return t;
@@ -457,5 +462,123 @@ void main() {
     expect(dataNotes(ds, null), ['Dates were read day first.']);
     expect(dataNotes(ds, ['Dates were read day first.', 'Invalid pattern.']),
         ['Dates were read day first.', 'Invalid pattern.']);
+  });
+
+  group('user account', () {
+    Finder textField(String label) => find.ancestor(of: find.text(label), matching: find.byType(TextField));
+
+    testWidgets('signs in, loads data with the session and signs out', (tester) async {
+      final t = await pumpApp(tester, size: tallSize, httpClient: fakeSessionServer());
+      expect(find.text('User account'), findsOneWidget);
+      expect(textField('Password'), findsOneWidget);
+      expect(field('API token'), findsNothing);
+      // Nothing can be tested or loaded before signing in.
+      expect(tester.widget<ButtonStyleButton>(button('Load data')).onPressed, isNull);
+      expect(tester.widget<ButtonStyleButton>(button('Test connection')).onPressed, isNull);
+
+      await tester.enterText(field('API address'), 'https://avsm.example.edu:8443');
+      await tester.tap(button('Sign in'));
+      await pumpFrames(tester, 2);
+      expect(find.text('Enter your username and password.'), findsOneWidget);
+
+      await tester.enterText(textField('Username'), 'tester');
+      await tester.enterText(textField('Password'), 'wrong password');
+      await tester.tap(button('Sign in'));
+      await pumpFrames(tester, 3);
+      expect(find.text('The username or password is not correct.'), findsOneWidget);
+      expect(tester.takeAnnouncements().map((a) => a.message), contains(startsWith('Sign-in failed.')));
+      expect(tester.widget<TextField>(textField('Password')).controller!.text, isEmpty);
+
+      await tester.enterText(textField('Password'), fakePassword);
+      await tester.tap(button('Sign in'));
+      await pumpFrames(tester, 3);
+      expect(find.text('Signed in as tester.'), findsOneWidget);
+      expect(textField('Password'), findsNothing);
+      final load = tester.widget<ButtonStyleButton>(button('Load data'));
+      expect(load.focusNode!.hasPrimaryFocus, isTrue, reason: 'focus moves on from the sign-in fields');
+      await expectMeetsA11yGuidelines(tester);
+
+      await tester.tap(button('Load data'));
+      await settleWork(tester, t);
+      expect(t.app.hasData, isTrue);
+      expect(t.tokens.entry, isNull);
+      expect(t.settings.apiUseAccount, isNull, reason: 'the default was never changed');
+
+      t.navigation.goTo(AppDestination.dataSource);
+      await pumpFrames(tester, 3);
+      await tester.tap(button('Sign out'));
+      await pumpFrames(tester, 3);
+      expect(find.text('Signed in as tester.'), findsNothing);
+      final username = tester.widget<TextField>(textField('Username'));
+      expect(username.focusNode!.hasPrimaryFocus, isTrue);
+      expect(username.controller!.text, 'tester', reason: 'the username is remembered, the password never');
+    });
+
+    testWidgets('the choice between account and token is kept', (tester) async {
+      final t = await pumpApp(tester, size: tallSize);
+      await tester.tap(find.text('API token'));
+      await pumpFrames(tester, 2);
+      expect(field('API token'), findsOneWidget);
+      expect(textField('Password'), findsNothing);
+      expect(t.settings.apiUseAccount, isFalse);
+    });
+
+    testWidgets('the account form fits a narrow window at 200% text', (tester) async {
+      await pumpApp(tester, size: narrowSize, textScale: 2.0);
+      expect(textField('Password'), findsOneWidget);
+      await expectMeetsA11yGuidelines(tester);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('a server certificate authority is trusted only after its fingerprint is shown', (tester) async {
+      final ca = CaCertificate.parse('-----BEGIN CERTIFICATE-----\n${base64.encode(List.filled(96, 7))}\n-----END CERTIFICATE-----');
+      final asked = <Uri>[];
+      final previous = caDownloader;
+      caDownloader = (url) async {
+        asked.add(url);
+        return ca;
+      };
+      addTearDown(() => caDownloader = previous);
+      final t = await pumpApp(tester, size: tallSize);
+      await tester.enterText(field('API address'), 'https://avsm.example.edu:8443');
+
+      await tester.tap(find.text("Trust the server's own certificate…"));
+      await pumpFrames(tester, 3);
+      expect(asked.single.toString(), 'https://avsm.example.edu:8443');
+      expect(find.text(ca.sha256Fingerprint), findsOneWidget);
+      expect(Focus.of(tester.element(find.text('Cancel'))).hasFocus, isTrue, reason: 'the safe choice has focus');
+      await tester.tap(find.text('Cancel'));
+      await pumpFrames(tester, 3);
+      expect(t.settings.trustedCa, isNull);
+
+      await tester.tap(find.text("Trust the server's own certificate…"));
+      await pumpFrames(tester, 3);
+      await tester.tap(find.text('They match: trust it'));
+      await pumpFrames(tester, 3);
+      expect(t.settings.trustedCa!.pem, ca.pem);
+      expect(find.textContaining('Trusted server certificate authority ${ca.sha256Fingerprint.substring(0, 11)}'),
+          findsOneWidget);
+      expect(Focus.of(tester.element(find.text('Remove'))).hasFocus, isTrue,
+          reason: 'focus moves to the control that replaced the trust button');
+
+      await tester.tap(button('Remove'));
+      await pumpFrames(tester, 2);
+      expect(t.settings.trustedCa, isNull);
+      expect(Focus.of(tester.element(find.text("Trust the server's own certificate…"))).hasFocus, isTrue);
+    });
+  });
+
+  test('on the web, sign-in needs the server the page came from', () {
+    final page = Uri.parse('https://avsm.example.edu:8443/visualizer/#/data');
+    expect(servedFromServer(isWeb: true, page: page).toString(), 'https://avsm.example.edu:8443');
+    expect(servedFromServer(isWeb: true, page: Uri.parse('https://intranet.example.edu/av/')), isNull);
+    expect(servedFromServer(isWeb: false, page: page), isNull);
+
+    expect(accountSignInPossible(Uri.parse('https://avsm.example.edu:8443'), isWeb: true, page: page), isTrue);
+    expect(accountSignInPossible(Uri.parse('https://AVSM.example.edu:8443/'), isWeb: true, page: page), isTrue);
+    expect(accountSignInPossible(Uri.parse('https://avsm.example.edu'), isWeb: true, page: page), isFalse);
+    expect(accountSignInPossible(Uri.parse('https://other.example.edu:8443'), isWeb: true, page: page), isFalse);
+    expect(accountSignInPossible(null, isWeb: true, page: page), isFalse);
+    expect(accountSignInPossible(Uri.parse('https://other.example.edu'), isWeb: false), isTrue);
   });
 }

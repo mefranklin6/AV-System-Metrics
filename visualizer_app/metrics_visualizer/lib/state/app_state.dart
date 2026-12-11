@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:ui' show FlutterView, PlatformDispatcher, TextDirection;
 
+import 'package:avsm_client/avsm_client.dart' as avsm;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/semantics.dart';
@@ -33,8 +34,16 @@ typedef DemoRunner = Future<Dataset> Function();
 /// Lets the user choose a file; returns null when cancelled.
 typedef FilePickRunner = Future<PickedFile?> Function();
 
-/// Creates an API client (injectable for tests).
+/// Creates an API client for a token (injectable for tests).
 typedef ApiClientFactory = AnalyticsApiClient Function(Uri baseUrl, String token);
+
+/// Creates the connection a user account signs in through (injectable for
+/// tests). [trustedCa] is the server certificate authority the person chose
+/// to trust, if any.
+typedef SessionClientFactory = avsm.AvsmClient Function(Uri baseUrl, CaCertificate? trustedCa);
+
+/// Downloads take longer than the shared client's default timeout allows.
+const Duration apiRequestTimeout = Duration(seconds: 45);
 
 /// A file chosen by the user.
 class PickedFile {
@@ -139,6 +148,7 @@ class AppState extends ChangeNotifier {
     DemoRunner? demoRunner,
     FilePickRunner? filePicker,
     ApiClientFactory? apiClientFactory,
+    SessionClientFactory? sessionClientFactory,
     TokenStore? tokenStore,
     Announcer? announcer,
   })  : _analysisRunner = analysisRunner ?? _defaultAnalysisRunner,
@@ -147,7 +157,9 @@ class AppState extends ChangeNotifier {
         _demoRunner = demoRunner ?? _defaultDemoRunner,
         _filePicker = filePicker ?? _defaultFilePicker,
         _apiClientFactory = apiClientFactory ??
-            ((url, token) => AnalyticsApiClient(baseUrl: url, token: token)),
+            ((url, token) => AnalyticsApiClient(baseUrl: url, token: token, trustedCa: settings.trustedCa)),
+        _sessionClientFactory = sessionClientFactory ??
+            ((url, ca) => avsm.AvsmClient(baseUrl: url, trustedCa: ca, timeout: apiRequestTimeout)),
         tokenStore = tokenStore ?? SecureTokenStore(),
         _legacyTokenBaseUrl = _parseSavedBaseUrl(settings.apiBaseUrl),
         _announce = announcer ?? _defaultAnnouncer {
@@ -162,6 +174,7 @@ class AppState extends ChangeNotifier {
   final DemoRunner _demoRunner;
   final FilePickRunner _filePicker;
   final ApiClientFactory _apiClientFactory;
+  final SessionClientFactory _sessionClientFactory;
   final Announcer _announce;
 
   static final NumberFormat _count = NumberFormat.decimalPattern();
@@ -288,34 +301,35 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  /// Downloads [from, to) from the Analytics API. When [rememberToken] is
-  /// true the token is saved in the system credential store (this browser
-  /// tab's session on the web) for [baseUrl]'s origin, otherwise any saved
-  /// token is deleted.
+  /// Downloads [from, to) from the Analytics API, with [token] or, when it
+  /// is null, with the account signed in to [baseUrl] (see [signIn]). When
+  /// [rememberToken] is true the token is saved in the system credential
+  /// store (this browser tab's session on the web) for [baseUrl]'s origin,
+  /// otherwise any saved token is deleted.
   ///
   /// The remembered token is never sent to an origin other than the one it
   /// was saved for: such a request fails before anything is sent.
   Future<void> loadFromApi({
     required Uri baseUrl,
-    required String token,
+    String? token,
     required DateTime from,
     required DateTime to,
     Set<String>? clients,
     bool rememberToken = false,
   }) async {
     if (_isLoading) return;
-    if (!await _tokenMayBeSentTo(token, baseUrl)) {
+    if (token != null && !await _tokenMayBeSentTo(token, baseUrl)) {
       final e = withheldTokenError(baseUrl);
       _setError(AppError('Could not load data from the Analytics API', e.message, suggestion: e.suggestion));
       return;
     }
-    await _rememberToken(token, rememberToken, baseUrl);
+    if (token != null) await _rememberToken(token, rememberToken, baseUrl);
     final cancel = CancellationToken();
     _apiCancel = cancel;
     _beginLoad('Connecting to ${baseUrl.host}');
     AnalyticsApiClient? client;
     try {
-      client = _apiClientFactory(baseUrl, token);
+      client = _clientFor(baseUrl, token);
       final ds = await client.loadDataset(
         from: from,
         to: to,
@@ -334,8 +348,7 @@ class AppState extends ChangeNotifier {
       if (e.kind == ApiErrorKind.cancelled) {
         _cancelledLoad();
       } else {
-        _failLoad(AppError('Could not load data from the Analytics API', e.message,
-            suggestion: e.suggestion));
+        _failLoad(_apiError(e, token));
       }
     } on ArgumentError catch (e) {
       _failLoad(AppError('Could not load data from the Analytics API', '${e.message}'));
@@ -359,13 +372,13 @@ class AppState extends ChangeNotifier {
   /// not start the download.
   Future<int?> estimateApiDownload({
     required Uri baseUrl,
-    required String token,
+    String? token,
     required DateTime from,
     required DateTime to,
     Set<String>? clients,
   }) async {
     if (_isLoading) return null;
-    if (!await _tokenMayBeSentTo(token, baseUrl)) {
+    if (token != null && !await _tokenMayBeSentTo(token, baseUrl)) {
       final e = withheldTokenError(baseUrl);
       _setError(AppError('Could not load data from the Analytics API', e.message, suggestion: e.suggestion));
       return null;
@@ -375,7 +388,7 @@ class AppState extends ChangeNotifier {
     _beginLoad('Checking the size of the download from ${baseUrl.host}');
     AnalyticsApiClient? client;
     try {
-      client = _apiClientFactory(baseUrl, token);
+      client = _clientFor(baseUrl, token);
       final count = await client.estimateEventCount(from: from, to: to, clients: clients, cancel: cancel);
       cancel.throwIfCancelled();
       _isLoading = false;
@@ -388,8 +401,7 @@ class AppState extends ChangeNotifier {
       if (e.kind == ApiErrorKind.cancelled) {
         _cancelledLoad();
       } else {
-        _failLoad(AppError('Could not load data from the Analytics API', e.message,
-            suggestion: e.suggestion));
+        _failLoad(_apiError(e, token));
       }
     } on ArgumentError catch (e) {
       _failLoad(AppError('Could not load data from the Analytics API', '${e.message}'));
@@ -416,20 +428,144 @@ class AppState extends ChangeNotifier {
   /// client list; throws [ApiException] / [ArgumentError] on failure.
   Future<(ApiInfo, List<ApiClientSummary>)> testApiConnection({
     required Uri baseUrl,
-    required String token,
+    String? token,
     DateTime? from,
     DateTime? to,
   }) async {
-    if (!await _tokenMayBeSentTo(token, baseUrl)) throw withheldTokenError(baseUrl);
-    final client = _apiClientFactory(baseUrl, token);
+    if (token != null && !await _tokenMayBeSentTo(token, baseUrl)) throw withheldTokenError(baseUrl);
+    final client = _clientFor(baseUrl, token);
     try {
       final info = await client.info();
       final clients = await client.clients(from: from, to: to);
       return (info, clients);
+    } on ApiException catch (e) {
+      if (token == null && e.kind == ApiErrorKind.unauthorized) _sessionEnded();
+      rethrow;
     } finally {
       client.close();
     }
   }
+
+  // ------------------------------------------------------------- sign-in
+
+  avsm.AvsmClient? _session;
+  avsm.Session? _sessionUser;
+  String? _sessionNotice;
+
+  /// The signed-in user, or null.
+  avsm.Session? get signedInUser => _sessionUser;
+
+  /// The server the user is signed in to, or null.
+  Uri? get signedInBaseUrl => _sessionUser == null ? null : _session?.baseUrl;
+
+  /// Why the user was signed out, until the next sign-in.
+  String? get sessionNotice => _sessionNotice;
+
+  /// True when the signed-in session belongs to [baseUrl].
+  bool isSignedInTo(Uri baseUrl) => _sessionUser != null && _session?.baseUrl == baseUrl;
+
+  /// Signs in to [baseUrl] with a user account. Returns a message for
+  /// people when it fails. The password is never stored.
+  Future<String?> signIn(Uri baseUrl, String username, String password) async {
+    final client = _sessionClientFactory(baseUrl, settings.trustedCa);
+    try {
+      final user = await client.login(username, password);
+      await settings.setApiUsername(username);
+      _setSession(client, user);
+      _announce('Signed in as ${user.username}.');
+      return null;
+    } on avsm.ApiException catch (e) {
+      client.close();
+      return signInMessage(e);
+    }
+  }
+
+  /// Web: picks up a session the browser already holds for [baseUrl], such
+  /// as one from the Monitoring Dashboard on the same server. Returns true
+  /// when signed in.
+  Future<bool> restoreSession(Uri baseUrl) async {
+    if (isSignedInTo(baseUrl)) return true;
+    final client = _sessionClientFactory(baseUrl, settings.trustedCa);
+    try {
+      final user = await client.session();
+      if (user != null) {
+        _setSession(client, user);
+        return true;
+      }
+    } on avsm.ApiException {
+      // Not signed in; the person can sign in.
+    }
+    client.close();
+    return false;
+  }
+
+  /// Signs out on the server and forgets the session.
+  Future<void> signOut() async {
+    final client = _session;
+    if (client == null) return;
+    try {
+      await client.logout();
+    } on avsm.ApiException {
+      // Signed out here either way.
+    }
+    _endSession(null);
+    _announce('Signed out.');
+  }
+
+  void _setSession(avsm.AvsmClient client, avsm.Session user) {
+    _session?.close();
+    _session = client;
+    _sessionUser = user;
+    _sessionNotice = null;
+    notifyListeners();
+  }
+
+  void _endSession(String? notice) {
+    _session?.close();
+    _session = null;
+    _sessionUser = null;
+    _sessionNotice = notice;
+    notifyListeners();
+  }
+
+  /// The server no longer accepts the session (expired, signed out
+  /// elsewhere, or the account was disabled).
+  void _sessionEnded() => _endSession('Your session has ended. Sign in again.');
+
+  /// A history client for [token], or for the signed-in session when
+  /// [token] is null.
+  AnalyticsApiClient _clientFor(Uri baseUrl, String? token) {
+    if (token != null) return _apiClientFactory(baseUrl, token);
+    final session = _session;
+    if (session == null || !isSignedInTo(baseUrl)) {
+      throw const ApiException(ApiErrorKind.unauthorized, 'You are not signed in to this server.',
+          suggestion: 'Sign in with your user account, or use an API token.');
+    }
+    return AnalyticsApiClient.session(session);
+  }
+
+  AppError _apiError(ApiException e, String? token) {
+    if (token == null && e.kind == ApiErrorKind.unauthorized && _session != null) {
+      _sessionEnded();
+      return const AppError('Could not load data from the Analytics API',
+          'Your session has ended.', suggestion: 'Sign in again and load the data.');
+    }
+    return AppError('Could not load data from the Analytics API', e.message, suggestion: e.suggestion);
+  }
+
+  /// A sign-in failure, written for people.
+  static String signInMessage(avsm.ApiException e) => switch (e.kind) {
+        ApiErrorKind.invalidCredentials => 'The username or password is not correct.',
+        ApiErrorKind.tooManyRequests => e.message,
+        ApiErrorKind.forbidden => 'The server refused the sign-in. This network may not be allowed '
+            'to sign in (DASHBOARD_ALLOWED_NET on the server).',
+        ApiErrorKind.network => kIsWeb
+            ? 'Could not reach the server.'
+            : 'Could not reach the server. Check the address and your network. If the server uses a '
+                'certificate from its own certificate authority, trust that certificate first.',
+        ApiErrorKind.notFound => 'This server does not offer sign-in. Check the address, or use an API token.',
+        _ => e.detail ?? e.message,
+      };
 
   /// Cancels an API download in progress.
   void cancelLoad() => _apiCancel?.cancel();
@@ -728,6 +864,7 @@ class AppState extends ChangeNotifier {
 
   @override
   void dispose() {
+    _session?.close();
     _disposed = true;
     settings.removeListener(_onSettingsChanged);
     _apiCancel?.cancel();

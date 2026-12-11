@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:avsm_client/avsm_client.dart' show CaCertificate;
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -45,6 +46,9 @@ class SettingsState extends ChangeNotifier {
   static const _kExclude = 'v1.excludeClients';
   static const _kApiUrl = 'v1.apiBaseUrl';
   static const _kRemember = 'v1.rememberApiToken';
+  static const _kUseAccount = 'v1.apiUseAccount';
+  static const _kUsername = 'v1.apiUsername';
+  static const _kTrustedCa = 'v1.trustedCaPem';
 
   static const double minTextScale = 1.0;
   static const double maxTextScale = 2.0;
@@ -61,6 +65,9 @@ class SettingsState extends ChangeNotifier {
   Set<String> _excludeClients = defaultExcludeClients;
   String _apiBaseUrl = '';
   bool _rememberApiToken = false;
+  bool? _apiUseAccount;
+  String _apiUsername = '';
+  CaCertificate? _trustedCa;
 
   ThemeMode get themeMode => _themeMode;
   bool get highContrast => _highContrast;
@@ -86,6 +93,17 @@ class SettingsState extends ChangeNotifier {
   String get apiBaseUrl => _apiBaseUrl;
   bool get rememberApiToken => _rememberApiToken;
 
+  /// True to sign in with a user account, false to use an API token, null
+  /// when the person has not chosen yet.
+  bool? get apiUseAccount => _apiUseAccount;
+
+  /// The last username that signed in (never the password).
+  String get apiUsername => _apiUsername;
+
+  /// Desktop: a server certificate authority the person chose to trust,
+  /// such as the one a server with TLS_MODE=self-signed creates.
+  CaCertificate? get trustedCa => _trustedCa;
+
   void _readAll() {
     final p = _prefs;
     _themeMode = _enumByName(ThemeMode.values, p.getString(_kThemeMode), ThemeMode.system);
@@ -100,6 +118,14 @@ class SettingsState extends ChangeNotifier {
     _excludeClients = excluded == null ? defaultExcludeClients : excluded.toSet();
     _apiBaseUrl = p.getString(_kApiUrl) ?? '';
     _rememberApiToken = p.getBool(_kRemember) ?? false;
+    _apiUseAccount = p.getBool(_kUseAccount);
+    _apiUsername = p.getString(_kUsername) ?? '';
+    final pem = p.getString(_kTrustedCa);
+    try {
+      _trustedCa = pem == null || pem.isEmpty ? null : CaCertificate.parse(pem);
+    } on FormatException {
+      _trustedCa = null;
+    }
   }
 
   static T _enumByName<T extends Enum>(List<T> values, String? name, T fallback) {
@@ -214,9 +240,33 @@ class SettingsState extends ChangeNotifier {
     return _save(_kRemember, value);
   }
 
+  Future<void> setApiUseAccount(bool value) {
+    if (value == _apiUseAccount) return Future.value();
+    _apiUseAccount = value;
+    return _save(_kUseAccount, value);
+  }
+
+  Future<void> setApiUsername(String username) {
+    final trimmed = username.trim();
+    if (trimmed == _apiUsername) return Future.value();
+    _apiUsername = trimmed;
+    return _save(_kUsername, trimmed);
+  }
+
+  /// Trusts [ca] (or nothing, when null) for later connections.
+  Future<void> setTrustedCa(CaCertificate? ca) {
+    if (ca?.pem == _trustedCa?.pem) return Future.value();
+    _trustedCa = ca;
+    if (ca == null) {
+      notifyListeners();
+      return _prefs.remove(_kTrustedCa);
+    }
+    return _save(_kTrustedCa, ca.pem);
+  }
+
   /// Restores every display and analysis setting to its default. The API
-  /// address and the "remember token" choice are kept because they are
-  /// connection details, not preferences.
+  /// address, the sign-in choices and the trusted certificate authority are
+  /// kept because they are connection details, not preferences.
   Future<void> resetToDefaults() async {
     _themeMode = ThemeMode.system;
     _highContrast = false;

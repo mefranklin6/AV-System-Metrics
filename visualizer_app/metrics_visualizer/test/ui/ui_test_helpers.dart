@@ -1,3 +1,4 @@
+import 'package:avsm_client/avsm_client.dart' show AvsmClient;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -68,6 +69,7 @@ Future<TestApp> pumpApp(
       return null;
     },
     apiClientFactory: (url, token) => AnalyticsApiClient(baseUrl: url, token: token, httpClient: httpClient),
+    sessionClientFactory: (url, ca) => AvsmClient(baseUrl: url, httpClient: httpClient, trustedCa: ca),
     tokenStore: tokens,
     announcer: (m, {assertive = false}) => t.announcements.add(m),
   );

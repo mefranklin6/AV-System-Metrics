@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:avsm_client/avsm_client.dart' show AvsmClient;
 import 'package:material_ui/material_ui.dart' show ThemeMode;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -15,6 +16,8 @@ import 'package:metrics_visualizer/data/token_store.dart';
 import 'package:metrics_visualizer/state/app_state.dart';
 import 'package:metrics_visualizer/state/settings_state.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+import '../fake_session_server.dart';
 
 const token = 'test-token-0123456789abcdefghijklmnopqrstuv';
 
@@ -32,6 +35,7 @@ class Harness {
       demoRunner: () async => generateDemoDataset(end: DateTime.utc(2026, 11, 10), weeks: 3),
       filePicker: () async => picked,
       apiClientFactory: (url, t) => AnalyticsApiClient(baseUrl: url, token: t, httpClient: httpClient),
+      sessionClientFactory: (url, ca) => AvsmClient(baseUrl: url, httpClient: httpClient, trustedCa: ca),
       tokenStore: tokens,
       announcer: (m, {assertive = false}) => announcements.add((m, assertive)),
     );
@@ -455,6 +459,85 @@ void main() {
       expect(h.app.error, isNull);
       expect(h.app.isLoading, isFalse);
       expect(h.announcements.last.$1, 'Loading cancelled.');
+    });
+  });
+
+  group('user account sign-in', () {
+    final base = Uri.parse('https://avsm.example.edu:8443');
+    final from = DateTime.utc(2026, 11, 1), to = DateTime.utc(2026, 11, 11);
+
+    test('signs in, loads with the session cookie and no token, and signs out', () async {
+      final requests = <http.Request>[];
+      final h = Harness(settings, httpClient: fakeSessionServer(requests: requests));
+      expect(h.app.isSignedInTo(base), isFalse);
+
+      expect(await h.app.signIn(base, 'tester', 'wrong password'), 'The username or password is not correct.');
+      expect(h.app.isSignedInTo(base), isFalse);
+
+      expect(await h.app.signIn(base, 'tester', fakePassword), isNull);
+      expect(h.app.isSignedInTo(base), isTrue);
+      expect(h.app.isSignedInTo(Uri.parse('https://other.example.edu:8443')), isFalse);
+      expect(h.app.signedInUser!.username, 'tester');
+      expect(settings.apiUsername, 'tester');
+      expect(h.announcements.map((a) => a.$1), contains('Signed in as tester.'));
+
+      final (_, clients) = await h.app.testApiConnection(baseUrl: base);
+      expect(clients.single.clientName, 'BSS_245');
+      await h.app.loadFromApi(baseUrl: base, from: from, to: to);
+      await h.settle();
+      expect(h.app.error, isNull);
+      expect(h.app.dataset!.events, hasLength(1));
+      final data = requests.where((r) => r.url.path.startsWith('/api/'));
+      expect(data, isNotEmpty);
+      for (final r in data) {
+        expect(r.headers['Cookie'], '__Host-avsm_session=$fakeSessionId');
+        expect(r.headers.containsKey('Authorization'), isFalse);
+      }
+      expect(h.tokens.entry, isNull, reason: 'nothing is remembered for a session');
+
+      await h.app.signOut();
+      expect(requests.last.url.path, '/auth/logout');
+      expect(h.app.isSignedInTo(base), isFalse);
+    });
+
+    test('loading without a token or a session explains how to connect', () async {
+      final h = Harness(settings, httpClient: fakeSessionServer());
+      await h.app.loadFromApi(baseUrl: base, from: from, to: to);
+      expect(h.app.error!.message, contains('not signed in'));
+      expect(h.app.error!.suggestion, contains('Sign in'));
+    });
+
+    test('an ended session signs out and says so', () async {
+      var expired = false;
+      final h = Harness(settings, httpClient: fakeSessionServer(expired: () => expired));
+      expect(await h.app.signIn(base, 'tester', fakePassword), isNull);
+      expired = true;
+      await h.app.loadFromApi(baseUrl: base, from: from, to: to);
+      await h.settle();
+      expect(h.app.isSignedInTo(base), isFalse);
+      expect(h.app.sessionNotice, 'Your session has ended. Sign in again.');
+      expect(h.app.error!.message, 'Your session has ended.');
+      expect(h.app.hasData, isFalse);
+
+      expect(await h.app.signIn(base, 'tester', fakePassword), isNull);
+      expect(h.app.sessionNotice, isNull);
+    });
+
+    test('a session the browser already holds is picked up', () async {
+      // In a browser the browser sends its own cookie, for example one the
+      // Monitoring Dashboard on the same server set.
+      var browserSignedIn = false;
+      final browser = MockClient((req) async => req.url.path == '/auth/session' && browserSignedIn
+          ? http.Response(jsonEncode({'username': 'dana', 'expires_at': '2026-12-12T00:00:00Z', 'idle_timeout_seconds': 1800}),
+              200, headers: {'content-type': 'application/json'})
+          : http.Response(jsonEncode({'type': 'about:blank', 'code': 'unauthorized'}), 401));
+      final h = Harness(settings, httpClient: browser);
+      expect(await h.app.restoreSession(base), isFalse);
+      expect(h.app.isSignedInTo(base), isFalse);
+      browserSignedIn = true;
+      expect(await h.app.restoreSession(base), isTrue);
+      expect(h.app.isSignedInTo(base), isTrue);
+      expect(h.app.signedInUser!.username, 'dana');
     });
   });
 }
