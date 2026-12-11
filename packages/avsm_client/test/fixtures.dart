@@ -1,0 +1,92 @@
+// JSON builders matching Self_Hosted/api/openapi.yaml.
+
+const t0 = '2026-11-11T00:00:00.000000Z';
+const t1 = '2026-11-11T00:01:00.000000Z';
+const t2 = '2026-11-11T00:02:00.000000Z';
+
+Map<String, Object?> monitorJson([String state = 'live']) => {
+  'state': state,
+  'since': t0,
+  'rooms': 2,
+};
+
+Map<String, Object?> clientJson(
+  String name, {
+  String presence = 'online',
+  int disconnected = 0,
+  int attention = 0,
+}) => {
+  'clientname': name,
+  'presence': {
+    'state': presence,
+    'last_seen_at': t1,
+    'last_heartbeat_at': t1,
+    'heartbeat_interval_seconds': 60,
+    'interval_source': 'declared',
+    'offline_after_seconds': 180,
+  },
+  'system_power': {'state': 'Started', 'since': t0, 'source': 'event'},
+  'devices': {'total': 1, 'connected': 1 - disconnected, 'disconnected': disconnected},
+  'attention_count': attention,
+  'client_version': 'extron-python/2.2.0',
+  'program_start': null,
+  'status_at': null,
+};
+
+Map<String, Object?> deviceJson(String name, String connection) => {
+  'name': name,
+  'connection': {'state': connection, 'since': t1, 'source': 'event'},
+  'power': null,
+  'changes_in_window': 1,
+  'in_snapshot': false,
+};
+
+Map<String, Object?> attentionJson(String room, String device) => {
+  'id': 'device_disconnected/$room/${Uri.encodeComponent(device)}',
+  'kind': 'device_disconnected',
+  'clientname': room,
+  'device': device,
+  'opened_at': t1,
+  'updated_at': t1,
+  'summary': '$device in $room is Disconnected.',
+  'facts': {'state': 'Disconnected', 'since': t1, 'source': 'event'},
+};
+
+Map<String, Object?> eventJson(String room, String metric, String action, {int id = 1}) => {
+  'id': id,
+  'clientname': room,
+  'event_timestamp': t1,
+  'metric': metric,
+  'action': action,
+  'event_id': 'e$id',
+  'received_at': t2,
+};
+
+Map<String, Object?> clientsResponse(String position, List<Map<String, Object?>> clients) => {
+  'server_time': t2,
+  'monitor': monitorJson(),
+  'stream_position': position,
+  'clients': clients,
+};
+
+Map<String, Object?> attentionResponse(String position, List<Map<String, Object?>> items) => {
+  'server_time': t2,
+  'monitor': monitorJson(),
+  'stream_position': position,
+  'attention': items,
+};
+
+Map<String, Object?> roomResponse(
+  String position,
+  String room, {
+  List<Map<String, Object?>> devices = const [],
+  List<Map<String, Object?>> events = const [],
+}) => {
+  'server_time': t2,
+  'monitor': monitorJson(),
+  'stream_position': position,
+  'client': clientJson(room),
+  'devices': devices,
+  'attention': <Object?>[],
+  'recent_events': events,
+};
