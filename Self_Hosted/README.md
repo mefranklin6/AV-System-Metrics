@@ -21,7 +21,7 @@ Docker Compose Stack stands up:
 - `metrics-ingest` - the Go HTTP ingest service, published at `ghcr.io/mefranklin6/av-system-metrics/metrics-ingest`
 - `postgres` - PostgreSQL Alpine from DockerHub
 - `postgres_data` - named Docker volume for database persistence
-- `avsm-api` - optional, off by default: a read-only reporting API for the Metrics Visualizer and your own apps, which also hosts the Monitoring Dashboard. See [API server (optional)](#api-server-optional).
+- `avsm-api` - optional, off by default: a read-only reporting API for the Metrics Visualizer and your own apps, which also hosts the Monitoring Dashboard and the web build of the Metrics Visualizer. See [API server (optional)](#api-server-optional).
 
 PostgreSQL is only available inside the Compose network by default. Set `EXPOSE_DATABASE=true` in `.env` when you need to publish it for pgAdmin or similar database tools.
 
@@ -269,8 +269,8 @@ When `ENABLE_API=true`, Compose adds two services from `docker-compose.api-true.
    - `TLS_MODE` - `self-signed` (the default) generates a test certificate and a certificate authority to install on each device; `provided` uses your campus CA's certificate from `tls/tls.crt` and `tls/tls.key`; `off` serves plain HTTP for a reverse proxy. See [Certificates](/Self_Hosted/api/README.md#certificates).
    - `TLS_HOSTNAMES` - the host names and IP addresses people use to reach the server, separated by commas. Required for `self-signed`.
    - `API_ALLOWED_NET` - optional CIDR allow-list for API tokens, such as `10.20.0.0/16`.
-   - `DASHBOARD_ALLOWED_NET` - optional CIDR allow-list for people who sign in with a username and password. Empty uses `API_ALLOWED_NET`.
-   - `API_CORS_ORIGINS` - exact browser origins, such as `https://viz.example.edu`. **Required for the web build of the visualizer**: list the origin the app is served from, or the browser blocks every response. The desktop builds do not need it.
+   - `DASHBOARD_ALLOWED_NET` - optional CIDR allow-list for people who sign in with a username and password and for the web apps the API serves. Empty uses `API_ALLOWED_NET`.
+   - `API_CORS_ORIGINS` - exact browser origins, such as `https://viz.example.edu`, for web apps hosted on another site. The Monitoring Dashboard and Metrics Visualizer served by the API do not need it, and neither do desktop apps.
 
    Do not put comments on the same line as a value. The services refuse to start with the `.env.example` values.
 3. Apply it with the updater (download and run `update.latest.sh` as in [Updating the System](#updating-the-system)), or directly:
@@ -281,7 +281,7 @@ When `ENABLE_API=true`, Compose adds two services from `docker-compose.api-true.
    ```
 
    The first provisioning on a large database can take several minutes while indexes are built; ingestion keeps running. Check progress with `docker compose logs api-db-provision avsm-api`.
-4. Create a token for each app, and a user for each person who will sign in to the Monitoring Dashboard. The token is printed once; copy it straight away:
+4. Create a token for each app, and a user for each person who will sign in to the Monitoring Dashboard or the Metrics Visualizer. The token is printed once; copy it straight away:
 
    ```sh
    docker compose exec avsm-api /app/avsm-api token create --name "Metrics Visualizer - Alice"
@@ -298,11 +298,11 @@ When `ENABLE_API=true`, Compose adds two services from `docker-compose.api-true.
    ```
 
 6. With a self-signed certificate, install the certificate authority on every device that will use the API, after checking its fingerprint against the API log. The [Certificates](/Self_Hosted/api/README.md#certificates) section has the steps for Windows, macOS, iPhone, iPad, and Android. Then allow trusted reporting workstations to `API_PORT` through the firewall. To publish the API through a reverse proxy (nginx, Caddy, IIS ARR) instead, use `TLS_MODE=off` and the [reverse proxy examples](/Self_Hosted/api/README.md#reverse-proxy-examples).
-7. Connect the Metrics Visualizer. Give each person who needs reports:
+7. Connect the Metrics Visualizer. The API serves its web build at `https://<server>:8443/visualizer/`, where people sign in with the accounts from step 4. For the desktop app, give each person who needs reports:
    - the **HTTPS address of the API**, such as `https://avsm.example.edu:8443`, or of your reverse proxy, such as `https://avsm.example.edu/analytics` (not `https://127.0.0.1:8443`, which only works on the server itself), and
-   - **their own token**, created with `token create` (step 4). One token per person or app lets you revoke one person's access without affecting anyone else, and keeps their rate limits separate.
+   - **their user account** (step 4), or **their own token** created with `token create`. One account or token per person lets you revoke one person's access without affecting anyone else, and keeps their rate limits separate.
 
-   In the app they open **Data source > Connect to the Analytics API**, enter the address and token, and choose **Test connection**, then **Load data**. For the web build of the Visualizer, also list the site it is served from in `API_CORS_ORIGINS` (step 2). To revoke access later, see the [security notes](#api-server-security-notes). Users who should not have API access can still use a [CSV export](#exporting-a-csv-for-the-metrics-visualizer).
+   In the app they open **Data source > Connect to the Analytics API**, enter the address, sign in or enter the token, and choose **Test connection**, then **Load data**. To revoke access later, see the [security notes](#api-server-security-notes). Users who should not have API access can still use a [CSV export](#exporting-a-csv-for-the-metrics-visualizer).
 
 The API server also keeps a live status of every room (online or offline, device connections, and attention items) and streams each change to apps as it happens. The [Monitoring Dashboard](/monitoring_dashboard_app/monitoring_dashboard_app/README.md) shows it to the help desk at `https://<server>:8443/`: people sign in with the accounts from step 4. `MONITOR_OFFLINE_MIN`, `MONITOR_FLAP_WINDOW`, `MONITOR_FLAP_MIN_CHANGES`, and `STATUS_LOOKBACK_DAYS` tune its rules; the defaults suit most sites. See [Live status](/Self_Hosted/api/README.md#live-status).
 

@@ -80,7 +80,7 @@ The self-hosted [API server](/Self_Hosted/api/README.md) hosts it, so people ope
 Two optional add-ons help you get answers out of the data. Both are read-only: they never change the metrics database, and they are separate from data collection, so turning them on or off does not change how your control processors send metrics.
 
 - [API server](/Self_Hosted/api/README.md) - a read-only REST API for the self-hosted system, off by default, with its own token and its own read-only database account. Use it to build your own reports and apps.
-- [Metrics Visualizer](/visualizer_app/metrics_visualizer/README.md) - an accessible desktop and web app that shows how rooms and devices are actually used, such as which inputs people pick and which rooms go offline. It reads from the API server or from a CSV export.
+- [Metrics Visualizer](/visualizer_app/metrics_visualizer/README.md) - an accessible desktop and web app that shows how rooms and devices are actually used, such as which inputs people pick and which rooms go offline. It reads from the API server or from a CSV export. The API server also hosts its web version, where people sign in with the same accounts as the Monitoring Dashboard.
 
 ## Contributions encouraged
 

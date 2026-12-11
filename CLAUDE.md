@@ -13,9 +13,9 @@ AV control processors (Extron, Crestron, AMX, Q-SYS) send usage events (`clientn
 | `Clients/` | Per-platform client modules that run on control processors. `Clients/Extron ECS/metrics_client.py` is the reference implementation; the others are AI-generated and not field-tested |
 | `Self_Hosted_OLD/` | Deprecated adapter that keeps the archived ExtronDatabaseConnector HTTP contract (no auth header) but writes the same `metric_events` schema. Leave it alone unless the task is about it |
 | `Self_Hosted/api/` | Optional API server (`avsm-api`): a separate Go module and image that serves `metric_events` read-only to the visualizer and third-party apps (OpenAPI 3.1 spec in `openapi.yaml`). Off by default (`ENABLE_API` in `.env`). The visualizer's UI still calls it the "Analytics API" |
-| `visualizer_app/metrics_visualizer/` | Flutter "Metrics Visualizer" for AV managers: loads a CSV/psql export or reads from the API server, then computes usage, issue flags and forecasts on the client |
+| `visualizer_app/metrics_visualizer/` | Flutter "Metrics Visualizer" for AV managers: loads a CSV/psql export or reads from the API server (user-account sign-in or API token), then computes usage, issue flags and forecasts on the client. Windows desktop is released; the `avsm-api` image serves the web build at `/visualizer/` |
 | `monitoring_dashboard_app/monitoring_dashboard_app/` | Flutter "Monitoring Dashboard" for the help desk: live room and device status from the API server. Web first (the `avsm-api` image serves it at `/`); CI also builds Windows |
-| `packages/avsm_client/` | Pure-Dart client for the API server (RFC 9457 errors, sign-in, desktop CA trust, SSE, `LiveStatusSync`), used by the dashboard |
+| `packages/avsm_client/` | Pure-Dart client for the API server (RFC 9457 errors, sign-in, desktop CA trust, SSE, `LiveStatusSync`), used by the dashboard and the visualizer |
 
 ## Commands
 
@@ -82,8 +82,10 @@ flutter test                                   # unit, widget and accessibility-
 flutter test test/analytics                    # one directory
 flutter build windows --release                # what CI (.github/workflows/visualizer-app.yml, windows-latest) builds and ships
 flutter run -d windows
-flutter build web --release                    # not in CI; catches dart2js-only errors (e.g. int64 literals) that VM tests miss
+flutter build web --release --no-web-resources-cdn --base-href /visualizer/   # what self-hosted-ghcr.yml puts in the avsm-api image; catches dart2js-only errors (e.g. int64 literals) that VM tests miss
 ```
+
+The visualizer predates the current `dart format` style: do not run `dart format` on it (it rewrites whole files). Both visualizer workflows pin Flutter 3.50.1, like the dashboard's.
 
 Monitoring dashboard (from `monitoring_dashboard_app/monitoring_dashboard_app/`) and its client package (from `packages/avsm_client/`). CI (`monitoring-dashboard-app.yml`) pins Flutter 3.50.1:
 
@@ -146,11 +148,12 @@ Each client also keeps a last-known device state table and attaches it to heartb
 - Live status (`monitor.go`, `monitor_pg.go`, `status_handlers.go`) is an in-memory engine. It loads `client_status` and the latest state events after every (re)connect, then follows `LISTEN avsm_events`, so the ingest notify payloads in `Self_Hosted/store.go` are its input contract. Attention summaries (`monitor_text.go`) state facts only, with no causes, actions, clock times or elapsed times; `TestAttentionWording` checks them against a forbidden-word list.
 - The live stream (`stream.go`, `GET /api/v1/stream`, Server-Sent Events) is fed by the engine's publish hook, which runs while the engine is locked, so the stream position in a snapshot response matches the state it returns. Streams bypass the 3-in-progress limiter and have their own caps (5 per token or user and address, 200 per server). They re-check their credential every 30 s, and set a write deadline on every flush because the server's `WriteTimeout` would otherwise end them.
 - Errors are RFC 9457 `application/problem+json` with a `code` extension member. A change to endpoints, parameters or error codes must be made in `handlers.go`/`store.go`, `openapi.yaml`, `api/README.md`, the visualizer's `lib/data/api_client.dart`, and `packages/avsm_client`.
-- The image serves the Monitoring Dashboard's web build (`webapp.go`, files from `/app/web`) at `/` with its own CSP, `no-cache` and content-digest ETags, under `DASHBOARD_ALLOWED_NET`. The Dockerfile takes the build from an optional `dashboard` build context; `self-hosted-ghcr.yml` builds it with Flutter and passes it, so **changes under `monitoring_dashboard_app/` or `packages/avsm_client/` also publish the `avsm-api` image to production installs**. Without the context the image serves the API only (the Compose integration test builds it that way).
+- The image serves the web apps (`webapp.go`, files from `/app/web`; each folder with an `index.html` is one app, and `/<dir>` redirects to `/<dir>/`) with their own CSP, `no-cache` and content-digest ETags, under `DASHBOARD_ALLOWED_NET`: the Monitoring Dashboard at `/` and the visualizer at `/visualizer/` (built with `--base-href /visualizer/`). The Dockerfile takes them from optional `dashboard` and `visualizer` build contexts; `self-hosted-ghcr.yml` builds both with Flutter and passes them, so **changes under `monitoring_dashboard_app/`, `visualizer_app/` or `packages/avsm_client/` also publish the `avsm-api` image to production installs**. Without the contexts the image serves the API only (the Compose integration test builds it that way). Same-origin hosting is why the served apps need no `API_CORS_ORIGINS`; CORS stays for apps hosted elsewhere.
 - TLS is built in (`tlsconf.go`): `TLS_MODE` is `self-signed` (Compose default; a name-constrained private CA and server certificate in the `api_tls` volume, CA served at `/ca.crt`), `provided` (`tls/tls.crt` and `tls/tls.key` mounted at `/tls`, reloaded on change) or `off` (the binary's default, for a TLS proxy). HSTS is sent only in `provided` mode. The port is 8443.
 - `update.sh` duplicates the API database-password, session-duration, live-status (`MONITOR_*`, `STATUS_LOOKBACK_DAYS`) and TLS checks from `config.go`/`provision.go`/`tlsconf.go`, and `api_integration_test.sh` repeats the `NOLOGIN` statement from the `-false` overlay. Keep those copies in sync.
 - Visualizer layout:
-  - `lib/data`: models, the CSV/psql importer, the API client, demo data.
+  - `lib/data`: models, the CSV/psql importer, the API client, demo data. `api_client.dart` keeps the visualizer's error wording and paging but delegates transport, sessions, retries, cancellation and CA trust to `packages/avsm_client` (`getJson`).
+  - Sign-in: `AppState.signIn`/`restoreSession`/`signOut` hold one `AvsmClient` session; a `401` in session mode ends it. On the web, account sign-in is offered only when the API address is the page's own origin (`accountSignInPossible`), because the server accepts sign-in only from pages it serves. The password is never stored; the username, the sign-in choice and a trusted CA PEM (desktop) are in `SettingsState`.
   - `lib/analytics`: a pure-Dart engine with no Flutter imports; it runs in an isolate. Its `README.md` documents session semantics.
   - `lib/state`: `ChangeNotifier`s.
   - `lib/ui`: theme, shared accessible widgets and screens.
