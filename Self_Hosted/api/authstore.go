@@ -354,9 +354,15 @@ const authSelfCheckSQL = `SELECT
         OR has_table_privilege(current_user, 'public.client_status', 'DELETE, TRUNCATE'),
     has_schema_privilege(current_user, 'public', 'CREATE'),
     has_database_privilege(current_user, current_database(), 'CREATE, TEMPORARY'),
-    to_regclass('avsm_auth.users') IS NOT NULL
-        AND to_regclass('avsm_auth.sessions') IS NOT NULL
-        AND to_regclass('avsm_auth.api_tokens') IS NOT NULL
+    -- to_regclass raises an error, rather than returning NULL, for a schema
+    -- the role cannot use, so check USAGE first.
+    CASE WHEN EXISTS (SELECT 1 FROM pg_namespace n
+                      WHERE n.nspname = 'avsm_auth' AND has_schema_privilege(n.oid, 'USAGE'))
+         THEN to_regclass('avsm_auth.users') IS NOT NULL
+              AND to_regclass('avsm_auth.sessions') IS NOT NULL
+              AND to_regclass('avsm_auth.api_tokens') IS NOT NULL
+         ELSE false
+    END
 FROM pg_roles r
 WHERE r.rolname = current_user`
 
@@ -393,7 +399,7 @@ func (r authSelfCheckResult) problems() []string {
 	add(r.CanUseClientStatus, "role has privileges on client_status")
 	add(r.CanCreateInPublic, "role can CREATE objects in schema public")
 	add(r.CanCreateInDB, "role can create schemas or temporary tables in the database (CREATE or TEMPORARY)")
-	add(!r.TablesExist, "the avsm_auth tables do not exist")
+	add(!r.TablesExist, "the avsm_auth tables do not exist or the role cannot use schema avsm_auth")
 	return problems
 }
 
