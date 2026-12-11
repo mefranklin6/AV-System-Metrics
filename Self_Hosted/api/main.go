@@ -126,9 +126,9 @@ func runServer() error {
 		return err
 	}
 	if web == nil {
-		log.Printf("avsm-api: no dashboard web build in %s; serving the API only", webDir)
+		log.Printf("avsm-api: no web app builds in %s; serving the API only", webDir)
 	} else {
-		log.Printf("avsm-api: serving the Monitoring Dashboard from %s (%d files)", webDir, len(web.files)-1)
+		log.Printf("avsm-api: serving the web apps in %s at %s", webDir, strings.Join(web.apps, ", "))
 	}
 	srv.setWebApp(web)
 	go srv.auth.run(ctx)

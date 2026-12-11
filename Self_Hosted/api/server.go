@@ -48,7 +48,7 @@ type routeHandler func(w http.ResponseWriter, r *http.Request)
 type server struct {
 	cfg        config
 	certs      *certSource // nil when TLS_MODE=off
-	web        *webApp     // nil when the image has no dashboard build
+	web        *webApp     // nil when the image has no web app builds
 	store      store
 	auth       *authenticator
 	monitor    *monitor
@@ -102,7 +102,8 @@ func (s *server) setCertSource(certs *certSource) {
 	}
 }
 
-// setWebApp serves the dashboard's web build at / (nil serves none).
+// setWebApp serves the web app builds: the dashboard at / and the
+// visualizer at /visualizer/ (nil serves none).
 func (s *server) setWebApp(web *webApp) { s.web = web }
 
 // ServeHTTP enforces, in order: the allow-list for the client address and

@@ -22,6 +22,8 @@ func testWebBuild() fstest.MapFS {
 		"api/v1/other":               {Data: []byte("not the API")},
 		"assets/fonts/Roboto-1.ttf":  {Data: []byte("font")},
 		"assets/packages/x/data.bin": {Data: []byte{1, 2, 3}},
+		"visualizer/index.html":      {Data: []byte("<!DOCTYPE html><html lang=\"en\"><title>AV Metrics Visualizer</title></html>")},
+		"visualizer/main.dart.js":    {Data: []byte("console.log('visualizer');")},
 	}
 }
 
@@ -45,6 +47,9 @@ func TestWebAppServesTheBuild(t *testing.T) {
 		{"/main.dart.js", "text/javascript; charset=utf-8", "console.log"},
 		{"/canvaskit/canvaskit.wasm", "application/wasm", "\x00asm"},
 		{"/assets/FontManifest.json", "application/json", "[]"},
+		{"/visualizer/", "text/html; charset=utf-8", "<!DOCTYPE html><html lang=\"en\"><title>AV Metrics Visualizer"},
+		{"/visualizer/index.html", "text/html; charset=utf-8", "<!DOCTYPE html><html lang=\"en\"><title>AV Metrics Visualizer"},
+		{"/visualizer/main.dart.js", "text/javascript; charset=utf-8", "console.log('visualizer')"},
 	} {
 		rec := do(t, s, http.MethodGet, tc.path)
 		if rec.Code != http.StatusOK {
@@ -68,6 +73,15 @@ func TestWebAppServesTheBuild(t *testing.T) {
 	}
 	if do(t, s, http.MethodGet, "/").Header().Get("ETag") == do(t, s, http.MethodGet, "/main.dart.js").Header().Get("ETag") {
 		t.Error("different files share an ETag")
+	}
+	if want := []string{"/", "/visualizer/"}; strings.Join(s.web.apps, " ") != strings.Join(want, " ") {
+		t.Errorf("apps = %v, want %v", s.web.apps, want)
+	}
+
+	// The app's relative URLs need the trailing slash.
+	rec := do(t, s, http.MethodGet, "/visualizer")
+	if rec.Code != http.StatusMovedPermanently || rec.Header().Get("Location") != "/visualizer/" {
+		t.Fatalf("GET /visualizer = %d %q, want a redirect to /visualizer/", rec.Code, rec.Header().Get("Location"))
 	}
 }
 
@@ -96,6 +110,9 @@ func TestWebAppServesOnlyBuildFiles(t *testing.T) {
 		"/canvaskit",
 		"/../index.html",
 		"/index.html/",
+		"/visualizer/nope.js",
+		"/visualizer/index.html/",
+		"/visualizer//",
 	} {
 		rec := do(t, s, http.MethodGet, path)
 		if rec.Code != http.StatusNotFound {
@@ -140,10 +157,26 @@ func TestWebAppFollowsTheDashboardAllowList(t *testing.T) {
 	expectError(t, do(t, s, http.MethodGet, "/", withRemote("10.30.1.2:4000")), http.StatusForbidden, codeForbidden)
 }
 
+func TestWebAppVisualizerOnly(t *testing.T) {
+	web, err := loadWebApp(fstest.MapFS{
+		"visualizer/index.html":   {Data: []byte("<!DOCTYPE html>")},
+		"visualizer/main.dart.js": {Data: []byte("x")},
+	})
+	if web == nil || err != nil {
+		t.Fatalf("loadWebApp = %v, %v", web, err)
+	}
+	s := newTestServer(testConfig(), &fakeStore{})
+	s.setWebApp(web)
+	if rec := do(t, s, http.MethodGet, "/visualizer/"); rec.Code != http.StatusOK {
+		t.Fatalf("GET /visualizer/ = %d", rec.Code)
+	}
+	expectError(t, do(t, s, http.MethodGet, "/"), http.StatusNotFound, codeNotFound)
+}
+
 func TestWebAppAbsent(t *testing.T) {
-	web, err := loadWebApp(fstest.MapFS{"main.dart.js": {Data: []byte("x")}})
+	web, err := loadWebApp(fstest.MapFS{".last_build_id": {Data: []byte("x")}})
 	if web != nil || err != nil {
-		t.Fatalf("a build without index.html = %v, %v; want nil, nil", web, err)
+		t.Fatalf("a folder without builds = %v, %v; want nil, nil", web, err)
 	}
 	s := newTestServer(testConfig(), &fakeStore{})
 	s.setWebApp(web)

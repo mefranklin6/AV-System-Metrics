@@ -8,12 +8,14 @@ import (
 	"io/fs"
 	"net/http"
 	"path"
+	"sort"
 	"strings"
 	"time"
 )
 
-// defaultWebDir is where the image keeps the Monitoring Dashboard's web
-// build. WEB_DIR overrides it for development.
+// defaultWebDir is where the image keeps the web apps: the Monitoring
+// Dashboard's build at the top and the Metrics Visualizer's build in
+// visualizer/. WEB_DIR overrides it for development.
 const defaultWebDir = "/app/web"
 
 // webAppCSP lets the Flutter web build run and nothing else: every request
@@ -25,26 +27,25 @@ const webAppCSP = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; " +
 	"connect-src 'self'; worker-src 'self' blob:; manifest-src 'self'; object-src 'none'; " +
 	"base-uri 'self'; frame-ancestors 'none'; form-action 'none'"
 
-// webApp serves the dashboard's static files. The file list and each file's
+// webApp serves the web apps' static files. The file list and each file's
 // ETag (a content digest) are read once at startup, so a request can only
-// reach a file that was in the build, and browsers revalidate cheaply after
+// reach a file that was in a build, and browsers revalidate cheaply after
 // an image update even though Flutter's file names do not change.
 type webApp struct {
 	fsys  fs.FS
-	files map[string]webFile // by URL path; "/" is index.html
+	files map[string]webFile // by URL path; "/x/" is x/index.html
+	apps  []string           // URL paths of the folders with an index.html
 }
 
 type webFile struct {
-	name string // path within fsys
-	etag string
+	name     string // path within fsys
+	etag     string
+	redirect string // "/x" redirects to "/x/" so the app's relative URLs work
 }
 
-// loadWebApp indexes the build in fsys. It returns nil, and no error, when
-// there is no index.html: the image was built without the dashboard.
+// loadWebApp indexes the builds in fsys. It returns nil, and no error, when
+// there is no file to serve: the image was built without the web apps.
 func loadWebApp(fsys fs.FS) (*webApp, error) {
-	if _, err := fs.Stat(fsys, "index.html"); err != nil {
-		return nil, nil
-	}
 	app := &webApp{fsys: fsys, files: map[string]webFile{}}
 	err := fs.WalkDir(fsys, ".", func(name string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -67,9 +68,23 @@ func loadWebApp(fsys fs.FS) (*webApp, error) {
 		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("read the dashboard web build: %w", err)
+		return nil, fmt.Errorf("read the web app builds: %w", err)
 	}
-	app.files["/"] = app.files["/index.html"]
+	if len(app.files) == 0 {
+		return nil, nil
+	}
+	for urlPath := range app.files {
+		if dir, ok := strings.CutSuffix(urlPath, "/index.html"); ok {
+			app.apps = append(app.apps, dir+"/")
+		}
+	}
+	sort.Strings(app.apps)
+	for _, dir := range app.apps {
+		app.files[dir] = app.files[dir+"index.html"]
+		if dir != "/" {
+			app.files[strings.TrimSuffix(dir, "/")] = webFile{redirect: dir}
+		}
+	}
 	return app, nil
 }
 
@@ -99,6 +114,11 @@ func (a *webApp) has(urlPath string) bool {
 // If-None-Match; the content type comes from the file extension.
 func (a *webApp) serve(w http.ResponseWriter, r *http.Request) {
 	file := a.files[r.URL.Path]
+	if file.redirect != "" {
+		w.Header().Set("Cache-Control", "no-cache")
+		http.Redirect(w, r, file.redirect, http.StatusMovedPermanently)
+		return
+	}
 	f, err := a.fsys.Open(file.name)
 	if err != nil {
 		writeError(w, http.StatusNotFound, codeNotFound, "Not found.")

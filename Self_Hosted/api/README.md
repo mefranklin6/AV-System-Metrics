@@ -13,7 +13,9 @@ the room and device usage events stored by the self-hosted ingest service.
   devices are connected, and what may need someone's attention, updated
   within about a second of a processor's report arriving.
 - It hosts the **[Monitoring Dashboard](../../monitoring_dashboard_app/monitoring_dashboard_app/README.md)**,
-  the help desk's live view of every room, at `https://<server>:8443/`.
+  the help desk's live view of every room, at `https://<server>:8443/`, and
+  the web build of the **[Metrics Visualizer](../../visualizer_app/metrics_visualizer/README.md)**
+  at `https://<server>:8443/visualizer/`.
 - It is a separate program (`avsm-api`) in its own container image
   (`ghcr.io/mefranklin6/av-system-metrics/avsm-api`) with its own database
   accounts.
@@ -61,9 +63,9 @@ API, still cannot change or destroy your data. Each layer works on its own:
 | Column-level grants | `metrics_reader` may `SELECT` only `id, clientname, event_timestamp, metric, action, event_id, received_at` from `metric_events`, plus `heartbeat_purge_status` and `client_status` (each room's last-seen times and latest heartbeat status, without addresses). It cannot read `source_ip` or `sort_key`, and holds no `INSERT`, `UPDATE`, `DELETE`, or `TRUNCATE` privilege. It cannot create tables or schemas, temporary tables, or large objects: provisioning revokes PostgreSQL's default `TEMPORARY` database privilege and `EXECUTE` on `lo_create`, `lo_creat`, `lo_from_bytea`, and `lo_put` from `PUBLIC` (only the database owner, a superuser, keeps them). |
 | Read-only by default | The role's sessions default to `default_transaction_read_only = on` with `statement_timeout = 30s`, `idle_in_transaction_session_timeout = 60s`, and `lock_timeout = 5s`. These are defaults a session could change, so the grants above are what actually prevent writes. Every API query also runs in an explicit `READ ONLY` transaction, fully parameterized, with a 20-second request deadline and at most 5 database connections. |
 | Startup self-check | Before listening, the API checks both database sessions. It **refuses to start** if the `metrics_reader` session is not read-only by default, if the role is a superuser or can create roles/databases, bypass row-level security, replicate, or `SET ROLE` to another role, if it holds any table- or column-level `INSERT` or `UPDATE` privilege or `DELETE`/`TRUNCATE` on the tables it reads, if it can create objects in `public`, schemas or temporary tables in the database, or large objects, if it can read `source_ip` or `sort_key`, or if it can change or cannot read `client_status`. It also refuses if the `avsm_auth` role has any of those attributes or any privilege on `metric_events` or `client_status`. There is no override. |
-| Network allow-lists | `API_ALLOWED_NET` limits which client IP addresses may use API tokens, and `DASHBOARD_ALLOWED_NET` which may open the dashboard and sign in (CIDR lists; when empty, both follow `API_ALLOWED_NET`). `X-Forwarded-For` is used only from the reverse proxies listed in `TRUSTED_PROXY_NET` (see [Reverse proxy examples](#reverse-proxy-examples)). |
+| Network allow-lists | `API_ALLOWED_NET` limits which client IP addresses may use API tokens, and `DASHBOARD_ALLOWED_NET` which may open the dashboard or the Visualizer and sign in (CIDR lists; when empty, both follow `API_ALLOWED_NET`). `X-Forwarded-For` is used only from the reverse proxies listed in `TRUSTED_PROXY_NET` (see [Reverse proxy examples](#reverse-proxy-examples)). |
 | Rate limiting | Requests with a valid token or session: about 10 per second (bursts of 40) and at most 3 at a time, per token or user and client address. Requests without valid credentials and sign-in attempts: about 10 per second per client address. Ten failed sign-ins or tokens within 5 minutes block further failing attempts from that address for 15 minutes, and 5 failed sign-ins for one username within 15 minutes block that username for 15 minutes. Valid credentials are never blocked by the address lockout, so wrong tokens sent through a shared reverse proxy cannot lock out everyone else. |
-| Browser hardening | No CORS by default; only exact origins listed in `API_CORS_ORIGINS` are allowed (never `*`), and never for sign-in. Every response the API writes carries `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, and `X-Frame-Options: DENY`. Data endpoints accept only `GET`, `HEAD`, and `OPTIONS`; only the sign-in endpoints accept `POST`. The dashboard's files are served with `Cache-Control: no-cache`, an ETag, and a policy that keeps every request on the server: `Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'none'`. |
+| Browser hardening | No CORS by default; only exact origins listed in `API_CORS_ORIGINS` are allowed (never `*`), and never for sign-in. Every response the API writes carries `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, and `X-Frame-Options: DENY`. Data endpoints accept only `GET`, `HEAD`, and `OPTIONS`; only the sign-in endpoints accept `POST`. The web apps' files are served with `Cache-Control: no-cache`, an ETag, and a policy that keeps every request on the server: `Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'none'`. |
 | Encryption in transit | The API serves HTTPS itself (TLS 1.2 or newer, HTTP/2), with a generated test certificate (`TLS_MODE=self-signed`, the default) or your campus CA's certificate (`provided`). The generated certificate authority can only sign the names in `TLS_HOSTNAMES`. `Strict-Transport-Security` is sent only with a provided certificate. `TLS_MODE=off` serves plain HTTP for a TLS reverse proxy; use it only on a trusted network, because the token travels in every request. See [Certificates](#certificates). |
 | Disabling revokes access | Setting `ENABLE_API=false` and restarting runs `api-db-disable`, which sets `metrics_reader` and `avsm_auth` to `NOLOGIN` and ends their open sessions. |
 | No secrets in output | Error responses never repeat request values or database errors. Logs never contain tokens, passwords, or session cookies. |
@@ -71,7 +73,7 @@ API, still cannot change or destroy your data. Each layer works on its own:
 Requests are checked in this order:
 
 1. Client address allow-list (`/health` is exempt): `API_ALLOWED_NET` for
-   requests with a token, `DASHBOARD_ALLOWED_NET` for the dashboard, sign-in
+   requests with a token, `DASHBOARD_ALLOWED_NET` for the web apps, sign-in
    and session cookies, either for everything else.
 2. Sign-in requests (`/auth/`) go to [Users and API tokens](#users-and-api-tokens).
 3. HTTP method. Anything other than `GET` or `HEAD` on an `/api/` path, and
@@ -119,7 +121,7 @@ already running.
    API_PORT=8443
    API_ALLOWED_NET=        # e.g. 10.50.0.0/16 (see below)
    DASHBOARD_ALLOWED_NET=  # e.g. 10.60.0.0/16; empty uses API_ALLOWED_NET
-   API_CORS_ORIGINS=       # e.g. https://viz.example.edu for the web Visualizer
+   API_CORS_ORIGINS=       # only for web apps hosted on another site
    TLS_MODE=self-signed    # or provided, or off (see Certificates)
    TLS_HOSTNAMES=avsm.example.edu,10.20.0.15
    ```
@@ -132,11 +134,12 @@ already running.
    to reach the server, separated by commas. The certificate is valid only
    for those names.
 
-   **Using the web build of the Metrics Visualizer?** A browser only lets the
-   app read the API when the app's exact origin (scheme, host, and port, such
-   as `https://viz.example.edu` or `http://localhost:8080`) is listed in
-   `API_CORS_ORIGINS`. Without it the web app reports a network error.
-   The Windows and macOS desktop builds do not need it.
+   **Hosting a web app on another site?** The dashboard and the Metrics
+   Visualizer served by this server need no CORS setting. A web app served
+   from anywhere else can read the API only when its exact origin (scheme,
+   host, and port, such as `https://viz.example.edu` or
+   `http://localhost:8080`) is listed in `API_CORS_ORIGINS`. Without it the
+   web app reports a network error. Desktop apps do not need it.
 
 3. **Apply the change.** Always include `--remove-orphans` so switching the
    feature off later also removes the API container.
@@ -179,7 +182,8 @@ already running.
    API (self-signed mode only). See [Certificates](#certificates).
 
 7. **Open the dashboard** at `https://<server>:8443/` and sign in with an
-   account from step 5.
+   account from step 5. The Metrics Visualizer is at
+   `https://<server>:8443/visualizer/` and accepts the same accounts.
 
 8. **Open the firewall** for trusted admin, help desk and reporting
    workstations to the API port only. Control processors never need access to it. To publish
@@ -386,10 +390,11 @@ Whatever proxy you use:
   tokens may use a prefix such as `https://avsm.example.edu/analytics/`:
   strip it at the proxy, and give apps the address with the prefix (the
   Metrics Visualizer accepts `https://avsm.example.edu/analytics`).
-- **Web Visualizer.** If the web build of the Metrics Visualizer calls the
+- **Web apps on other sites.** If a web app hosted on another site calls the
   API, list its origin in `API_CORS_ORIGINS`. The API answers CORS
   itself, so the proxy must pass `OPTIONS` requests and the `Origin` header
-  through unchanged and must not add its own CORS headers.
+  through unchanged and must not add its own CORS headers. The dashboard
+  and the Visualizer served by the API need no CORS.
 
 ### nginx
 
@@ -539,8 +544,8 @@ curl -fsS -H "Authorization: Bearer $TOKEN" https://avsm.example.edu/api/v1/info
 The first prints `{"ok":true}` and the second the server
 information. A `401` or `403` on the second means the token is wrong; a
 `404.15` (IIS) or `414` means the proxy refuses long query strings; a network
-error from the web Visualizer usually means its origin is missing from
-`API_CORS_ORIGINS`. If sign-in answers `403` with "must come from a page
+error from a web app hosted on another site usually means its origin is
+missing from `API_CORS_ORIGINS`. If sign-in answers `403` with "must come from a page
 served by this server", the proxy changed the `Host` header. If the API log shows the proxy's address
 in `rejected request` lines, check `TRUSTED_PROXY_NET`.
 
@@ -626,7 +631,7 @@ The full list below is for people who run the binary or image directly.
 | `TLS_HOSTNAMES` | for `self-signed` | Comma-separated host names and IP addresses for the certificate. No wildcards. |
 | `TLS_DIR` | no | `self-signed` only: writable directory for the generated CA and certificate. Default `/var/lib/avsm-api/tls`. |
 | `API_ALLOWED_NET` | no | Comma-separated CIDR allow-list (at most 256 entries) for requests with an API token, e.g. `10.20.0.0/16,192.0.2.10/32`. Empty allows any address that can reach the port. |
-| `DASHBOARD_ALLOWED_NET` | no | CIDR allow-list for the dashboard, sign-in and session cookies, in the same format. Empty uses `API_ALLOWED_NET`. |
+| `DASHBOARD_ALLOWED_NET` | no | CIDR allow-list for the web apps (dashboard and Visualizer), sign-in and session cookies, in the same format. Empty uses `API_ALLOWED_NET`. |
 | `TRUSTED_PROXY_NET` | no | CIDR list of reverse proxies whose `X-Forwarded-For` header is used. Empty ignores the header. |
 | `SESSION_IDLE_TIMEOUT` | no | Sign-in session ends after this long without a request: `5m` to `30d`, written as minutes, hours, or days (`30m`, `12h`, `7d`). Default `12h`. |
 | `SESSION_MAX_AGE` | no | Sign-in session ends this long after sign-in, at least the idle timeout: `1h` to `90d`. Default `7d`. |
@@ -634,7 +639,7 @@ The full list below is for people who run the binary or image directly.
 | `MONITOR_FLAP_WINDOW` | no | Period in which repeated connection changes are counted: `5m` to `1d`. Default `30m`. |
 | `MONITOR_FLAP_MIN_CHANGES` | no | Changes between Connected and Disconnected within the window that open a `device_repeated_changes` item: `2` to `100`. Default `4`. |
 | `STATUS_LOOKBACK_DAYS` | no | Rooms that have not reported for this many days leave live status: `1` to `365`. Default `30`. |
-| `API_CORS_ORIGINS` | no | Comma-separated exact origins (at most 32) allowed to call the API from a browser, e.g. `https://viz.example.edu`. Required for the web build of the Metrics Visualizer. Empty disables CORS. Wildcards and `null` are rejected. |
+| `API_CORS_ORIGINS` | no | Comma-separated exact origins (at most 32) allowed to call the API from a browser, e.g. `https://viz.example.edu`. Needed only for web apps hosted on another site; the dashboard and Visualizer served by the API do not need it. Empty disables CORS. Wildcards and `null` are rejected. |
 | `TLS_CERT_FILE`, `TLS_KEY_FILE` | no | `provided` only: PEM certificate chain and private key readable by the API. Default `/tls/tls.crt` and `/tls/tls.key`. Refused in the other modes. |
 | `GOMEMLIMIT` | no | Go heap limit. When unset, the API sets it to 80% of the container's memory limit. |
 | `HEALTHCHECK_URL` | no | Override the URL used by `avsm-api healthcheck`. |
@@ -720,6 +725,7 @@ session before calling an HTTPS address.
 | `GET /openapi.yaml` | none | This API's OpenAPI 3.1 description |
 | `GET /ca.crt` | none | The generated certificate authority to install on devices (`TLS_MODE=self-signed` only) |
 | `GET /` | none | The [Monitoring Dashboard](../../monitoring_dashboard_app/monitoring_dashboard_app/README.md) web app (and its files), which then signs in |
+| `GET /visualizer/` | none | The web build of the [Metrics Visualizer](../../visualizer_app/metrics_visualizer/README.md) (and its files); `/visualizer` redirects here |
 | `GET /api/v1/info` | token | Server time, data coverage, heartbeat purge status, TLS mode and certificate expiry |
 | `GET /api/v1/clients` | token | Rooms seen in a range with counts and last-seen times |
 | `GET /api/v1/events` | token | Raw events, paginated |
@@ -1165,7 +1171,7 @@ Five different limits answer `429 too_many_requests`. Every `429` carries a
 8. **Generate a client** if you like: point
    [OpenAPI Generator](https://openapi-generator.tech/) or your language's
    tooling at `/openapi.yaml`.
-9. **From a browser** (including the web build of the Metrics Visualizer), add
+9. **From a browser**, add
    your app's exact origin to `API_CORS_ORIGINS`; otherwise the browser
    blocks every response. Never put a token into a public web page: use a
    sign-in proxy or keep the app on trusted staff machines.
@@ -1266,13 +1272,14 @@ bash Self_Hosted/api/api_integration_test.sh
 
 It performs the following:
 
-1. Builds the image with the dashboard's web build (`API_IT_WEB_DIR`, or a
-   one-file stand-in) and provisions twice.
+1. Builds the image with the dashboard's and the Visualizer's web builds
+   (`API_IT_WEB_DIR` and `API_IT_VISUALIZER_DIR`, or one-file stand-ins) and
+   provisions twice.
 2. Checks that the server refuses to start with the superuser role.
 3. Creates users and tokens with the CLI, then probes the running API with a
    token and a sign-in session, including cross-site sign-in, revoking a
-   token and disabling a user while the server runs, and serving the
-   dashboard.
+   token and disabling a user while the server runs, and serving both web
+   apps.
 4. Restarts the server with allow-lists and a trusted proxy and checks them
    with real container addresses, including the username lockout.
 5. Runs the database-backed Go tests.
@@ -1293,17 +1300,23 @@ endpoints), `authstore.go` (sign-in SQL and its self-check), `credentials.go`
 `monitor.go` (live status rules), `monitor_text.go` (attention summaries),
 `monitor_pg.go` (live status queries and change listener),
 `status_handlers.go` (live status endpoints), `stream.go` (live stream),
-`webapp.go` (serves the dashboard's web build from `/app/web`, or `WEB_DIR`),
+`webapp.go` (serves the web builds from `/app/web`, or `WEB_DIR`: each
+folder with an `index.html` is one app),
 `store.go` (read-only SQL and the startup self-check), `provision.go` (roles,
 grants, indexes), `tlsconf.go`, `ratelimit.go`, `cursor.go`, and
 `openapi.yaml` (embedded into the binary).
 Keep `openapi.yaml`, this README, and the handlers in sync when you change the
 API; `TestOpenAPIDocumentsEveryRoute` catches missing routes.
 
-The image takes the dashboard from a `dashboard` build context; without one
-it serves the API only:
+The image takes the dashboard from a `dashboard` build context and the
+Visualizer from a `visualizer` build context; without them it serves the API
+only:
 
 ```bash
 (cd monitoring_dashboard_app/monitoring_dashboard_app && flutter build web --release --no-web-resources-cdn)
-docker build --build-context dashboard=monitoring_dashboard_app/monitoring_dashboard_app/build/web -t avsm-api Self_Hosted/api
+(cd visualizer_app/metrics_visualizer && flutter build web --release --no-web-resources-cdn --base-href /visualizer/)
+docker build \
+  --build-context dashboard=monitoring_dashboard_app/monitoring_dashboard_app/build/web \
+  --build-context visualizer=visualizer_app/metrics_visualizer/build/web \
+  -t avsm-api Self_Hosted/api
 ```

@@ -5,9 +5,9 @@ set -Eeuo pipefail
 # PostgreSQL 18 on a private, --internal Docker network: no published ports,
 # no host mounts, no persistent volumes, no internet access for the test
 # containers. It
-#   1. builds the production image with a dashboard web build (the real one
-#      from API_IT_WEB_DIR, or a one-file stand-in), or uses API_IT_IMAGE,
-#      which must include a dashboard build,
+#   1. builds the production image with the dashboard and visualizer web
+#      builds (the real ones from API_IT_WEB_DIR and API_IT_VISUALIZER_DIR,
+#      or one-file stand-ins), or uses API_IT_IMAGE, which must include both,
 #   2. applies ../schema.sql (the ingest schema) and seeds sample rows,
 #   3. runs `avsm-api provision` twice (idempotency),
 #   4. proves the server refuses to start with the superuser role,
@@ -15,7 +15,7 @@ set -Eeuo pipefail
 #      user with the admin commands, and probes it from another container
 #      (bearer tokens, sign-in, session cookie, sign-out, cross-site sign-in,
 #      revoking a token and disabling a user on the running server, and
-#      serving the dashboard),
+#      serving the dashboard and the visualizer),
 #   6. restarts it with allow-lists and a trusted proxy and checks them with
 #      real container addresses, plus the username lockout across addresses,
 #   7. runs the database-backed Go tests (db_integration_test.go) from another
@@ -72,7 +72,15 @@ if [[ -z "${API_IT_IMAGE:-}" ]]; then
     printf '<!DOCTYPE html><html lang="en"><title>AV Monitoring Dashboard</title></html>\n' > "$WEB_DIR/index.html"
   fi
   [[ -f "$WEB_DIR/index.html" ]] || fail "no dashboard web build in $WEB_DIR"
-  docker build --quiet --tag "$IMAGE" --build-context dashboard="$WEB_DIR" "$SOURCE_DIR" >/dev/null
+  VISUALIZER_DIR="${API_IT_VISUALIZER_DIR:-}"
+  if [[ -z "$VISUALIZER_DIR" ]]; then
+    VISUALIZER_DIR="$WORK_DIR/visualizer"
+    mkdir -p "$VISUALIZER_DIR"
+    printf '<!DOCTYPE html><html lang="en"><title>AV Metrics Visualizer</title></html>\n' > "$VISUALIZER_DIR/index.html"
+  fi
+  [[ -f "$VISUALIZER_DIR/index.html" ]] || fail "no visualizer web build in $VISUALIZER_DIR"
+  docker build --quiet --tag "$IMAGE" --build-context dashboard="$WEB_DIR" \
+    --build-context visualizer="$VISUALIZER_DIR" "$SOURCE_DIR" >/dev/null
 fi
 
 step "Cross-compiling the Go test binary"
@@ -265,6 +273,10 @@ expect '/api/v1/events?limit=0' "$TOKEN" 400 "" >/dev/null
 expect /api/v1/nope "$TOKEN" 404 "" >/dev/null
 expect / "" 200 '<title>AV Monitoring Dashboard</title>' >/dev/null
 expect /index.html "" 200 '<title>AV Monitoring Dashboard</title>' >/dev/null
+expect /visualizer/ "" 200 '<title>AV Metrics Visualizer</title>' >/dev/null
+visualizer_redirect="$(docker exec "$RUNNER" sh -c 'wget -S -O /dev/null http://avsm-api:8081/visualizer 2>&1' || true)"
+[[ "$visualizer_redirect" == *" 301 "* && "${visualizer_redirect,,}" == *"location: /visualizer/"* ]] ||
+  { printf '%s\n' "$visualizer_redirect" >&2; fail "/visualizer does not redirect to /visualizer/"; }
 web_headers="$(docker exec "$RUNNER" sh -c 'wget -S -O /dev/null http://avsm-api:8081/ 2>&1' || true)"
 [[ "$web_headers" == *"'wasm-unsafe-eval'"* && "$web_headers" == *"Cache-Control: no-cache"* && "${web_headers,,}" == *'etag: "'* ]] ||
   { printf '%s\n' "$web_headers" >&2; fail "the dashboard is served without its CSP, Cache-Control or ETag"; }

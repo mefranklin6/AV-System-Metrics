@@ -2,19 +2,22 @@ name: Self-Hosted GHCR
 
 # Operators download the Compose files and scripts straight from main, so pull
 # requests run every test before merge. Images are published only on push and
-# manual runs. The avsm-api image includes the Monitoring Dashboard's web
-# build, so changes to the dashboard or its client package publish it too.
+# manual runs. The avsm-api image includes the Monitoring Dashboard's and the
+# Metrics Visualizer's web builds, so changes to either app or to their client
+# package publish it too.
 on:
   push:
     paths:
       - "Self_Hosted/**"
       - "monitoring_dashboard_app/**"
+      - "visualizer_app/**"
       - "packages/avsm_client/**"
       - ".github/workflows/self-hosted-ghcr.yml"
   pull_request:
     paths:
       - "Self_Hosted/**"
       - "monitoring_dashboard_app/**"
+      - "visualizer_app/**"
       - "packages/avsm_client/**"
       - ".github/workflows/self-hosted-ghcr.yml"
   workflow_dispatch:
@@ -208,7 +211,7 @@ jobs:
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
-          # The release monitoring-dashboard-app.yml tests with.
+          # The release monitoring-dashboard-app.yml and visualizer-app.yml test with.
           channel: stable
           flutter-version: 3.50.1
           cache: true
@@ -221,9 +224,17 @@ jobs:
           flutter pub get
           flutter build web --release --no-web-resources-cdn
 
+      # Served at /visualizer/, so its relative URLs need that base.
+      - name: Build the Metrics Visualizer for the web
+        working-directory: ./visualizer_app/metrics_visualizer
+        run: |
+          flutter pub get
+          flutter build web --release --no-web-resources-cdn --base-href /visualizer/
+
       - name: Test API server with PostgreSQL
         env:
           API_IT_WEB_DIR: ${{ github.workspace }}/monitoring_dashboard_app/monitoring_dashboard_app/build/web
+          API_IT_VISUALIZER_DIR: ${{ github.workspace }}/visualizer_app/metrics_visualizer/build/web
         run: bash ./Self_Hosted/api/api_integration_test.sh
 
       - name: Normalize image name
@@ -259,7 +270,9 @@ jobs:
         with:
           context: ./Self_Hosted/api
           file: ./Self_Hosted/api/Dockerfile
-          build-contexts: dashboard=./monitoring_dashboard_app/monitoring_dashboard_app/build/web
+          build-contexts: |
+            dashboard=./monitoring_dashboard_app/monitoring_dashboard_app/build/web
+            visualizer=./visualizer_app/metrics_visualizer/build/web
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
