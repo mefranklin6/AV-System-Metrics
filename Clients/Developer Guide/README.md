@@ -122,6 +122,8 @@ A `Heartbeat` message may carry an optional `status` object: the client's last-k
   ```
 
 - Build the snapshot from calls the program already makes, so control programs need no extra code. Do not include traces or custom actions.
+- List a name once it has a connection state. Programs also use `Started` and `Stopped` for sources and mutes, so a name with only a power state is not a device.
+- Report system power (`System Power`, `System`, optionally followed by ` - <reason>`, in any case) as one `System Power` entry holding the latest state.
 - If adding the snapshot would push a request past 10 KB, send the heartbeat in the next request.
 
 ## Client Methods
@@ -135,6 +137,7 @@ To match the supported client API, expose these public methods. Use the naming c
 - `connected(metric_name)` - queues a message with `action` set to `Connected`.
 - `disconnected(metric_name)` - queues a message with `action` set to `Disconnected`.
 - `custom(action, metric_name)` - queues a message using the provided action.
+- `clear_status()` - forgets every device's last-known state, for programs that rebuild their device list. It queues nothing.
 - `flush()` - sends queued messages immediately.
 
 Conceptual template:
@@ -150,6 +153,7 @@ class Metrics:
     connected(metric_name)
     disconnected(metric_name)
     custom(action, metric_name)
+    clear_status()
     flush()
 ```
 
@@ -162,6 +166,8 @@ The module should also accept these settings during construction or initializati
 - Optional batch size, no more than 25.
 - Optional flush interval.
 - Optional maximum local cache size for retry/backlog protection.
+- Optional switch to leave the status snapshot off heartbeats (on by default).
+- Optional heartbeat interval in seconds, sent as `interval_s` in the snapshot.
 
 ## Expected Client Behavior
 
@@ -175,10 +181,12 @@ A production client module should avoid blocking AV control logic while sending 
 - Use a timer-based fallback flush so low-volume events are eventually sent.
 - Send batches as `{"messages": [...]}` when batching is supported by the platform.
 - Keep batches at or below 25 messages. The reference client defaults to 20.
+- End a batch early if one more message would pass the 10 KB body limit.
 - Validate successful responses by requiring `ok` to be `true` and `count` to match the number of messages sent.
 - Retry transient failures, including network failures, HTTP `429`, and HTTP `5xx` responses.
 - Treat HTTP `400`, `401`, `403`, `405`, and `413` responses as configuration or payload errors rather than endlessly retrying them.
 - Requeue failed transient batches ahead of newer metrics to preserve order.
+- Log any `warnings` in a `201` response, and treat the batch as sent.
 - Cap the local cache so a long outage cannot exhaust memory.
 - Log send failures clearly enough for field troubleshooting.
 

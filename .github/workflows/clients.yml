@@ -1,0 +1,49 @@
+name: Clients
+
+# Runs the offline checks of every client module. None of them needs
+# hardware or a server: the clients run against mock platform libraries.
+on:
+  push:
+    paths:
+      - "Clients/**"
+      - ".github/workflows/clients.yml"
+  pull_request:
+    paths:
+      - "Clients/**"
+      - ".github/workflows/clients.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clients-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Client offline checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Extron ECS (Python)
+        working-directory: Clients/Extron ECS
+        run: python3 -m unittest -v test_metrics_client
+
+      - name: AMX (Python)
+        working-directory: Clients/AMX_AI_Generated
+        run: python3 -m unittest -v test_metrics_client
+
+      - name: Crestron (C#)
+        shell: pwsh
+        run: ./Clients/Crestron_AI_Generated/test_metrics_client.ps1
+
+      - name: Q-SYS (Lua)
+        working-directory: Clients/QSC_AI_Generated
+        run: >-
+          docker run --rm -v "$PWD:/src:ro" -w /src alpine:3.22
+          sh -c 'apk add --no-cache lua5.3 lua5.3-rapidjson >/dev/null && lua5.3 test_metrics_client.lua'

@@ -53,7 +53,7 @@ The **Recommended** column is what new programs should send. The **Also recogniz
 | Audio muted / unmuted | `start("<Channel> Mute")` / `stop("<Channel> Mute")` | `<Channel> Muted`; `custom("Muted", "<Channel>")` / `custom("Unmuted", "<Channel>")` |
 | Volume set | `custom("Level <0-100>", "<Channel> Volume")` | Action `Level <number>` followed by any text, such as `Level 31 (Device -18.8)` |
 | Wireless presentation share started | `custom("Share", "<System or station name>")` | |
-| Processor is alive | `heartbeat()` on a timer, for example every 5 minutes | |
+| Processor is alive | `heartbeat()` on a timer, for example every 5 minutes, or every 60 seconds for rooms watched in live monitoring | |
 | Anything else | `trace("<what happened>")` or `custom("<action>", "<metric>")` | |
 
 ### System power
@@ -78,6 +78,7 @@ The **Recommended** column is what new programs should send. The **Also recogniz
 - Prefer specific types (`Display` rather than `Projector` for a flat panel, `Laser Projector` if you track lamp and laser models separately). If your program cannot change names, set **Device type overrides** in the Visualizer settings.
 - `Started` / `Stopped` should reflect the device's actual power state from feedback when you have it, not just the command that was sent.
 - Device sessions are independent of system power, so a device that stays on after the system is off shows up as a long device session.
+- Live monitoring lists a device once it reports `Connected` or `Disconnected`. Its `Started` / `Stopped` then show as its power state. A name that only reports `Started` / `Stopped` is not listed, because sources and mutes use them too.
 
 ### Controls
 
@@ -90,6 +91,12 @@ The **Recommended** column is what new programs should send. The **Also recogniz
 ### Heartbeats
 
 Call `heartbeat()` on a fixed timer. The Visualizer uses heartbeats to show when each room's processor was reachable and to find gaps. A room that never sends heartbeats shows "No heartbeats" rather than "offline". The self-hosted server deletes old heartbeats after `HEARTBEAT_RETENTION_DAYS` (30 by default).
+
+For rooms watched in the [Monitoring Dashboard](monitoring_dashboard_app/monitoring_dashboard_app/README.md), call `heartbeat()` every 60 seconds and set the client's heartbeat interval to match, so a room shows offline within a few minutes:
+
+- Each heartbeat carries the last-known connection and power state of every device, built from your `connected()`, `disconnected()`, `start()` and `stop()` calls. You do not need to add any code for it.
+- The snapshot keeps live status correct if an event was lost. It is not stored as events, so it does not appear in history or in the Visualizer.
+- The self-hosted server stores at most one heartbeat event per room every `HEARTBEAT_STORE_INTERVAL` (5 minutes by default), so 60-second heartbeats do not grow the database.
 
 ## What the Visualizer derives from each event
 

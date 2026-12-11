@@ -21,13 +21,14 @@ Clients expose these methods:
 - `disconnected(metric_name)` - records `Disconnected`.
 - `custom(action, metric_name)` - records a custom action.
 - `trace(metric_name)` - records a point-in-time trace event.
+- `clear_status()` - forgets the last-known device states sent with heartbeats.
 - `flush()` - sends queued metrics immediately.
 
 The exact case and naming of the methods follow the language they were written in (such as `PascalCase` for C#, `snake_case` for Python).
 
 ## What to Track
 
-- Call `heartbeat` from a recurring timer to confirm that the control system is running. The Extron method also accepts the timer and count arguments supplied by `extronlib.system.Timer` callbacks.
+- Call `heartbeat` from a recurring timer to confirm that the control system is running. Every 60 seconds suits rooms watched in live monitoring. The Extron method also accepts the timer and count arguments supplied by `extronlib.system.Timer` callbacks.
 - Add `start` and `stop` calls when turning devices on or off, including when restarting the processor.
 - Add `connected` and `disconnected` calls to device monitors that would otherwise alert you or report to a central monitoring server.
 - Add `custom` calls for state changes that need a specific action, such as `custom("Muted", "Microphone 1")`.

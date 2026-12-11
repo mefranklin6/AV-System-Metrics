@@ -65,6 +65,14 @@ Crestron client check (compiles `MetricsClient.cs` in-process via PowerShell):
 pwsh Clients/Crestron_AI_Generated/test_metrics_client.ps1
 ```
 
+Q-SYS client check (Lua 5.3 + rapidjson with mock `Timer`/`HttpClient`; from `Clients/QSC_AI_Generated/`, needs Docker):
+
+```sh
+docker run --rm -v "$PWD:/src:ro" -w /src alpine:3.22 sh -c 'apk add --no-cache lua5.3 lua5.3-rapidjson >/dev/null && lua5.3 test_metrics_client.lua'
+```
+
+CI (`.github/workflows/clients.yml`, Ubuntu) runs all four client checks on changes under `Clients/`.
+
 Flutter visualizer (from `visualizer_app/metrics_visualizer/`):
 
 ```sh
@@ -125,6 +133,8 @@ A change to limits, payload shape, or status codes needs to be made in both back
 ### Clients
 
 Every client exposes the same API: `heartbeat()`, `start()`, `stop()`, `trace()`, `connected()`, `disconnected()`, `custom(action, metric)`, `flush()`. Each one queues events, flushes on batch size (default 20, max 25) or on a timer, requeues failed batches ahead of newer events, and caps its cache. The Extron client falls back to mock `extronlib` classes when that library isn't installed, so it also runs as a plain Python 3 client on a workstation. A client never needs to know which backend it is talking to; only the endpoint URI changes.
+
+Each client also keeps a last-known device state table and attaches it to heartbeats as the `status` snapshot (`send_status`, `heartbeat_interval`, `clear_status()`). The rules mirror the API server's status engine in `Self_Hosted/api/monitor.go`: a name is listed only once it has a connection state (programs use `Started`/`Stopped` for sources and mutes too), and system power names (`isSystemPowerMetric`) fold into one `System Power` entry. Batches also end early before the 10 KB body limit, and server `warnings` are logged, never treated as failures. Keep the four clients, the Developer Guide and `monitor.go` in sync.
 
 ### API server and visualizer
 
