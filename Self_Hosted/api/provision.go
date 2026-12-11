@@ -55,11 +55,18 @@ var provisionIndexes = []indexSpec{
 		name:      "idx_metric_events_heartbeat_client_ts",
 		createSQL: `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_metric_events_heartbeat_client_ts ON public.metric_events (clientname, event_timestamp) WHERE action = 'Heartbeat'`,
 	},
+	{
+		// The live status engine reads the latest connection and power
+		// report of every room and metric through this index.
+		name:      "idx_metric_events_state_client_metric_ts",
+		createSQL: `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_metric_events_state_client_metric_ts ON public.metric_events (clientname, metric, event_timestamp DESC) INCLUDE (action, event_id) WHERE action IN ('Connected', 'Disconnected', 'Started', 'Stopped')`,
+	},
 }
 
 const (
 	provisionReadySQL = `SELECT to_regclass('public.metric_events') IS NOT NULL
-    AND to_regclass('public.heartbeat_purge_status') IS NOT NULL`
+    AND to_regclass('public.heartbeat_purge_status') IS NOT NULL
+    AND to_regclass('public.client_status') IS NOT NULL`
 	roleExistsSQL = `SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)`
 	// Utility statements cannot take bind parameters, so PostgreSQL itself
 	// quotes the identifier (%I) and password literal (%L) from bind values.
@@ -175,6 +182,7 @@ func privilegeSQL() []string {
 		`GRANT USAGE ON SCHEMA public TO ` + readerRole,
 		`GRANT SELECT (` + strings.Join(readerColumns, ", ") + `) ON public.metric_events TO ` + readerRole,
 		`GRANT SELECT ON public.heartbeat_purge_status TO ` + readerRole,
+		`GRANT SELECT ON public.client_status TO ` + readerRole,
 	}
 }
 
@@ -343,7 +351,7 @@ func waitForSchema(ctx context.Context, db *sql.DB, timeout, interval time.Durat
 		case err == nil && ready:
 			return nil
 		case err == nil:
-			lastErr = errors.New("table metric_events does not exist yet (the ingest service creates it on startup)")
+			lastErr = errors.New("the ingest tables do not exist yet (the ingest service creates them on startup)")
 		default:
 			lastErr = err
 		}

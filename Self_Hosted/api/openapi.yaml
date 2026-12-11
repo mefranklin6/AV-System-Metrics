@@ -21,8 +21,9 @@ info:
     * Heartbeat rows (`action = "Heartbeat"`) are excluded unless
       `include_heartbeats=true`. Heartbeats older than the server's retention
       (default 30 days) are purged by the ingest service.
-    * The server never filters by client name; synthetic clients such as
-      `AVSM-System` (server lifecycle traces) are returned like any other client.
+    * The history endpoints never filter by client name; synthetic clients such
+      as `AVSM-System` (server lifecycle traces) are returned like any other
+      client. The live status endpoints leave `AVSM-System` out.
     * The source IP address of devices is never exposed.
 
     ## Rate limits (429)
@@ -99,6 +100,30 @@ tags:
       should use an API token instead.
   - name: Analytics
     description: Authenticated read-only analytics endpoints
+  - name: Live status
+    description: |
+      The current state of every room, kept in memory by the server and updated
+      within about a second of the ingest service accepting a message. A room
+      is listed once it has reported within `STATUS_LOOKBACK_DAYS` (default 30).
+
+      * **Presence.** `online`, `offline`, or `no_heartbeats` (the room has
+        never sent a heartbeat, so it cannot be called offline). A room is
+        offline when nothing has been received from it for longer than
+        `offline_after_seconds`: three heartbeat intervals, and at least
+        `MONITOR_OFFLINE_MIN` (default 3 minutes). The interval is the one the
+        room declares in its heartbeat status, else the median of its recent
+        heartbeat gaps, else 5 minutes.
+      * **Devices.** A device is any metric that reports `Connected` or
+        `Disconnected`, or that the room's heartbeat status lists. Its
+        connection and power state are the latest reports by event time.
+      * **System power.** `Started` and `Stopped` on the metrics `System Power`
+        or `System`, optionally followed by ` - <reason>`.
+      * **Attention items.** What the data shows that someone may want to look
+        at, with a one-sentence `summary` and structured `facts`. Summaries
+        state counts and states only; they never suggest a cause or an action.
+
+      These endpoints answer `503 unavailable` with `Retry-After: 5` until the
+      server has loaded the current state after starting.
 paths:
   /health:
     get:
@@ -283,6 +308,7 @@ paths:
         `activity_range` is the earliest and latest `event_timestamp` of all
         non-heartbeat events. `heartbeat_purge` reflects the latest heartbeat purge
         recorded by the ingest service; every field is `null` when no purge has run.
+        `monitor` reports whether live status is following changes.
         This endpoint takes no query parameters.
       responses:
         "200":
@@ -301,6 +327,13 @@ paths:
                   retention_days: 30
                   cutoff: "2026-10-11T03:00:00.000000Z"
                   finished_at: "2026-11-10T03:00:12.512000Z"
+                tls:
+                  mode: self-signed
+                  expires_at: "2027-02-09T00:00:00.000000Z"
+                monitor:
+                  state: live
+                  since: "2026-11-10T08:00:02.120000Z"
+                  rooms: 412
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
@@ -525,6 +558,172 @@ paths:
         "429": { $ref: "#/components/responses/TooManyRequests" }
         "500": { $ref: "#/components/responses/Internal" }
         "503": { $ref: "#/components/responses/Unavailable" }
+  /api/v1/status/clients:
+    get:
+      tags: [Live status]
+      operationId: listClientStatus
+      summary: Current status of every room
+      description: |
+        One entry per room, sorted by `clientname` in binary (code point)
+        order. This endpoint takes no query parameters.
+      responses:
+        "200":
+          description: Room status
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StatusClientsResponse" }
+              example:
+                server_time: "2026-11-11T00:22:09.709041Z"
+                monitor: { state: live, since: "2026-11-10T08:00:02.120000Z", rooms: 1 }
+                clients:
+                  - clientname: SCI-101
+                    presence:
+                      state: online
+                      last_seen_at: "2026-11-11T00:21:40.002000Z"
+                      last_heartbeat_at: "2026-11-11T00:21:40.002000Z"
+                      heartbeat_interval_seconds: 60
+                      interval_source: declared
+                      offline_after_seconds: 180
+                    system_power: { state: Started, since: "2026-11-10T14:00:03.000000Z", source: event }
+                    devices: { total: 3, connected: 2, disconnected: 1 }
+                    attention_count: 1
+                    client_version: extron-python/2.2.0
+                    program_start: "2026-11-10T08:00:00.000000Z"
+                    status_at: "2026-11-11T00:21:40.002000Z"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "405": { $ref: "#/components/responses/MethodNotAllowed" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /api/v1/status/clients/{clientname}:
+    get:
+      tags: [Live status]
+      operationId: getClientStatus
+      summary: One room's devices, attention items, and recent events
+      description: |
+        `recent_events` holds the room's newest non-heartbeat events from the
+        last 24 hours (at most 100), newest first. URL-encode the client name;
+        a `/` in a name is sent as `%2F`. This endpoint takes no query
+        parameters.
+      parameters:
+        - name: clientname
+          in: path
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+      responses:
+        "200":
+          description: Room detail
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StatusClientResponse" }
+              example:
+                server_time: "2026-11-11T00:22:09.709041Z"
+                monitor: { state: live, since: "2026-11-10T08:00:02.120000Z", rooms: 412 }
+                client:
+                  clientname: SCI-101
+                  presence:
+                    state: online
+                    last_seen_at: "2026-11-11T00:21:40.002000Z"
+                    last_heartbeat_at: "2026-11-11T00:21:40.002000Z"
+                    heartbeat_interval_seconds: 60
+                    interval_source: declared
+                    offline_after_seconds: 180
+                  system_power: { state: Started, since: "2026-11-10T14:00:03.000000Z", source: event }
+                  devices: { total: 1, connected: 0, disconnected: 1 }
+                  attention_count: 1
+                  client_version: extron-python/2.2.0
+                  program_start: "2026-11-10T08:00:00.000000Z"
+                  status_at: "2026-11-11T00:21:40.002000Z"
+                devices:
+                  - name: Projector 1
+                    connection: { state: Disconnected, since: "2026-11-11T00:12:31.500000Z", source: event }
+                    power: { state: Started, since: "2026-11-10T14:00:05.000000Z", source: event }
+                    changes_in_window: 1
+                    in_snapshot: true
+                attention:
+                  - id: device_disconnected/SCI-101/Projector%201
+                    kind: device_disconnected
+                    clientname: SCI-101
+                    device: Projector 1
+                    opened_at: "2026-11-11T00:12:32.004000Z"
+                    updated_at: "2026-11-11T00:12:32.004000Z"
+                    summary: Projector 1 in SCI-101 is Disconnected.
+                    facts: { state: Disconnected, since: "2026-11-11T00:12:31.500000Z", source: event }
+                recent_events:
+                  - id: 918274
+                    clientname: SCI-101
+                    event_timestamp: "2026-11-11T00:12:31.500000Z"
+                    metric: Projector 1
+                    action: Disconnected
+                    event_id: 0f8c3c6e-5d0a-4b8e-9b1e-2f3c4d5e6f70
+                    received_at: "2026-11-11T00:12:32.004000Z"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: The server has no live status for that room. It has not reported within `STATUS_LOOKBACK_DAYS`, or it is `AVSM-System`.
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+              example: { type: "about:blank", title: "Not Found", status: 404, detail: "No live status for that client. It has not reported recently or is not monitored.", code: not_found }
+        "405": { $ref: "#/components/responses/MethodNotAllowed" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /api/v1/status/attention:
+    get:
+      tags: [Live status]
+      operationId: listAttention
+      summary: Open attention items
+      description: |
+        Every open attention item, ordered by kind (`room_offline`,
+        `device_disconnected`, `device_repeated_changes`,
+        `room_repeatedly_offline`), then newest `opened_at` first. An item's
+        `id` stays the same while it is open. This endpoint takes no query
+        parameters.
+      responses:
+        "200":
+          description: Open attention items
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StatusAttentionResponse" }
+              example:
+                server_time: "2026-11-11T00:22:09.709041Z"
+                monitor: { state: live, since: "2026-11-10T08:00:02.120000Z", rooms: 412 }
+                attention:
+                  - id: room_offline/LIB-210
+                    kind: room_offline
+                    clientname: LIB-210
+                    device: null
+                    opened_at: "2026-11-11T00:05:11.000000Z"
+                    updated_at: "2026-11-11T00:05:11.000000Z"
+                    summary: LIB-210 has not reported for more than 15 minutes. It reports every 5 minutes.
+                    facts:
+                      last_seen_at: "2026-11-10T23:50:09.870000Z"
+                      offline_after_seconds: 900
+                      heartbeat_interval_seconds: 300
+                      interval_source: declared
+                  - id: device_repeated_changes/SCI-101/Projector%201
+                    kind: device_repeated_changes
+                    clientname: SCI-101
+                    device: Projector 1
+                    opened_at: "2026-11-11T00:12:32.004000Z"
+                    updated_at: "2026-11-11T00:18:02.411000Z"
+                    summary: Projector 1 in SCI-101 changed between Connected and Disconnected 6 times in the last 30 minutes. The latest report is Disconnected.
+                    facts:
+                      changes: 6
+                      window_seconds: 1800
+                      last_change_state: Disconnected
+                      last_change_at: "2026-11-11T00:18:01.950000Z"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "405": { $ref: "#/components/responses/MethodNotAllowed" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
 components:
   securitySchemes:
     bearerAuth:
@@ -690,7 +889,10 @@ components:
           schema: { $ref: "#/components/schemas/Problem" }
           example: { type: "about:blank", title: "Internal Server Error", status: 500, detail: "Internal server error.", code: internal }
     Unavailable:
-      description: The database is unreachable, the sign-in database is unreachable, or the query exceeded its time limit (20 s).
+      description: |
+        The database is unreachable, the sign-in database is unreachable, the
+        query exceeded its time limit (20 s), or live status is still starting
+        (`Retry-After: 5`).
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
@@ -760,7 +962,7 @@ components:
     Info:
       type: object
       additionalProperties: false
-      required: [api_version, server_time, activity_range, heartbeat_purge, tls]
+      required: [api_version, server_time, activity_range, heartbeat_purge, tls, monitor]
       properties:
         api_version: { type: string, const: "1" }
         server_time: { $ref: "#/components/schemas/Timestamp" }
@@ -795,6 +997,158 @@ components:
             expires_at:
               description: When the certificate the server presents expires; null when mode is off.
               $ref: "#/components/schemas/NullableTimestamp"
+        monitor: { $ref: "#/components/schemas/MonitorInfo" }
+    MonitorInfo:
+      type: object
+      additionalProperties: false
+      required: [state, since, rooms]
+      properties:
+        state:
+          type: string
+          enum: [starting, live, reconnecting]
+          description: |
+            `starting` until the current state is loaded; `live` while changes
+            are followed; `reconnecting` while the server reconnects to the
+            database. While reconnecting, presence is not re-evaluated and
+            rooms keep their last presence.
+        since: { $ref: "#/components/schemas/Timestamp" }
+        rooms: { type: integer, minimum: 0 }
+    StateValue:
+      type: [object, "null"]
+      additionalProperties: false
+      required: [state, since, source]
+      description: A reported state; null when nothing has been reported.
+      properties:
+        state: { type: string, description: "`Connected` or `Disconnected` for a connection; `Started` or `Stopped` for power." }
+        since:
+          $ref: "#/components/schemas/Timestamp"
+          description: The event time (processor clock) of the report that set this state.
+        source:
+          type: string
+          enum: [event, snapshot]
+          description: Whether the state came from an event or from the room's heartbeat status.
+    ClientStatus:
+      type: object
+      additionalProperties: false
+      required: [clientname, presence, system_power, devices, attention_count, client_version, program_start, status_at]
+      properties:
+        clientname: { type: string, maxLength: 128 }
+        presence:
+          type: object
+          additionalProperties: false
+          required: [state, last_seen_at, last_heartbeat_at, heartbeat_interval_seconds, interval_source, offline_after_seconds]
+          properties:
+            state: { type: string, enum: [online, offline, no_heartbeats] }
+            last_seen_at:
+              $ref: "#/components/schemas/Timestamp"
+              description: When the server last received any message from the room.
+            last_heartbeat_at: { $ref: "#/components/schemas/NullableTimestamp" }
+            heartbeat_interval_seconds: { type: integer, minimum: 1 }
+            interval_source:
+              type: string
+              enum: [declared, observed, assumed]
+              description: "`declared` by the room's heartbeat status, `observed` from its recent heartbeats, or `assumed` (5 minutes)."
+            offline_after_seconds: { type: integer, minimum: 1 }
+        system_power: { $ref: "#/components/schemas/StateValue" }
+        devices:
+          type: object
+          additionalProperties: false
+          required: [total, connected, disconnected]
+          properties:
+            total: { type: integer, minimum: 0 }
+            connected: { type: integer, minimum: 0 }
+            disconnected: { type: integer, minimum: 0 }
+        attention_count: { type: integer, minimum: 0 }
+        client_version: { type: [string, "null"], description: From the room's heartbeat status. }
+        program_start: { $ref: "#/components/schemas/NullableTimestamp" }
+        status_at:
+          $ref: "#/components/schemas/NullableTimestamp"
+          description: When the server received the room's latest heartbeat status.
+    DeviceStatus:
+      type: object
+      additionalProperties: false
+      required: [name, connection, power, changes_in_window, in_snapshot]
+      properties:
+        name: { type: string, maxLength: 128, description: The event `metric`. }
+        connection: { $ref: "#/components/schemas/StateValue" }
+        power: { $ref: "#/components/schemas/StateValue" }
+        changes_in_window:
+          type: integer
+          minimum: 0
+          description: Changes between Connected and Disconnected within `MONITOR_FLAP_WINDOW`.
+        in_snapshot: { type: boolean, description: Listed in the room's latest heartbeat status. }
+    AttentionItem:
+      type: object
+      additionalProperties: false
+      required: [id, kind, clientname, device, opened_at, updated_at, summary, facts]
+      properties:
+        id: { type: string, description: "Stable while the item is open: `<kind>/<clientname>[/<device>]`, with the names URL-encoded." }
+        kind:
+          type: string
+          enum: [room_offline, device_disconnected, device_repeated_changes, room_repeatedly_offline]
+        clientname: { type: string, maxLength: 128 }
+        device: { type: [string, "null"] }
+        opened_at:
+          $ref: "#/components/schemas/Timestamp"
+          description: When the server opened the item. Items open again after a restart, so this can be later than the facts' times.
+        updated_at: { $ref: "#/components/schemas/Timestamp" }
+        summary: { type: string, description: One factual sentence for people. Do not parse it; use `facts`. }
+        facts: { $ref: "#/components/schemas/AttentionFacts" }
+    AttentionFacts:
+      type: object
+      additionalProperties: false
+      description: The facts behind an item. Which members are present depends on `kind`.
+      properties:
+        last_seen_at: { $ref: "#/components/schemas/Timestamp" }
+        offline_after_seconds: { type: integer }
+        heartbeat_interval_seconds: { type: integer }
+        interval_source: { type: string, enum: [declared, observed, assumed] }
+        state: { type: string }
+        since: { $ref: "#/components/schemas/Timestamp" }
+        source: { type: string, enum: [event, snapshot] }
+        changes: { type: integer }
+        window_seconds: { type: integer }
+        last_change_state: { type: string }
+        last_change_at: { $ref: "#/components/schemas/Timestamp" }
+        returned_online_times: { type: integer }
+    StatusClientsResponse:
+      type: object
+      additionalProperties: false
+      required: [server_time, monitor, clients]
+      properties:
+        server_time: { $ref: "#/components/schemas/Timestamp" }
+        monitor: { $ref: "#/components/schemas/MonitorInfo" }
+        clients:
+          type: array
+          items: { $ref: "#/components/schemas/ClientStatus" }
+    StatusClientResponse:
+      type: object
+      additionalProperties: false
+      required: [server_time, monitor, client, devices, attention, recent_events]
+      properties:
+        server_time: { $ref: "#/components/schemas/Timestamp" }
+        monitor: { $ref: "#/components/schemas/MonitorInfo" }
+        client: { $ref: "#/components/schemas/ClientStatus" }
+        devices:
+          type: array
+          items: { $ref: "#/components/schemas/DeviceStatus" }
+        attention:
+          type: array
+          items: { $ref: "#/components/schemas/AttentionItem" }
+        recent_events:
+          type: array
+          maxItems: 100
+          items: { $ref: "#/components/schemas/Event" }
+    StatusAttentionResponse:
+      type: object
+      additionalProperties: false
+      required: [server_time, monitor, attention]
+      properties:
+        server_time: { $ref: "#/components/schemas/Timestamp" }
+        monitor: { $ref: "#/components/schemas/MonitorInfo" }
+        attention:
+          type: array
+          items: { $ref: "#/components/schemas/AttentionItem" }
     Client:
       type: object
       additionalProperties: false

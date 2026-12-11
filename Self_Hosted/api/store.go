@@ -136,6 +136,9 @@ type store interface {
 	Summary(ctx context.Context, q summaryQuery) ([]summaryRow, bool, error)
 	// Heartbeats returns up to maxHeartbeatBuckets buckets plus whether it was truncated.
 	Heartbeats(ctx context.Context, q heartbeatQuery) ([]heartbeatSeries, bool, error)
+	// RecentEvents returns a room's newest non-heartbeat events since a
+	// time, newest first.
+	RecentEvents(ctx context.Context, client string, since time.Time, limit int) ([]event, error)
 }
 
 // ---- PostgreSQL implementation ----
@@ -447,7 +450,10 @@ const selfCheckSQL = `SELECT
         OR has_function_privilege(current_user, 'pg_catalog.lo_from_bytea(oid, bytea)', 'EXECUTE')
         OR has_function_privilege(current_user, 'pg_catalog.lo_put(oid, bigint, bytea)', 'EXECUTE'),
     has_column_privilege(current_user, 'public.metric_events', 'source_ip', 'SELECT'),
-    has_column_privilege(current_user, 'public.metric_events', 'sort_key', 'SELECT')
+    has_column_privilege(current_user, 'public.metric_events', 'sort_key', 'SELECT'),
+    has_any_column_privilege(current_user, 'public.client_status', 'INSERT, UPDATE')
+        OR has_table_privilege(current_user, 'public.client_status', 'DELETE, TRUNCATE'),
+    has_table_privilege(current_user, 'public.client_status', 'SELECT')
 FROM pg_roles r
 WHERE r.rolname = current_user`
 
@@ -471,6 +477,8 @@ type selfCheckResult struct {
 	CanCreateLargeObjects bool
 	CanReadSourceAddress  bool
 	CanReadSortKey        bool
+	CanWriteClientStatus  bool
+	CanReadClientStatus   bool
 }
 
 // problems lists every reason the session is not safe for a read-only API.
@@ -498,6 +506,8 @@ func (r selfCheckResult) problems() []string {
 	add(r.CanCreateLargeObjects, "role can create large objects (EXECUTE on lo_create, lo_creat, lo_from_bytea, or lo_put)")
 	add(r.CanReadSourceAddress, "role can read metric_events.source_ip")
 	add(r.CanReadSortKey, "role can read metric_events.sort_key")
+	add(r.CanWriteClientStatus, "role can modify client_status")
+	add(!r.CanReadClientStatus, "role cannot read client_status (the live status engine needs it)")
 	return problems
 }
 
@@ -513,6 +523,7 @@ func runSelfCheck(ctx context.Context, db *sql.DB) (selfCheckResult, error) {
 		&r.CanInsert, &r.CanUpdate, &r.CanDelete, &r.CanTruncate,
 		&r.CanWritePurgeStatus, &r.CanCreateInPublic, &r.CanCreateInDatabase,
 		&r.CanCreateLargeObjects, &r.CanReadSourceAddress, &r.CanReadSortKey,
+		&r.CanWriteClientStatus, &r.CanReadClientStatus,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return r, errors.New("could not find the current role in pg_roles")

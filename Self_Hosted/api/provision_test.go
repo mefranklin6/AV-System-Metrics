@@ -123,6 +123,7 @@ func TestProvisionStatementText(t *testing.T) {
 	if !strings.Contains(grants, "REVOKE ALL ON ALL TABLES IN SCHEMA public FROM metrics_reader") ||
 		!strings.Contains(grants, "REVOKE CREATE ON SCHEMA public FROM PUBLIC") ||
 		!strings.Contains(grants, "GRANT SELECT ON public.heartbeat_purge_status TO metrics_reader") ||
+		!strings.Contains(grants, "GRANT SELECT ON public.client_status TO metrics_reader") ||
 		!strings.Contains(grants, "pg_catalog.lo_from_bytea(oid, bytea), pg_catalog.lo_put(oid, bigint, bytea) FROM PUBLIC, metrics_reader") {
 		t.Fatalf("missing privilege resets:\n%s", grants)
 	}
@@ -181,7 +182,8 @@ func TestProvisionStatementText(t *testing.T) {
 		}
 	}
 	if !strings.Contains(provisionIndexes[0].createSQL, "(event_timestamp, event_id) WHERE action <> 'Heartbeat'") ||
-		!strings.Contains(provisionIndexes[1].createSQL, "(clientname, event_timestamp) WHERE action = 'Heartbeat'") {
+		!strings.Contains(provisionIndexes[1].createSQL, "(clientname, event_timestamp) WHERE action = 'Heartbeat'") ||
+		!strings.Contains(provisionIndexes[2].createSQL, "(clientname, metric, event_timestamp DESC) INCLUDE (action, event_id) WHERE action IN ('Connected', 'Disconnected', 'Started', 'Stopped')") {
 		t.Fatal("index definitions do not match the spec")
 	}
 }
@@ -243,6 +245,7 @@ func TestProvisionFlowCreatesRoleGrantsAndIndexes(t *testing.T) {
 			"idx_metric_events_activity_ts":         {nil, true},   // missing -> created
 			"idx_metric_events_heartbeat_client_ts": {false, true}, // invalid -> rebuilt
 		},
+		// idx_metric_events_state_client_metric_ts has no states: present.
 	}
 	db, fake := newFakeDB(t, resp.respond)
 	summary, err := provision(context.Background(), db, testReaderPassword, testAuthPassword)
@@ -250,7 +253,7 @@ func TestProvisionFlowCreatesRoleGrantsAndIndexes(t *testing.T) {
 		t.Fatalf("provision: %v", err)
 	}
 	if !summary.roleCreated || !summary.authRoleCreated || summary.membershipsRevoked != 1 ||
-		strings.Join(summary.indexes, ";") != "idx_metric_events_activity_ts created;idx_metric_events_heartbeat_client_ts rebuilt" {
+		strings.Join(summary.indexes, ";") != "idx_metric_events_activity_ts created;idx_metric_events_heartbeat_client_ts rebuilt;idx_metric_events_state_client_metric_ts present" {
 		t.Fatalf("summary = %+v", summary)
 	}
 	if strings.Contains(summary.String(), testReaderPassword) || strings.Contains(summary.String(), testAuthPassword) {
@@ -343,7 +346,7 @@ func TestProvisionExistingRoleAndValidIndexes(t *testing.T) {
 		t.Fatalf("provision: %v", err)
 	}
 	if summary.roleCreated || summary.authRoleCreated || summary.membershipsRevoked != 0 ||
-		strings.Join(summary.indexes, ";") != "idx_metric_events_activity_ts present;idx_metric_events_heartbeat_client_ts present" {
+		strings.Join(summary.indexes, ";") != "idx_metric_events_activity_ts present;idx_metric_events_heartbeat_client_ts present;idx_metric_events_state_client_metric_ts present" {
 		t.Fatalf("summary = %+v", summary)
 	}
 	calls := fake.recorded()
@@ -413,7 +416,7 @@ func TestWaitForSchemaRetriesUntilReady(t *testing.T) {
 
 	never, _ := newFakeDB(t, func(fakeCall) fakeResult { return one(false) })
 	err := waitForSchema(context.Background(), never, 20*time.Millisecond, 5*time.Millisecond)
-	if err == nil || !strings.Contains(err.Error(), "metric_events does not exist") {
+	if err == nil || !strings.Contains(err.Error(), "ingest tables do not exist") {
 		t.Fatalf("err = %v", err)
 	}
 }

@@ -149,7 +149,7 @@ VALUES ($1, $2, $3, $4, $5, gen_random_uuid(), $6, '192.0.2.44')`,
 		if err != nil {
 			t.Fatalf("second provision: %v", err)
 		}
-		if second.roleCreated || second.authRoleCreated || strings.Join(second.indexes, ",") != "idx_metric_events_activity_ts present,idx_metric_events_heartbeat_client_ts present" {
+		if second.roleCreated || second.authRoleCreated || strings.Join(second.indexes, ",") != "idx_metric_events_activity_ts present,idx_metric_events_heartbeat_client_ts present,idx_metric_events_state_client_metric_ts present" {
 			t.Fatalf("second run summary = %s (first %s)", second, first)
 		}
 		// Simulate an interrupted CREATE INDEX CONCURRENTLY.
@@ -229,6 +229,9 @@ VALUES ('x', 'x', now(), 'x', 'x', gen_random_uuid(), now(), '127.0.0.1')`,
 			`TRUNCATE metric_events`,
 			`UPDATE heartbeat_purge_status SET status = 'failed'`,
 			`DELETE FROM heartbeat_purge_status`,
+			`UPDATE client_status SET last_seen_at = now()`,
+			`DELETE FROM client_status`,
+			`INSERT INTO client_status (clientname, last_seen_at) VALUES ('x', now())`,
 			`SELECT source_ip FROM metric_events LIMIT 1`,
 			`SELECT sort_key FROM metric_events LIMIT 1`,
 			`SELECT * FROM metric_events LIMIT 1`,
@@ -316,6 +319,10 @@ VALUES ('x', 'x', now(), 'x', 'x', gen_random_uuid(), now(), '127.0.0.1')`,
 			!daily[0].Buckets[0].Start.Equal(base.Add(2*time.Hour).Truncate(24*time.Hour)) {
 			t.Fatalf("daily buckets = %+v, %v", daily, err)
 		}
+	})
+
+	t.Run("live status loads, listens, and uses the state index", func(t *testing.T) {
+		liveTestDatabase(ctx, t, admin, reader, readerDSN(t, adminDSN, password), prefix, roomA, roomC, base)
 	})
 
 	t.Run("HTTP pagination walks every event exactly once", func(t *testing.T) {
@@ -590,4 +597,142 @@ VALUES ('x', 'x', now(), 'x', 'x', gen_random_uuid(), now(), '127.0.0.1')`,
 			t.Fatalf("wrong password status %d", resp.StatusCode)
 		}
 	})
+}
+
+func liveTestDatabase(ctx context.Context, t *testing.T, admin, reader *sql.DB, dsn, prefix, roomA, roomC string, base time.Time) {
+	now := time.Now().UTC()
+	// Later subtests count the seeded events, so remove the ones added here.
+	defer func() {
+		_, _ = admin.ExecContext(context.Background(), `DELETE FROM client_status WHERE clientname LIKE $1`, prefix+"%")
+		_, _ = admin.ExecContext(context.Background(), `DELETE FROM metric_events WHERE clientname = $1 AND sort_key IN ('w1', 'w2')`, roomC)
+	}()
+	status := `{"v":1,"interval_s":60,"devices":{"Display 2":{"connection":"Connected"}}}`
+	for _, stmt := range []struct {
+		query string
+		args  []any
+	}{
+		{`INSERT INTO client_status (clientname, last_seen_at, last_heartbeat_at) VALUES ($1, $2, $2)`, []any{roomA, now.Add(-time.Minute)}},
+		{`INSERT INTO client_status (clientname, last_seen_at, last_heartbeat_at, status, status_at, status_event_timestamp, heartbeat_interval_s, client_version)
+VALUES ($1, $2, $2, $3::jsonb, $2, $2, 60, 'it/1.0')`, []any{roomC, now.Add(-time.Minute), status}},
+		{`INSERT INTO metric_events (clientname, sort_key, event_timestamp, metric, action, event_id, received_at, source_ip)
+VALUES ($1, 'w1', $2, 'Projector_1', 'Disconnected', gen_random_uuid(), $2, '192.0.2.44'),
+       ($1, 'w2', $3, 'Projector_1', 'Connected', gen_random_uuid(), $3, '192.0.2.44')`, []any{roomC, now.Add(-5 * time.Minute), now.Add(-4 * time.Minute)}},
+	} {
+		if _, err := admin.ExecContext(ctx, stmt.query, stmt.args...); err != nil {
+			t.Fatalf("seed live status: %v", err)
+		}
+	}
+
+	st := newPGStore(reader)
+	snap, err := st.LoadMonitor(ctx, now, defaultMonitorSettings())
+	if err != nil {
+		t.Fatalf("LoadMonitor: %v", err)
+	}
+	latest := map[string]string{}
+	for _, r := range snap.Latest {
+		if strings.HasPrefix(r.ClientName, prefix) {
+			latest[strings.TrimPrefix(r.ClientName, prefix)+"/"+r.Metric] = r.Action
+		}
+	}
+	want := map[string]string{
+		"ARTS_107/Projector_1": "Connected", "BSS_245/Projector_1": "Stopped", "BSS_245/System - User": "Started",
+		"BSS_245/System - Inactivity": "Stopped", "BSS_245/hdmi": "Started", "BSS_245/pc": "Started",
+	}
+	if fmt.Sprint(latest) != fmt.Sprint(want) {
+		t.Fatalf("latest = %v", latest)
+	}
+	window := 0
+	for _, r := range snap.Window {
+		if r.ClientName == roomC {
+			window++
+		}
+	}
+	clients := map[string]clientStatusRow{}
+	for _, c := range snap.Clients {
+		clients[c.ClientName] = c
+	}
+	if window != 2 || clients[roomA].LastHeartbeatAt.IsZero() || clients[roomC].IntervalSeconds != 60 ||
+		clients[roomC].ClientVersion != "it/1.0" || !strings.Contains(string(clients[roomC].Status), "Display 2") {
+		t.Fatalf("window=%d clients=%+v", window, clients)
+	}
+	rows, err := st.StatusRows(ctx, []string{roomC, prefix + "missing"})
+	if err != nil || len(rows) != 1 || rows[0].ClientName != roomC {
+		t.Fatalf("StatusRows = %+v, %v", rows, err)
+	}
+	recent, err := st.RecentEvents(ctx, roomA, base.Add(-time.Hour), 3)
+	if err != nil || len(recent) != 3 || recent[0].Metric != "System - Inactivity" || recent[2].Action != "Trace" {
+		t.Fatalf("RecentEvents = %+v, %v", recent, err)
+	}
+
+	// The startup queries can use the state index: the planner proves that
+	// the IN-list subset implies the index predicate. With little data it may
+	// prefer another plan, so sequential scans and sorts are turned off; only
+	// the state index then gives the DISTINCT ON order.
+	for _, query := range []string{monitorLatestConnectionSQL, monitorLatestPowerSQL} {
+		tx, err := admin.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.ExecContext(ctx, `SET LOCAL enable_seqscan = off; SET LOCAL enable_sort = off`); err != nil {
+			t.Fatal(err)
+		}
+		var plan string
+		err = tx.QueryRowContext(ctx, `EXPLAIN (FORMAT JSON) `+strings.Replace(query, "$1", "now() - interval '30 days'", 1)).Scan(&plan)
+		_ = tx.Rollback()
+		if err != nil || !strings.Contains(plan, "idx_metric_events_state_client_metric_ts") {
+			t.Fatalf("plan does not use the state index (%v):\n%s", err, plan)
+		}
+	}
+
+	// metrics_reader can LISTEN; an expired wait leaves the connection usable.
+	conn, err := pgListen(dsn)(ctx)
+	if err != nil {
+		t.Fatalf("LISTEN as metrics_reader: %v", err)
+	}
+	defer conn.close()
+	if payload, err := conn.wait(ctx, 50*time.Millisecond); err != nil || payload != "" {
+		t.Fatalf("idle wait = %q, %v", payload, err)
+	}
+	if err := conn.ping(ctx); err != nil {
+		t.Fatalf("ping after an idle wait: %v", err)
+	}
+	if _, err := admin.ExecContext(ctx, `SELECT pg_notify($1, $2)`, notifyChannel, `{"type":"test"}`); err != nil {
+		t.Fatal(err)
+	}
+	if payload, err := conn.wait(ctx, 5*time.Second); err != nil || payload != `{"type":"test"}` {
+		t.Fatalf("notification = %q, %v", payload, err)
+	}
+
+	// The runner follows a notification end to end.
+	m := newMonitor(defaultMonitorSettings(), time.Now)
+	runner := newMonitorRunner(m, st, pgListen(dsn))
+	runner.logf = t.Logf
+	runCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	go runner.run(runCtx)
+	deadline := time.Now().Add(30 * time.Second)
+	for m.info().State != monitorLive {
+		if time.Now().After(deadline) {
+			t.Fatal("runner did not load")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if d, ok := m.client(roomC); !ok || len(d.Devices) != 2 {
+		t.Fatalf("loaded room = %+v", d)
+	}
+	ts := time.Now().UTC().Format(time.RFC3339Nano)
+	payload := `{"type":"event","id":1,"event_id":"x","clientname":"` + roomC + `","event_timestamp":"` + ts +
+		`","received_at":"` + ts + `","metric":"Projector_1","action":"Disconnected"}`
+	if _, err := admin.ExecContext(ctx, `SELECT pg_notify($1, $2)`, notifyChannel, payload); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if d, _ := m.client(roomC); d.Client.Devices.Disconnected == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("runner did not apply the notification")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }

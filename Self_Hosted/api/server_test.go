@@ -38,6 +38,8 @@ type fakeStore struct {
 	lastEvents    eventQuery
 	lastSummary   summaryQuery
 	lastHeartbeat heartbeatQuery
+	recent        []event
+	lastRecent    string
 	calls         int
 }
 
@@ -85,6 +87,21 @@ func (f *fakeStore) Heartbeats(_ context.Context, q heartbeatQuery) ([]heartbeat
 	return f.series, f.hbTruncated, f.err
 }
 
+func (f *fakeStore) RecentEvents(_ context.Context, client string, _ time.Time, limit int) ([]event, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	f.lastRecent = client
+	events := f.recent
+	if len(events) > limit {
+		events = events[:limit]
+	}
+	if events == nil {
+		events = []event{}
+	}
+	return events, f.err
+}
+
 func testConfig() config {
 	return config{
 		addr:          ":8443",
@@ -92,6 +109,7 @@ func testConfig() config {
 		corsOrigins:   map[string]struct{}{},
 		sessionIdle:   defaultSessionIdle,
 		sessionMaxAge: defaultSessionMaxAge,
+		monitor:       defaultMonitorSettings(),
 	}
 }
 
@@ -107,6 +125,7 @@ func newTestServer(cfg config, st store) *server {
 func newTestServerWithAuth(cfg config, st store, auth authStore) *server {
 	s := newServer(cfg, st, auth)
 	s.now = func() time.Time { return fixedNow }
+	s.monitor.phaseSince = fixedNow
 	s.limiter.logf = func(string, ...any) {}
 	s.denyLog.logf = func(string, ...any) {}
 	s.auth.logf = func(string, ...any) {}
@@ -763,13 +782,13 @@ func TestInfoResponseShape(t *testing.T) {
 		HeartbeatPurge: heartbeatPurgeInfo{EnabledStatus: &status, RetentionDays: &days, Cutoff: tsPtr("2026-10-11T03:00:00Z"), FinishedAt: tsPtr("2026-11-10T03:00:12.512Z")},
 	}}
 	rec := do(t, newTestServer(testConfig(), st), http.MethodGet, "/api/v1/info", withToken(testToken))
-	want := `{"api_version":"1","server_time":"2026-11-11T00:22:09.709041Z","activity_range":{"first_event":"2026-02-03T14:00:01.000000Z","last_event":"2026-11-11T00:20:55.103221Z"},"heartbeat_purge":{"enabled_status":"succeeded","retention_days":30,"cutoff":"2026-10-11T03:00:00.000000Z","finished_at":"2026-11-10T03:00:12.512000Z"},"tls":{"mode":"off","expires_at":null}}`
+	want := `{"api_version":"1","server_time":"2026-11-11T00:22:09.709041Z","activity_range":{"first_event":"2026-02-03T14:00:01.000000Z","last_event":"2026-11-11T00:20:55.103221Z"},"heartbeat_purge":{"enabled_status":"succeeded","retention_days":30,"cutoff":"2026-10-11T03:00:00.000000Z","finished_at":"2026-11-10T03:00:12.512000Z"},"tls":{"mode":"off","expires_at":null},"monitor":{"state":"starting","since":"2026-11-11T00:22:09.709041Z","rooms":0}}`
 	if strings.TrimSpace(rec.Body.String()) != want {
 		t.Fatalf("info body\n got %s\nwant %s", rec.Body.String(), want)
 	}
 
 	empty := do(t, newTestServer(testConfig(), &fakeStore{}), http.MethodGet, "/api/v1/info", withToken(testToken))
-	wantEmpty := `{"api_version":"1","server_time":"2026-11-11T00:22:09.709041Z","activity_range":{"first_event":null,"last_event":null},"heartbeat_purge":{"enabled_status":null,"retention_days":null,"cutoff":null,"finished_at":null},"tls":{"mode":"off","expires_at":null}}`
+	wantEmpty := `{"api_version":"1","server_time":"2026-11-11T00:22:09.709041Z","activity_range":{"first_event":null,"last_event":null},"heartbeat_purge":{"enabled_status":null,"retention_days":null,"cutoff":null,"finished_at":null},"tls":{"mode":"off","expires_at":null},"monitor":{"state":"starting","since":"2026-11-11T00:22:09.709041Z","rooms":0}}`
 	if strings.TrimSpace(empty.Body.String()) != wantEmpty {
 		t.Fatalf("empty info body\n got %s\nwant %s", empty.Body.String(), wantEmpty)
 	}
@@ -957,6 +976,9 @@ func TestOpenAPIDocumentsEveryRoute(t *testing.T) {
 		if !strings.Contains(spec, "\n  "+path+":\n") {
 			t.Fatalf("openapi.yaml does not document %s", path)
 		}
+	}
+	if !strings.Contains(spec, "\n  "+statusClientPrefix+"{clientname}:\n") {
+		t.Fatalf("openapi.yaml does not document %s{clientname}", statusClientPrefix)
 	}
 	for path, route := range s.authRoutes {
 		section := openAPIPathSection(t, spec, path)

@@ -82,6 +82,7 @@ type infoResponse struct {
 	ActivityRange  activityRange      `json:"activity_range"`
 	HeartbeatPurge heartbeatPurgeInfo `json:"heartbeat_purge"`
 	TLS            tlsInfo            `json:"tls"`
+	Monitor        monitorInfo        `json:"monitor"`
 }
 
 type tlsInfo struct {
@@ -121,6 +122,7 @@ func (s *server) handleInfo(w http.ResponseWriter, r *http.Request) {
 		ActivityRange:  info.ActivityRange,
 		HeartbeatPurge: info.HeartbeatPurge,
 		TLS:            s.tlsInfo(),
+		Monitor:        s.monitor.info(),
 	})
 }
 

@@ -192,7 +192,7 @@ func TestPGStorePropagatesErrors(t *testing.T) {
 }
 
 func safeSelfCheckRow() []driver.Value {
-	return []driver.Value{"metrics_reader", "on", "on", false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false}
+	return []driver.Value{"metrics_reader", "on", "on", false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, true}
 }
 
 func TestSelfCheck(t *testing.T) {
@@ -226,12 +226,17 @@ func TestSelfCheck(t *testing.T) {
 		16: "large objects",
 		17: "source_ip",
 		18: "sort_key",
+		19: "modify client_status",
+		20: "cannot read client_status",
 	}
 	for col, want := range unsafe {
 		row := safeSelfCheckRow()
-		if col <= 2 {
+		switch {
+		case col <= 2:
 			row[col] = "off"
-		} else {
+		case col == 20:
+			row[col] = false
+		default:
 			row[col] = true
 		}
 		db, _ := newFakeDB(t, func(fakeCall) fakeResult { return one(row...) })
@@ -245,13 +250,14 @@ func TestSelfCheck(t *testing.T) {
 	for _, want := range []string{"has_any_column_privilege(current_user, 'public.metric_events', 'INSERT')",
 		"has_any_column_privilege(current_user, 'public.metric_events', 'UPDATE')",
 		"has_any_column_privilege(current_user, 'public.heartbeat_purge_status', 'INSERT, UPDATE')",
-		"'CREATE, TEMPORARY'", "lo_from_bytea(oid, bytea)", "'sort_key', 'SELECT'"} {
+		"'CREATE, TEMPORARY'", "lo_from_bytea(oid, bytea)", "'sort_key', 'SELECT'",
+		"has_any_column_privilege(current_user, 'public.client_status', 'INSERT, UPDATE')"} {
 		if !strings.Contains(selfCheckSQL, want) {
 			t.Fatalf("self-check SQL is missing %s", want)
 		}
 	}
 
-	missing, _ := newFakeDB(t, func(fakeCall) fakeResult { return noRows(19) })
+	missing, _ := newFakeDB(t, func(fakeCall) fakeResult { return noRows(21) })
 	if _, err := runSelfCheck(context.Background(), missing); err == nil {
 		t.Fatal("missing role row accepted")
 	}

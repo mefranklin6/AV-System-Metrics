@@ -181,6 +181,32 @@ for secret in "$API_TOKEN" "$READER_PASSWORD" "$AUTH_PASSWORD" "$USER_PASSWORD" 
   [[ "$api_logs" != *"$secret"* ]] || fail "API server logs contain a secret"
 done
 
+step "Following live status from ingestion"
+# Wait for the first load, which also shows that the snapshot sent before
+# enabling the API is read from client_status.
+room_url="$API_URL/api/v1/status/clients/IT-ROOM"
+for _ in $(seq 1 30); do
+  room="$(curl -fsS --cacert ca.crt -H "Authorization: Bearer $API_TOKEN" "$room_url" 2>/dev/null)" && break
+  sleep 1
+done
+[[ "$room" == *'"name":"Projector 1","connection":{"state":"Disconnected"'* ]] \
+  || fail "live status did not load IT-ROOM's disconnected projector: $room"
+[[ "$room" == *'"id":"device_disconnected/IT-ROOM/Projector%201"'* ]] || fail "no attention item for the disconnected projector: $room"
+later="$(date -u -d "@$(($(date +%s) + 5))" +%Y-%m-%dT%H:%M:%SZ)"
+curl -fsS -H "Authorization: Bearer $BEARER" -H 'Content-Type: application/json' \
+  --data '{"clientname":"IT-ROOM","timestamp":"'"$later"'","metric":"Projector 1","action":"Connected"}' \
+  "http://127.0.0.1:$APP_PORT/metrics" >/dev/null || fail "POST /metrics failed"
+# Notifications arrive within about a second; allow 5.
+for _ in $(seq 1 10); do
+  room="$(curl -fsS --cacert ca.crt -H "Authorization: Bearer $API_TOKEN" "$room_url")" || fail "live status request failed"
+  [[ "$room" == *'"name":"Projector 1","connection":{"state":"Connected"'* ]] && break
+  sleep 0.5
+done
+[[ "$room" == *'"name":"Projector 1","connection":{"state":"Connected"'* ]] || fail "live status did not follow a new event: $room"
+attention="$(curl -fsS --cacert ca.crt -H "Authorization: Bearer $API_TOKEN" "$API_URL/api/v1/status/attention")" \
+  || fail "GET /api/v1/status/attention failed"
+[[ "$attention" != *'device_disconnected/IT-ROOM/'* ]] || fail "the attention item stayed open: $attention"
+
 step "Switching to a provided certificate and sign-in settings from .env"
 # A private CA and a server certificate, as a campus CA would issue them.
 mkdir certs

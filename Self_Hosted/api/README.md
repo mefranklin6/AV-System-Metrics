@@ -9,6 +9,9 @@ the room and device usage events stored by the self-hosted ingest service.
   never exposes the IP addresses of your control processors.
 - **People sign in** with an account you create for them. **Apps use a named
   API token** you create for each one and can revoke on its own.
+- It keeps a **live status** of every room: which rooms are reporting, which
+  devices are connected, and what may need someone's attention, updated
+  within about a second of a processor's report arriving.
 - It is a separate program (`avsm-api`) in its own container image
   (`ghcr.io/mefranklin6/av-system-metrics/avsm-api`) with its own database
   accounts.
@@ -34,6 +37,7 @@ Control processors ──HTTP──> metrics-ingest ──(metrics_user)──�
 - [Configuration reference](#configuration-reference)
 - [Using the API](#using-the-api)
 - [Endpoints](#endpoints)
+- [Live status](#live-status)
 - [Pagination](#pagination)
 - [Errors](#errors)
 - [Rate limits and lockout](#rate-limits-and-lockout)
@@ -52,9 +56,9 @@ API, still cannot change or destroy your data. Each layer works on its own:
 | Named API tokens | Each app gets its own token from `avsm-api token create`, separate from the ingest `BEARER_TOKEN`: a control processor token cannot read data and an API token cannot write data. Tokens are random (`avsm_` plus 43 characters), shown once, and stored only as SHA-256 digests. Revoking one stops that app within 30 seconds and leaves the others working. Tokens are never logged. |
 | Dashboard accounts | People sign in with a username and password you create with `avsm-api user add`. Passwords are at least 12 characters and stored only as argon2id hashes. A session is a random cookie (`__Host-avsm_session`: `Secure`, `HttpOnly`, `SameSite=Strict`) stored only as a SHA-256 digest; it ends after `SESSION_IDLE_TIMEOUT` without use, `SESSION_MAX_AGE` after sign-in, at sign-out, or within 30 seconds of the user being disabled. Sign-in accepts only same-origin `POST` requests with a JSON body. |
 | Separate database roles | The API reads events as `metrics_reader`, never as the database owner. Users, sessions, and token digests live in the `avsm_auth` schema, reached through the `avsm_auth` role, which cannot read events. The one-shot `api-db-provision` container creates both roles with `NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`, a connection limit of 10, and no role memberships. Their passwords (`API_DB_PASSWORD`, `API_AUTH_DB_PASSWORD`) are set by PostgreSQL's own `format('%L')` quoting, with statement logging disabled for that transaction. |
-| Column-level grants | `metrics_reader` may `SELECT` only `id, clientname, event_timestamp, metric, action, event_id, received_at` from `metric_events`, plus `heartbeat_purge_status`. It cannot read `source_ip` or `sort_key`, and holds no `INSERT`, `UPDATE`, `DELETE`, or `TRUNCATE` privilege. It cannot create tables or schemas, temporary tables, or large objects: provisioning revokes PostgreSQL's default `TEMPORARY` database privilege and `EXECUTE` on `lo_create`, `lo_creat`, `lo_from_bytea`, and `lo_put` from `PUBLIC` (only the database owner, a superuser, keeps them). |
+| Column-level grants | `metrics_reader` may `SELECT` only `id, clientname, event_timestamp, metric, action, event_id, received_at` from `metric_events`, plus `heartbeat_purge_status` and `client_status` (each room's last-seen times and latest heartbeat status, without addresses). It cannot read `source_ip` or `sort_key`, and holds no `INSERT`, `UPDATE`, `DELETE`, or `TRUNCATE` privilege. It cannot create tables or schemas, temporary tables, or large objects: provisioning revokes PostgreSQL's default `TEMPORARY` database privilege and `EXECUTE` on `lo_create`, `lo_creat`, `lo_from_bytea`, and `lo_put` from `PUBLIC` (only the database owner, a superuser, keeps them). |
 | Read-only by default | The role's sessions default to `default_transaction_read_only = on` with `statement_timeout = 30s`, `idle_in_transaction_session_timeout = 60s`, and `lock_timeout = 5s`. These are defaults a session could change, so the grants above are what actually prevent writes. Every API query also runs in an explicit `READ ONLY` transaction, fully parameterized, with a 20-second request deadline and at most 5 database connections. |
-| Startup self-check | Before listening, the API checks both database sessions. It **refuses to start** if the `metrics_reader` session is not read-only by default, if the role is a superuser or can create roles/databases, bypass row-level security, replicate, or `SET ROLE` to another role, if it holds any table- or column-level `INSERT` or `UPDATE` privilege or `DELETE`/`TRUNCATE` on the tables it reads, if it can create objects in `public`, schemas or temporary tables in the database, or large objects, or if it can read `source_ip` or `sort_key`. It also refuses if the `avsm_auth` role has any of those attributes or any privilege on `metric_events` or `client_status`. There is no override. |
+| Startup self-check | Before listening, the API checks both database sessions. It **refuses to start** if the `metrics_reader` session is not read-only by default, if the role is a superuser or can create roles/databases, bypass row-level security, replicate, or `SET ROLE` to another role, if it holds any table- or column-level `INSERT` or `UPDATE` privilege or `DELETE`/`TRUNCATE` on the tables it reads, if it can create objects in `public`, schemas or temporary tables in the database, or large objects, if it can read `source_ip` or `sort_key`, or if it can change or cannot read `client_status`. It also refuses if the `avsm_auth` role has any of those attributes or any privilege on `metric_events` or `client_status`. There is no override. |
 | Network allow-lists | `API_ALLOWED_NET` limits which client IP addresses may use API tokens, and `DASHBOARD_ALLOWED_NET` which may sign in (CIDR lists; when empty, sign-in follows `API_ALLOWED_NET`). `X-Forwarded-For` is used only from the reverse proxies listed in `TRUSTED_PROXY_NET` (see [Reverse proxy examples](#reverse-proxy-examples)). |
 | Rate limiting | Requests with a valid token or session: about 10 per second (bursts of 40) and at most 3 at a time, per token or user and client address. Requests without valid credentials and sign-in attempts: about 10 per second per client address. Ten failed sign-ins or tokens within 5 minutes block further failing attempts from that address for 15 minutes, and 5 failed sign-ins for one username within 15 minutes block that username for 15 minutes. Valid credentials are never blocked by the address lockout, so wrong tokens sent through a shared reverse proxy cannot lock out everyone else. |
 | Browser hardening | No CORS by default; only exact origins listed in `API_CORS_ORIGINS` are allowed (never `*`), and never for sign-in. Every response the API writes carries `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, and `X-Frame-Options: DENY`. Data endpoints accept only `GET`, `HEAD`, and `OPTIONS`; only the sign-in endpoints accept `POST`. |
@@ -142,7 +146,7 @@ already running.
    Compose first waits for the ingest service to be healthy (it creates the
    tables), then runs the one-shot `api-db-provision` container, then
    starts `avsm-api`. On a large database the first provisioning run can
-   take several minutes while it builds two indexes without blocking ingestion.
+   take several minutes while it builds three indexes without blocking ingestion.
    `API_PROVISION_TIMEOUT` (default `15m`) bounds it; the updater waits
    that long plus three minutes.
 
@@ -563,7 +567,7 @@ in the database, and turning the feature back on re-enables the logins.
   installs the new `.env` but stops before restarting containers, so the API
   keeps running with its old settings. Run `docker compose stop avsm-api`
   to revoke access at once, then `docker compose up -d --remove-orphans`.
-- The two supporting indexes stay in place (see
+- The three supporting indexes stay in place (see
   [Database indexes and maintenance](#database-indexes-and-maintenance) to
   remove them).
 
@@ -571,8 +575,8 @@ in the database, and turning the feature back on re-enables the logins.
 
 With the bundled Compose files you only edit `.env`. The overlay passes
 `API_ALLOWED_NET`, `DASHBOARD_ALLOWED_NET`, `TRUSTED_PROXY_NET`,
-`API_CORS_ORIGINS`, `SESSION_IDLE_TIMEOUT`, `SESSION_MAX_AGE`, `TLS_MODE`, and
-`TLS_HOSTNAMES` from `.env`, builds `API_DATABASE_URL` from
+`API_CORS_ORIGINS`, `SESSION_IDLE_TIMEOUT`, `SESSION_MAX_AGE`, `TLS_MODE`,
+`TLS_HOSTNAMES`, and the `MONITOR_*` and `STATUS_LOOKBACK_DAYS` settings from `.env`, builds `API_DATABASE_URL` from
 `API_DB_PASSWORD` and `API_AUTH_DATABASE_URL` from `API_AUTH_DB_PASSWORD`,
 and sets `ADDR=:8443`. It keeps generated certificates in
 the `api_tls` volume and mounts the install directory's `tls/` folder at
@@ -609,6 +613,10 @@ The full list below is for people who run the binary or image directly.
 | `TRUSTED_PROXY_NET` | no | CIDR list of reverse proxies whose `X-Forwarded-For` header is used. Empty ignores the header. |
 | `SESSION_IDLE_TIMEOUT` | no | Sign-in session ends after this long without a request: `5m` to `30d`, written as minutes, hours, or days (`30m`, `12h`, `7d`). Default `12h`. |
 | `SESSION_MAX_AGE` | no | Sign-in session ends this long after sign-in, at least the idle timeout: `1h` to `90d`. Default `7d`. |
+| `MONITOR_OFFLINE_MIN` | no | A room is offline after three heartbeat intervals without a message, and never sooner than this: `1m` to `1d`. Default `3m`. |
+| `MONITOR_FLAP_WINDOW` | no | Period in which repeated connection changes are counted: `5m` to `1d`. Default `30m`. |
+| `MONITOR_FLAP_MIN_CHANGES` | no | Changes between Connected and Disconnected within the window that open a `device_repeated_changes` item: `2` to `100`. Default `4`. |
+| `STATUS_LOOKBACK_DAYS` | no | Rooms that have not reported for this many days leave live status: `1` to `365`. Default `30`. |
 | `API_CORS_ORIGINS` | no | Comma-separated exact origins (at most 32) allowed to call the API from a browser, e.g. `https://viz.example.edu`. Required for the web build of the Metrics Visualizer. Empty disables CORS. Wildcards and `null` are rejected. |
 | `TLS_CERT_FILE`, `TLS_KEY_FILE` | no | `provided` only: PEM certificate chain and private key readable by the API. Default `/tls/tls.crt` and `/tls/tls.key`. Refused in the other modes. |
 | `GOMEMLIMIT` | no | Go heap limit. When unset, the API sets it to 80% of the container's memory limit. |
@@ -684,8 +692,8 @@ session before calling an HTTPS address.
 - Heartbeat rows (`action` = `Heartbeat`) are excluded unless
   `include_heartbeats=true`. The ingest service deletes heartbeats older than
   `HEARTBEAT_RETENTION_DAYS` (default 30).
-- The server never hides any client. `AVSM-System` holds server update and
-  maintenance traces; leave it out of room statistics in your app.
+- The history endpoints never hide any client. `AVSM-System` holds server
+  update and maintenance traces; leave it out of room statistics in your app.
 
 ## Endpoints
 
@@ -699,6 +707,9 @@ session before calling an HTTPS address.
 | `GET /api/v1/events` | token | Raw events, paginated |
 | `GET /api/v1/summary` | token | Counts grouped by room, metric, and action |
 | `GET /api/v1/heartbeats` | token | Heartbeats per room per hour or day (online coverage) |
+| `GET /api/v1/status/clients` | token | [Live status](#live-status) of every room |
+| `GET /api/v1/status/clients/{clientname}` | token | One room's devices, attention items, and recent events |
+| `GET /api/v1/status/attention` | token | Open attention items |
 
 ### `GET /health`
 
@@ -729,7 +740,8 @@ Invoke-RestMethod "$env:AVSM_API_URL/api/v1/info" -Headers $headers
   "activity_range": {"first_event": "2026-02-03T14:00:01.000000Z", "last_event": "2026-11-11T00:20:55.103221Z"},
   "heartbeat_purge": {"enabled_status": "succeeded", "retention_days": 30,
                       "cutoff": "2026-10-11T03:00:00.000000Z", "finished_at": "2026-11-10T03:00:12.512000Z"},
-  "tls": {"mode": "self-signed", "expires_at": "2027-12-13T00:22:09.000000Z"}
+  "tls": {"mode": "self-signed", "expires_at": "2027-12-13T00:22:09.000000Z"},
+  "monitor": {"state": "live", "since": "2026-11-10T08:00:02.120000Z", "rooms": 412}
 }
 ```
 
@@ -738,7 +750,9 @@ ingest service's latest heartbeat cleanup (`running`, `succeeded`, or
 `failed`); every field is `null` if none has run. Use `retention_days` and
 `cutoff` to know how far back heartbeat-based online statistics are complete.
 `tls` gives `TLS_MODE` (`self-signed`, `provided`, or `off`) and when the
-certificate the server presents expires (`null` when `off`).
+certificate the server presents expires (`null` when `off`). `monitor` tells
+whether [live status](#live-status) is `starting`, `live`, or `reconnecting`
+to the database, since when, and how many rooms it covers.
 
 ### `GET /api/v1/clients`
 
@@ -867,6 +881,66 @@ request (split the `client` list, using names from `/api/v1/clients`), shorter
 ranges, or `bucket=day`. Repeat until no piece is truncated and merge the
 series.
 
+## Live status
+
+The API server keeps the current state of every room in memory. It performs
+the following:
+
+1. At startup, it loads each room's last-seen times and latest heartbeat
+   status, plus the latest `Connected`/`Disconnected` and `Started`/`Stopped`
+   report of every room and metric from the last `STATUS_LOOKBACK_DAYS`.
+2. It listens for the ingest service's change notifications and applies each
+   accepted message within about a second.
+3. Every 5 seconds it checks which rooms have stopped reporting.
+4. When its database connection drops, it reconnects and loads everything
+   again. Rooms keep their last presence while it reconnects.
+
+The status endpoints answer `503 unavailable` with `Retry-After: 5` until the
+first load finishes. `AVSM-System` is left out.
+
+### What it reports
+
+| Item | Rule |
+| --- | --- |
+| Room presence | `online`, or `offline` when nothing has arrived for three heartbeat intervals (and at least `MONITOR_OFFLINE_MIN`). The interval is the one the room declares in its heartbeat status, else the median of its recent heartbeat gaps, else 5 minutes. A room that has never sent a heartbeat is `no_heartbeats`, never offline. |
+| Devices | Any metric that reports `Connected` or `Disconnected`, or that the room's heartbeat status lists. Connection and power are the latest reports by event time, so a late, buffered event never moves a state backwards. A newer heartbeat status corrects a missed event. |
+| System power | `Started`/`Stopped` on `System Power` or `System`, optionally followed by ` - <reason>` (see [Implementation_Guide.md](../../Implementation_Guide.md)). `Started`/`Stopped` on other metrics count as power only for devices, because programs also use them for mutes and sources. |
+
+### Attention items
+
+An attention item is something the data shows that someone may want to look
+at. Each one has a stable `id`, structured `facts`, and a one-sentence
+`summary` that states what happened without suggesting a cause or an action:
+
+| `kind` | Opens when | Example `summary` |
+| --- | --- | --- |
+| `room_offline` | The room is offline. | SCI-101 has not reported for more than 15 minutes. It reports every 5 minutes. |
+| `device_disconnected` | A device's latest connection report is `Disconnected`. | Projector 1 in SCI-101 is Disconnected. |
+| `device_repeated_changes` | A device changed between Connected and Disconnected at least `MONITOR_FLAP_MIN_CHANGES` times within `MONITOR_FLAP_WINDOW`. | Projector 1 in SCI-101 changed between Connected and Disconnected 6 times in the last 30 minutes. The latest report is Disconnected. |
+| `room_repeatedly_offline` | The room went offline and came back 3 times within 2 hours. | SCI-101 stopped reporting and then reported again 3 times in the last 2 hours. |
+
+An item closes as soon as its condition ends. Summaries leave out clock times
+and durations so they never go stale; apps show the times from `facts` in the
+reader's time zone. After a restart, items open again with a new `opened_at`.
+
+### Examples
+
+```bash
+curl -fsS -H "Authorization: Bearer $AVSM_API_TOKEN" "$AVSM_API_URL/api/v1/status/attention"
+curl -fsS -H "Authorization: Bearer $AVSM_API_TOKEN" "$AVSM_API_URL/api/v1/status/clients/SCI-101"
+```
+
+```powershell
+(Invoke-RestMethod "$env:AVSM_API_URL/api/v1/status/attention" -Headers $headers).attention |
+  Select-Object clientname, kind, summary
+Invoke-RestMethod "$env:AVSM_API_URL/api/v1/status/clients/$([uri]::EscapeDataString('SCI-101'))" -Headers $headers
+```
+
+A room's detail lists its devices, its open attention items, and its newest
+100 events from the last 24 hours (heartbeats excluded). URL-encode the room
+name; a room that has not reported within `STATUS_LOOKBACK_DAYS` returns
+`404`.
+
 ## Pagination
 
 `/api/v1/events` returns at most `limit` events and a `next_cursor`. Repeat the
@@ -940,9 +1014,9 @@ Every error response is an RFC 9457 problem document
 | 401 | `invalid_credentials` | `POST /auth/login`: the username or password is wrong, or the account is disabled. |
 | 403 | `forbidden` | Token not valid, client address outside `API_ALLOWED_NET` or `DASHBOARD_ALLOWED_NET`, browser origin not in `API_CORS_ORIGINS`, or a sign-in request from another site. |
 | 403 | `invalid_credentials` | `POST /auth/password`: the current password is wrong. |
-| 404 | `not_found` | No such endpoint. |
+| 404 | `not_found` | No such endpoint, or no live status for that room. |
 | 405 | `method_not_allowed` | `/api/` paths accept only `GET`, `HEAD`, and `OPTIONS`; each `/auth/` path accepts the method in [Users and API tokens](#users-and-api-tokens). See the `Allow` header. |
-| 503 | `unavailable` | Also: the sign-in database is unreachable. |
+| 503 | `unavailable` | Also: the sign-in database is unreachable, or live status is still starting (`Retry-After: 5`). |
 | 414 | none (not JSON) | URI Too Long, from a reverse proxy: the query string is longer than the proxy allows. Split the `client` list across several requests. |
 | 429 | `too_many_requests` | Rate limit, too many requests in progress at once, or failed-sign-in lockout. See [Rate limits and lockout](#rate-limits-and-lockout) for which is which and how to retry. |
 | 431 | none (not JSON) | Request Header Fields Too Large, from the API (request line plus headers over about 16 KiB) or a reverse proxy. Split the `client` list across several requests. |
@@ -1054,13 +1128,16 @@ print("System power-ons in the last 30 days:", power_ons)
 
 ## Database indexes and maintenance
 
-Provisioning adds two partial indexes, built with
+Provisioning adds three partial indexes, built with
 `CREATE INDEX CONCURRENTLY` so ingestion keeps running:
 
 - `idx_metric_events_activity_ts` on `(event_timestamp, event_id)` for
   non-heartbeat rows (time-ordered event queries and pagination).
 - `idx_metric_events_heartbeat_client_ts` on `(clientname, event_timestamp)`
   for heartbeat rows (online coverage).
+- `idx_metric_events_state_client_metric_ts` on
+  `(clientname, metric, event_timestamp DESC)` for `Connected`,
+  `Disconnected`, `Started`, and `Stopped` rows (the live status load).
 
 If a build is interrupted (for example by `API_PROVISION_TIMEOUT` or a
 restart), PostgreSQL leaves an invalid index behind; the next provisioning run
@@ -1074,6 +1151,7 @@ API for good (ingestion keeps running):
 ```bash
 docker compose exec postgres psql -U metrics_user -d metrics -c 'DROP INDEX CONCURRENTLY IF EXISTS idx_metric_events_activity_ts;'
 docker compose exec postgres psql -U metrics_user -d metrics -c 'DROP INDEX CONCURRENTLY IF EXISTS idx_metric_events_heartbeat_client_ts;'
+docker compose exec postgres psql -U metrics_user -d metrics -c 'DROP INDEX CONCURRENTLY IF EXISTS idx_metric_events_state_client_metric_ts;'
 ```
 
 Enabling the API again rebuilds them.
@@ -1095,7 +1173,8 @@ database. They apply `../schema.sql`, provision both roles, and prove
 tables or temporary tables, create large objects, `SET ROLE`, or read
 `source_ip`/`sort_key` or the `avsm_auth` schema, and that `avsm_auth`
 reaches only its own schema. Then they exercise every query, the pagination,
-the sign-in data, and sign-in over HTTP end to end.
+the live status load and change listener, the sign-in data, and sign-in over
+HTTP end to end.
 
 `api_integration_test.sh` runs everything in throwaway containers on an
 internal Docker network (CI runs it on every change):
@@ -1128,6 +1207,9 @@ validation), `server.go` (security pipeline, CORS, errors), `authn.go`
 endpoints), `authstore.go` (sign-in SQL and its self-check), `credentials.go`
 (password hashing, token and session generation), `cli.go` (`user` and
 `token` commands), `handlers.go` (endpoints and parameter validation),
+`monitor.go` (live status rules), `monitor_text.go` (attention summaries),
+`monitor_pg.go` (live status queries and change listener),
+`status_handlers.go` (live status endpoints),
 `store.go` (read-only SQL and the startup self-check), `provision.go` (roles,
 grants, indexes), `tlsconf.go`, `ratelimit.go`, `cursor.go`, and
 `openapi.yaml` (embedded into the binary).

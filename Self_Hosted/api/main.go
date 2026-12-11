@@ -118,6 +118,7 @@ func runServer() error {
 	srv := newServer(cfg, newPGStore(db), authStore)
 	srv.setCertSource(certs)
 	go srv.auth.run(ctx)
+	go newMonitorRunner(srv.monitor, newPGStore(db), pgListen(cfg.databaseURL)).run(ctx)
 	httpServer := newHTTPServer(cfg, srv)
 	if certs != nil {
 		httpServer.TLSConfig.GetCertificate = certs.getCertificate

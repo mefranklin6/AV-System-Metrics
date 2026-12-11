@@ -109,10 +109,12 @@ provision() {
 
 step "Provisioning metrics_reader and avsm_auth (twice, must be idempotent)"
 first="$(provision)" || { printf '%s\n' "$first" >&2; fail "first provisioning run failed"; }
-[[ "$first" == *"role metrics_reader created"* && "$first" == *"role avsm_auth created"* && "$first" == *"idx_metric_events_activity_ts created"* ]] \
+[[ "$first" == *"role metrics_reader created"* && "$first" == *"role avsm_auth created"* && "$first" == *"idx_metric_events_activity_ts created"* \
+  && "$first" == *"idx_metric_events_state_client_metric_ts created"* ]] \
   || { printf '%s\n' "$first" >&2; fail "unexpected first provisioning summary"; }
 second="$(provision)" || { printf '%s\n' "$second" >&2; fail "second provisioning run failed"; }
-[[ "$second" == *"role metrics_reader updated"* && "$second" == *"role avsm_auth updated"* && "$second" == *"idx_metric_events_heartbeat_client_ts present"* ]] \
+[[ "$second" == *"role metrics_reader updated"* && "$second" == *"role avsm_auth updated"* && "$second" == *"idx_metric_events_heartbeat_client_ts present"* \
+  && "$second" == *"idx_metric_events_state_client_metric_ts present"* ]] \
   || { printf '%s\n' "$second" >&2; fail "unexpected second provisioning summary"; }
 for output in "$first" "$second"; do
   [[ "$output" != *"$READER_PASSWORD"* && "$output" != *"$AUTH_PASSWORD"* && "$output" != *"$ADMIN_PASSWORD"* ]] || fail "provisioning output leaked a password"

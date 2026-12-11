@@ -756,10 +756,16 @@ validate_api_settings() {
   done
   [[ "$auth_password" != "$reader_password" ]] || die "API_AUTH_DB_PASSWORD must be different from API_DB_PASSWORD"
 
-  validate_session_duration "$env_file" SESSION_IDLE_TIMEOUT 12h 300 2592000 5m 30d
-  local idle_seconds="$SESSION_SECONDS"
-  validate_session_duration "$env_file" SESSION_MAX_AGE 7d 3600 7776000 1h 90d
-  ((idle_seconds <= SESSION_SECONDS)) || die "SESSION_IDLE_TIMEOUT must not be longer than SESSION_MAX_AGE"
+  validate_duration_setting "$env_file" SESSION_IDLE_TIMEOUT 12h 300 2592000 5m 30d
+  local idle_seconds="$DURATION_SECONDS"
+  validate_duration_setting "$env_file" SESSION_MAX_AGE 7d 3600 7776000 1h 90d
+  ((idle_seconds <= DURATION_SECONDS)) || die "SESSION_IDLE_TIMEOUT must not be longer than SESSION_MAX_AGE"
+
+  # Live status rules, as loadMonitorSettings in Self_Hosted/api/config.go.
+  validate_duration_setting "$env_file" MONITOR_OFFLINE_MIN 3m 60 86400 1m 1d
+  validate_duration_setting "$env_file" MONITOR_FLAP_WINDOW 30m 300 86400 5m 1d
+  validate_int_setting "$env_file" MONITOR_FLAP_MIN_CHANGES 2 100
+  validate_int_setting "$env_file" STATUS_LOOKBACK_DAYS 1 365
 
   # The updater waits for provisioning, so it needs the limit in seconds. Only
   # whole hours, minutes, and seconds are accepted (Go accepts more forms).
@@ -772,21 +778,31 @@ validate_api_settings() {
   validate_tls_settings "$env_file"
 }
 
-# validate_session_duration ENV NAME DEFAULT MIN_SECONDS MAX_SECONDS MIN_TEXT MAX_TEXT
+# validate_duration_setting ENV NAME DEFAULT MIN_SECONDS MAX_SECONDS MIN_TEXT MAX_TEXT
 # accepts whole days (7d) or whole hours, minutes, and seconds (12h, 1h30m),
-# as parseLongDuration in Self_Hosted/api/config.go, and sets SESSION_SECONDS.
-validate_session_duration() {
+# as parseLongDuration in Self_Hosted/api/config.go, and sets DURATION_SECONDS.
+validate_duration_setting() {
   local env_file="$1" name="$2" value
   value="$(env_value "$env_file" "$name")"
   value="${value:-$3}"
   if [[ "$value" =~ ^([0-9]{1,4})d$ ]]; then
-    SESSION_SECONDS=$((10#${BASH_REMATCH[1]} * 86400))
+    DURATION_SECONDS=$((10#${BASH_REMATCH[1]} * 86400))
   elif [[ -n "$value" && "$value" =~ ^(([0-9]{1,5})h)?(([0-9]{1,6})m)?(([0-9]{1,7})s)?$ ]]; then
-    SESSION_SECONDS=$((10#${BASH_REMATCH[2]:-0} * 3600 + 10#${BASH_REMATCH[4]:-0} * 60 + 10#${BASH_REMATCH[6]:-0}))
+    DURATION_SECONDS=$((10#${BASH_REMATCH[2]:-0} * 3600 + 10#${BASH_REMATCH[4]:-0} * 60 + 10#${BASH_REMATCH[6]:-0}))
   else
     die "$name must be a duration such as 12h, 90m, or 7d"
   fi
-  ((SESSION_SECONDS >= $4 && SESSION_SECONDS <= $5)) || die "$name must be between $6 and $7"
+  ((DURATION_SECONDS >= $4 && DURATION_SECONDS <= $5)) || die "$name must be between $6 and $7"
+}
+
+# validate_int_setting ENV NAME MIN MAX accepts an empty value (the default)
+# or a whole number from MIN to MAX, as parseIntSetting in Self_Hosted/api/config.go.
+validate_int_setting() {
+  local env_file="$1" name="$2" value
+  value="$(env_value "$env_file" "$name")"
+  [[ -z "$value" ]] && return 0
+  [[ "$value" =~ ^[0-9]{1,6}$ ]] && ((10#$value >= $3 && 10#$value <= $4)) \
+    || die "$name must be a whole number from $3 to $4"
 }
 
 # TLS_MODE and TLS_HOSTNAMES, as in Self_Hosted/api (loadTLSConfig and

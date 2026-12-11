@@ -590,6 +590,13 @@ run_rejected_api 'SESSION_MAX_AGE must be a duration such as 12h, 90m, or 7d' "$
 run_rejected_api 'SESSION_MAX_AGE must be between 1h and 90d' "$(api_settings)"$'\n''SESSION_MAX_AGE=91d'
 run_rejected_api 'SESSION_IDLE_TIMEOUT must not be longer than SESSION_MAX_AGE' \
   "$(api_settings)"$'\n''SESSION_IDLE_TIMEOUT=8d'$'\n''SESSION_MAX_AGE=7d'
+# Live status rules mirror loadMonitorSettings in Self_Hosted/api/config.go.
+run_rejected_api 'MONITOR_OFFLINE_MIN must be a duration such as 12h, 90m, or 7d' "$(api_settings)"$'\n''MONITOR_OFFLINE_MIN=3 minutes'
+run_rejected_api 'MONITOR_OFFLINE_MIN must be between 1m and 1d' "$(api_settings)"$'\n''MONITOR_OFFLINE_MIN=30s'
+run_rejected_api 'MONITOR_FLAP_WINDOW must be between 5m and 1d' "$(api_settings)"$'\n''MONITOR_FLAP_WINDOW=2d'
+run_rejected_api 'MONITOR_FLAP_MIN_CHANGES must be a whole number from 2 to 100' "$(api_settings)"$'\n''MONITOR_FLAP_MIN_CHANGES=1'
+run_rejected_api 'MONITOR_FLAP_MIN_CHANGES must be a whole number from 2 to 100' "$(api_settings)"$'\n''MONITOR_FLAP_MIN_CHANGES=four'
+run_rejected_api 'STATUS_LOOKBACK_DAYS must be a whole number from 1 to 365' "$(api_settings)"$'\n''STATUS_LOOKBACK_DAYS=0'
 
 # TLS settings mirror loadTLSConfig in Self_Hosted/api/config.go. TLS_MODE
 # defaults to self-signed, which needs the names clients use.
@@ -638,6 +645,7 @@ run_accepted_api "$(api_settings true "$API_AUTH_PASSWORD" "$API_PASSWORD" '' ''
 run_accepted_api "$(api_settings true "$API_AUTH_PASSWORD" "$API_PASSWORD" '' 'AVSM.Example.edu.,[2001:db8::15],10.20.0.15')"
 run_accepted_api "$(api_settings)"$'\n''SESSION_IDLE_TIMEOUT=1h30m'$'\n''SESSION_MAX_AGE=30d'
 run_accepted_api "$(api_settings)"$'\n''SESSION_IDLE_TIMEOUT=30d'$'\n''SESSION_MAX_AGE=90d'
+run_accepted_api "$(api_settings)"$'\n''MONITOR_OFFLINE_MIN=1m'$'\n''MONITOR_FLAP_WINDOW=1d'$'\n''MONITOR_FLAP_MIN_CHANGES=100'$'\n''STATUS_LOOKBACK_DAYS=365'
 
 # Disabled installs never need API server secrets, even the example values.
 DISABLED_INSTALL="$TEST_ROOT/disabled-install"
@@ -688,6 +696,10 @@ grep -qx 'API_PORT=8443' <(tr -d '\r' < "$SOURCE_DIR/.env.example")
 grep -qx 'API_AUTH_DB_PASSWORD=change_me_url_safe_auth_password' <(tr -d '\r' < "$SOURCE_DIR/.env.example")
 grep -qx 'SESSION_IDLE_TIMEOUT=12h' <(tr -d '\r' < "$SOURCE_DIR/.env.example")
 grep -qx 'SESSION_MAX_AGE=7d' <(tr -d '\r' < "$SOURCE_DIR/.env.example")
+grep -qx 'MONITOR_OFFLINE_MIN=3m' <(tr -d '\r' < "$SOURCE_DIR/.env.example")
+grep -qx 'MONITOR_FLAP_WINDOW=30m' <(tr -d '\r' < "$SOURCE_DIR/.env.example")
+grep -qx 'MONITOR_FLAP_MIN_CHANGES=4' <(tr -d '\r' < "$SOURCE_DIR/.env.example")
+grep -qx 'STATUS_LOOKBACK_DAYS=30' <(tr -d '\r' < "$SOURCE_DIR/.env.example")
 refute grep -q 'API_TOKENS=' <(tr -d '\r' < "$SOURCE_DIR/.env.example")
 
 # Installs from before the Analytics API became the API server keep their values

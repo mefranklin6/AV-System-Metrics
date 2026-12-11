@@ -50,6 +50,7 @@ type server struct {
 	certs      *certSource // nil when TLS_MODE=off
 	store      store
 	auth       *authenticator
+	monitor    *monitor
 	limiter    *limiter
 	now        func() time.Time
 	routes     map[string]routeHandler
@@ -66,6 +67,7 @@ func newServer(cfg config, st store, as authStore) *server {
 		denyLog: &throttledLogger{every: logThrottleEvery, logf: log.Printf},
 	}
 	s.auth = newAuthenticator(cfg, as, func() time.Time { return s.now() }, log.Printf)
+	s.monitor = newMonitor(cfg.monitor, func() time.Time { return s.now() })
 	s.authRoutes = map[string]authRoute{
 		"/auth/login":    {handler: s.handleLogin, methods: http.MethodPost},
 		"/auth/logout":   {handler: s.handleLogout, methods: http.MethodPost},
@@ -73,13 +75,15 @@ func newServer(cfg config, st store, as authStore) *server {
 		"/auth/password": {handler: s.handlePasswordChange, methods: http.MethodPost},
 	}
 	s.routes = map[string]routeHandler{
-		"/health":            s.handleHealth,
-		"/openapi.yaml":      s.handleOpenAPI,
-		"/api/v1/info":       s.handleInfo,
-		"/api/v1/clients":    s.handleClients,
-		"/api/v1/events":     s.handleEvents,
-		"/api/v1/summary":    s.handleSummary,
-		"/api/v1/heartbeats": s.handleHeartbeats,
+		"/health":                  s.handleHealth,
+		"/openapi.yaml":            s.handleOpenAPI,
+		"/api/v1/info":             s.handleInfo,
+		"/api/v1/clients":          s.handleClients,
+		"/api/v1/events":           s.handleEvents,
+		"/api/v1/summary":          s.handleSummary,
+		"/api/v1/heartbeats":       s.handleHeartbeats,
+		"/api/v1/status/clients":   s.handleStatusClients,
+		"/api/v1/status/attention": s.handleStatusAttention,
 	}
 	return s
 }
@@ -116,7 +120,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		corsAllowed = s.applyCORS(header, origin)
 	}
-	handler, known := s.routes[path]
+	handler, known := s.route(path)
 
 	peer, ok := s.clientAddr(r)
 	if !ok {
@@ -198,6 +202,18 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.limiter.release(key)
 	handler(w, r)
+}
+
+// route finds the handler for a path. A room's live status is the only
+// route with a variable segment.
+func (s *server) route(path string) (routeHandler, bool) {
+	if handler, ok := s.routes[path]; ok {
+		return handler, true
+	}
+	if strings.HasPrefix(path, statusClientPrefix) {
+		return s.handleStatusClient, true
+	}
+	return nil, false
 }
 
 // allowRequest charges one request to key's bucket, writing a 429 response

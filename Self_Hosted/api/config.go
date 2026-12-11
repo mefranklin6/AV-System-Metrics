@@ -50,6 +50,7 @@ type config struct {
 	tlsDir         string
 	tlsCertFile    string
 	tlsKeyFile     string
+	monitor        monitorSettings
 }
 
 func (c config) tlsEnabled() bool { return c.tlsMode != tlsModeOff }
@@ -98,7 +99,62 @@ func loadConfig() (config, error) {
 	if err := loadTLSConfig(&cfg); err != nil {
 		return cfg, err
 	}
+	if cfg.monitor, err = loadMonitorSettings(); err != nil {
+		return cfg, err
+	}
 	return cfg, nil
+}
+
+// Live status defaults and limits. update.sh repeats these checks.
+const (
+	defaultMonitorOfflineMin  = 3 * time.Minute
+	defaultMonitorFlapWindow  = 30 * time.Minute
+	defaultMonitorFlapChanges = 4
+	defaultStatusLookbackDays = 30
+)
+
+// defaultMonitorSettings are the settings with nothing set in .env.
+func defaultMonitorSettings() monitorSettings {
+	return monitorSettings{
+		offlineMin:     defaultMonitorOfflineMin,
+		flapWindow:     defaultMonitorFlapWindow,
+		flapMinChanges: defaultMonitorFlapChanges,
+		lookback:       defaultStatusLookbackDays * day,
+	}
+}
+
+// loadMonitorSettings reads the live status rules.
+func loadMonitorSettings() (monitorSettings, error) {
+	s := defaultMonitorSettings()
+	var err error
+	if s.offlineMin, err = parseLongDuration("MONITOR_OFFLINE_MIN", os.Getenv("MONITOR_OFFLINE_MIN"), defaultMonitorOfflineMin, time.Minute, day); err != nil {
+		return s, err
+	}
+	if s.flapWindow, err = parseLongDuration("MONITOR_FLAP_WINDOW", os.Getenv("MONITOR_FLAP_WINDOW"), defaultMonitorFlapWindow, 5*time.Minute, day); err != nil {
+		return s, err
+	}
+	if s.flapMinChanges, err = parseIntSetting("MONITOR_FLAP_MIN_CHANGES", defaultMonitorFlapChanges, 2, 100); err != nil {
+		return s, err
+	}
+	days, err := parseIntSetting("STATUS_LOOKBACK_DAYS", defaultStatusLookbackDays, 1, 365)
+	if err != nil {
+		return s, err
+	}
+	s.lookback = time.Duration(days) * day
+	return s, nil
+}
+
+// parseIntSetting reads a whole number within [min, max].
+func parseIntSetting(name string, fallback, min, max int) (int, error) {
+	value := strings.TrimSpace(os.Getenv(name))
+	if value == "" {
+		return fallback, nil
+	}
+	n, err := strconv.Atoi(value)
+	if err != nil || n < min || n > max {
+		return 0, fmt.Errorf("%s must be a whole number from %d to %d", name, min, max)
+	}
+	return n, nil
 }
 
 // parseLongDuration accepts whole days ("7d") or a Go duration ("12h",

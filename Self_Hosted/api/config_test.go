@@ -31,6 +31,10 @@ func setValidEnv(t *testing.T) {
 	t.Setenv("TLS_DIR", "")
 	t.Setenv("TLS_CERT_FILE", "")
 	t.Setenv("TLS_KEY_FILE", "")
+	t.Setenv("MONITOR_OFFLINE_MIN", "")
+	t.Setenv("MONITOR_FLAP_WINDOW", "")
+	t.Setenv("MONITOR_FLAP_MIN_CHANGES", "")
+	t.Setenv("STATUS_LOOKBACK_DAYS", "")
 }
 
 func TestLoadConfigDefaults(t *testing.T) {
@@ -50,6 +54,9 @@ func TestLoadConfigDefaults(t *testing.T) {
 	}
 	if cfg.sessionIdle != 12*time.Hour || cfg.sessionMaxAge != 7*24*time.Hour {
 		t.Fatalf("session defaults = %s, %s", cfg.sessionIdle, cfg.sessionMaxAge)
+	}
+	if cfg.monitor != (monitorSettings{offlineMin: 3 * time.Minute, flapWindow: 30 * time.Minute, flapMinChanges: 4, lookback: 30 * day}) {
+		t.Fatalf("monitor defaults = %+v", cfg.monitor)
 	}
 	if cfg.allowedNets != nil || cfg.dashboardNets != nil || cfg.trustedProxies != nil || len(cfg.corsOrigins) != 0 || cfg.tlsEnabled() {
 		t.Fatalf("unexpected optional settings: %+v", cfg)
@@ -76,6 +83,10 @@ func TestLoadConfigAcceptsOptionalSettings(t *testing.T) {
 	t.Setenv("TLS_HOSTNAMES", "AVSM.example.edu., 10.0.0.5")
 	t.Setenv("TLS_CERT_FILE", cert)
 	t.Setenv("TLS_KEY_FILE", key)
+	t.Setenv("MONITOR_OFFLINE_MIN", "1h30m")
+	t.Setenv("MONITOR_FLAP_WINDOW", "1d")
+	t.Setenv("MONITOR_FLAP_MIN_CHANGES", "100")
+	t.Setenv("STATUS_LOOKBACK_DAYS", "365")
 
 	cfg, err := loadConfig()
 	if err != nil {
@@ -83,6 +94,9 @@ func TestLoadConfigAcceptsOptionalSettings(t *testing.T) {
 	}
 	if cfg.addr != "127.0.0.1:9000" || len(cfg.allowedNets) != 3 || len(cfg.dashboardNets) != 1 || len(cfg.trustedProxies) != 2 || !cfg.tlsEnabled() {
 		t.Fatalf("unexpected config: %+v", cfg)
+	}
+	if cfg.monitor != (monitorSettings{offlineMin: 90 * time.Minute, flapWindow: day, flapMinChanges: 100, lookback: 365 * day}) {
+		t.Fatalf("monitor settings = %+v", cfg.monitor)
 	}
 	if cfg.sessionIdle != 90*time.Minute || cfg.sessionMaxAge != 30*24*time.Hour {
 		t.Fatalf("unexpected config: %+v", cfg)
@@ -150,6 +164,12 @@ func TestLoadConfigRejectsInvalidSettings(t *testing.T) {
 		{"host name with port", "TLS_HOSTNAMES", "avsm.example.edu:8443", "entry 1 must be a host name"},
 		{"malformed ip", "TLS_HOSTNAMES", "10.0.0.300", "entry 1 must be a host name"},
 		{"empty host name entry", "TLS_HOSTNAMES", "avsm.example.edu,", "entry 2 is empty"},
+		{"offline minimum not a duration", "MONITOR_OFFLINE_MIN", "3 minutes", "MONITOR_OFFLINE_MIN must be a duration"},
+		{"offline minimum too short", "MONITOR_OFFLINE_MIN", "30s", "MONITOR_OFFLINE_MIN must be between 1m and 1d"},
+		{"flap window too long", "MONITOR_FLAP_WINDOW", "2d", "MONITOR_FLAP_WINDOW must be between 5m and 1d"},
+		{"flap changes too few", "MONITOR_FLAP_MIN_CHANGES", "1", "MONITOR_FLAP_MIN_CHANGES must be a whole number from 2 to 100"},
+		{"flap changes not a number", "MONITOR_FLAP_MIN_CHANGES", "four", "MONITOR_FLAP_MIN_CHANGES must be a whole number from 2 to 100"},
+		{"lookback zero", "STATUS_LOOKBACK_DAYS", "0", "STATUS_LOOKBACK_DAYS must be a whole number from 1 to 365"},
 		{"too many host names", "TLS_HOSTNAMES", strings.Repeat("a.example.edu,", maxTLSHostnames) + "b.example.edu", "at most 32 names"},
 	}
 	for _, tt := range tests {

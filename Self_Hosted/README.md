@@ -243,7 +243,7 @@ The API server is an optional, read-only REST API (described by an OpenAPI 3.1 d
 
 When `ENABLE_API=true`, Compose adds two services from `docker-compose.api-true.yml`:
 
-- `api-db-provision` - a one-shot job that runs after ingestion is healthy. It creates or updates the restricted `metrics_reader` database role (read-only, `SELECT` on only the columns the API needs, no client IP addresses) and the `avsm_auth` role, which can reach only the API's users, sessions, and tokens. It builds two supporting indexes, then exits. Only this job receives the database owner's credentials.
+- `api-db-provision` - a one-shot job that runs after ingestion is healthy. It creates or updates the restricted `metrics_reader` database role (read-only, `SELECT` on only the columns the API needs, no client IP addresses) and the `avsm_auth` role, which can reach only the API's users, sessions, and tokens. It builds three supporting indexes, then exits. Only this job receives the database owner's credentials.
 - `avsm-api` - the API itself, served over HTTPS at `API_HOST:API_PORT` (default `127.0.0.1:8443`). It reads data as `metrics_reader` and refuses to start if that role could write.
 
 ### Enabling
@@ -304,6 +304,8 @@ When `ENABLE_API=true`, Compose adds two services from `docker-compose.api-true.
 
    In the app they open **Data source > Connect to the Analytics API**, enter the address and token, and choose **Test connection**, then **Load data**. For the web build of the Visualizer, also list the site it is served from in `API_CORS_ORIGINS` (step 2). To revoke access later, see the [security notes](#api-server-security-notes). Users who should not have API access can still use a [CSV export](#exporting-a-csv-for-the-metrics-visualizer).
 
+The API server also keeps a live status of every room (online or offline, device connections, and attention items). `MONITOR_OFFLINE_MIN`, `MONITOR_FLAP_WINDOW`, `MONITOR_FLAP_MIN_CHANGES`, and `STATUS_LOOKBACK_DAYS` tune its rules; the defaults suit most sites. See [Live status](/Self_Hosted/api/README.md#live-status).
+
 Optional resource and image settings are `API_IMAGE`, `API_PULL_POLICY`, `API_CPUS`, `API_MEMORY_LIMIT`, and `API_PIDS_LIMIT`. `API_PROVISION_TIMEOUT` (default `15m`, in whole hours, minutes, or seconds) bounds the provisioning job; the API starts only after provisioning finishes, and the updater waits that long plus three minutes. Raise it for a very large `metric_events` table.
 
 Repository maintainers: the first release of the API server needs a one-time step on GitHub (making the new `avsm-api` container package public) before operators can pull it. See the [rollout checklist](api/ROLLOUT.md).
@@ -324,7 +326,7 @@ Set `ENABLE_API=false` and run the updater, or `docker compose up -d --remove-or
 
 - Wait until `api-db-provision` has finished (`docker compose ps api-db-provision`) before disabling; stopping it mid-build leaves an invalid index until provisioning runs again.
 - With a pinned image the updater does not restart containers (see [Updating the System](#updating-the-system)); run `docker compose stop avsm-api` to revoke access immediately.
-- The API's two indexes on `metric_events` stay in place. The [API server README](/Self_Hosted/api/README.md#database-indexes-and-maintenance) shows how to drop them.
+- The API's three indexes on `metric_events` stay in place. The [API server README](/Self_Hosted/api/README.md#database-indexes-and-maintenance) shows how to drop them.
 
 ### API server security notes
 
