@@ -15,7 +15,19 @@ namespace AVSystemMetrics.Crestron
     /// </summary>
     public sealed class Metrics : IDisposable
     {
+        /// <summary>Client version, sent in the heartbeat status snapshot.</summary>
+        public const string Version = "1.1.0";
+
         private const int MaxBatchSize = 25;
+        private const int MaxBodyBytes = 10240;
+        private const int MaxFieldChars = 128;
+        private const int MaxStatusBytes = 4096;
+        private const int MaxStatusDevices = 64;
+
+        // Names remembered for the status snapshot. Larger than the device limit
+        // because sources and mutes also use Start and Stop.
+        private const int MaxStatusNames = 256;
+        private const string SystemPower = "System Power";
 
         private readonly object syncRoot = new object();
         private readonly Action<string, string> logger;
@@ -28,6 +40,16 @@ namespace AVSystemMetrics.Crestron
         private readonly int failureDropMessageThreshold;
         private readonly int failureDropTimeThresholdSeconds;
         private readonly List<MetricMessage> metricCache;
+        private readonly string programStart;
+
+        // Last-known state of each device, from Connected()/Disconnected() and
+        // Start()/Stop(), in the order first seen. Heartbeats carry it as a
+        // status snapshot.
+        private readonly List<string> deviceOrder = new List<string>();
+        private readonly Dictionary<string, string[]> deviceStates = new Dictionary<string, string[]>();
+        private bool statusLimitLogged;
+        private bool sendStatus = true;
+        private int heartbeatIntervalSeconds;
 
         private Timer flushTimer;
         private bool flushScheduled;
@@ -75,6 +97,7 @@ namespace AVSystemMetrics.Crestron
             this.failureDropMessageThreshold = failureDropMessageThreshold;
             this.failureDropTimeThresholdSeconds = failureDropTimeThresholdSeconds;
             this.metricCache = new List<MetricMessage>();
+            this.programStart = UtcTimestamp();
 
             ValidateSettings(flushIntervalSeconds);
             Log("Metrics settings validated successfully", "info");
@@ -84,9 +107,38 @@ namespace AVSystemMetrics.Crestron
                 " failed message attempts or " + failureDropTimeThresholdSeconds + "s of failures.", "info");
         }
 
+        /// <summary>
+        /// When true (the default), heartbeats carry the last-known state of
+        /// every device for the self-hosted server's live monitoring.
+        /// </summary>
+        public bool SendStatus
+        {
+            get { lock (syncRoot) { return sendStatus; } }
+            set { lock (syncRoot) { sendStatus = value; } }
+        }
+
+        /// <summary>
+        /// How often the program calls Heartbeat(), in seconds (10 to 3600), or
+        /// 0 to leave it out. The self-hosted server uses it to decide when a
+        /// room is offline.
+        /// </summary>
+        public int HeartbeatIntervalSeconds
+        {
+            get { lock (syncRoot) { return heartbeatIntervalSeconds; } }
+            set
+            {
+                if (value != 0 && (value < 10 || value > 3600))
+                {
+                    throw new ArgumentException("HeartbeatIntervalSeconds must be from 10 to 3600, or 0");
+                }
+
+                lock (syncRoot) { heartbeatIntervalSeconds = value; }
+            }
+        }
+
         public void Start(string metricName)
         {
-            CacheMetric("Started", metricName);
+            CacheMetric("Started", metricName, 1);
         }
 
         public void Heartbeat()
@@ -94,9 +146,23 @@ namespace AVSystemMetrics.Crestron
             CacheMetric("Heartbeat", "Ok");
         }
 
+        /// <summary>
+        /// Forgets every device's last-known state, for example after the
+        /// program rebuilds its device list. Events are not affected.
+        /// </summary>
+        public void ClearStatus()
+        {
+            lock (syncRoot)
+            {
+                deviceOrder.Clear();
+                deviceStates.Clear();
+                statusLimitLogged = false;
+            }
+        }
+
         public void Stop(string metricName)
         {
-            CacheMetric("Stopped", metricName);
+            CacheMetric("Stopped", metricName, 1);
         }
 
         public void Trace(string metricName)
@@ -106,12 +172,12 @@ namespace AVSystemMetrics.Crestron
 
         public void Connected(string metricName)
         {
-            CacheMetric("Connected", metricName);
+            CacheMetric("Connected", metricName, 0);
         }
 
         public void Disconnected(string metricName)
         {
-            CacheMetric("Disconnected", metricName);
+            CacheMetric("Disconnected", metricName, 0);
         }
 
         public void Custom(string action, string metricName)
@@ -141,7 +207,7 @@ namespace AVSystemMetrics.Crestron
                     return;
                 }
 
-                int count = Math.Min(batchSize, metricCache.Count);
+                int count = BatchCountLocked();
                 batch = metricCache.GetRange(0, count);
                 metricCache.RemoveRange(0, count);
                 sending = true;
@@ -206,7 +272,18 @@ namespace AVSystemMetrics.Crestron
             }
         }
 
+        private static string UtcTimestamp()
+        {
+            return DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
+        }
+
         private void CacheMetric(string action, string metricName)
+        {
+            CacheMetric(action, metricName, -1);
+        }
+
+        // statusField: 0 = connection, 1 = power, -1 = not a device state.
+        private void CacheMetric(string action, string metricName, int statusField)
         {
             bool shouldFlush;
 
@@ -217,11 +294,13 @@ namespace AVSystemMetrics.Crestron
                     return;
                 }
 
-                metricCache.Add(new MetricMessage(
-                    processorName,
-                    DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture),
-                    metricName,
-                    action));
+                if (statusField >= 0)
+                {
+                    RememberLocked(metricName, statusField, action);
+                }
+
+                string status = action == "Heartbeat" && sendStatus ? StatusSnapshotLocked() : null;
+                metricCache.Add(new MetricMessage(processorName, UtcTimestamp(), metricName, action, status));
 
                 TrimCacheIfAllowedLocked();
 
@@ -300,6 +379,13 @@ namespace AVSystemMetrics.Crestron
                         string acknowledgementError;
                         if (ValidateAcknowledgement(responseBody, messages.Count, out acknowledgementError))
                         {
+                            // The self-hosted service lists status snapshots it ignored.
+                            // The messages were accepted, so this is not a failure.
+                            if (responseBody.IndexOf("\"warnings\"", StringComparison.Ordinal) >= 0)
+                            {
+                                Log("Server warnings: " + responseBody, "warning");
+                            }
+
                             ResetFailureState(messages.Count);
                         }
                         else
@@ -474,17 +560,153 @@ namespace AVSystemMetrics.Crestron
                     builder.Append(",");
                 }
 
-                MetricMessage message = messages[i];
-                builder.Append("{");
-                builder.Append("\"clientname\":\"").Append(JsonEscape(message.ClientName)).Append("\",");
-                builder.Append("\"timestamp\":\"").Append(JsonEscape(message.Timestamp)).Append("\",");
-                builder.Append("\"metric\":\"").Append(JsonEscape(message.Metric)).Append("\",");
-                builder.Append("\"action\":\"").Append(JsonEscape(message.Action)).Append("\"");
-                builder.Append("}");
+                builder.Append(MessageJson(messages[i]));
             }
 
             builder.Append("]}");
             return builder.ToString();
+        }
+
+        private static string MessageJson(MetricMessage message)
+        {
+            StringBuilder builder = new StringBuilder();
+            builder.Append("{");
+            builder.Append("\"clientname\":\"").Append(JsonEscape(message.ClientName)).Append("\",");
+            builder.Append("\"timestamp\":\"").Append(JsonEscape(message.Timestamp)).Append("\",");
+            builder.Append("\"metric\":\"").Append(JsonEscape(message.Metric)).Append("\",");
+            builder.Append("\"action\":\"").Append(JsonEscape(message.Action)).Append("\"");
+            if (message.Status != null)
+            {
+                builder.Append(",\"status\":").Append(message.Status);
+            }
+
+            builder.Append("}");
+            return builder.ToString();
+        }
+
+        // How many queued metrics the next request takes: up to batchSize,
+        // ending the batch early rather than exceeding the server's body limit.
+        private int BatchCountLocked()
+        {
+            int size = Encoding.UTF8.GetByteCount("{\"messages\":[]}");
+            int limit = Math.Min(batchSize, metricCache.Count);
+            int count = 0;
+            while (count < limit)
+            {
+                size += Encoding.UTF8.GetByteCount(MessageJson(metricCache[count])) + (count > 0 ? 1 : 0);
+                if (count > 0 && size > MaxBodyBytes)
+                {
+                    break;
+                }
+
+                count++;
+            }
+
+            return count;
+        }
+
+        private void RememberLocked(string metricName, int field, string state)
+        {
+            if (string.IsNullOrEmpty(metricName) || metricName.Length > MaxFieldChars)
+            {
+                return;
+            }
+
+            if (field == 1 && IsSystemPower(metricName))
+            {
+                // "System Power - User" and "System Power - Schedule" are one state.
+                metricName = SystemPower;
+            }
+
+            string[] device;
+            if (!deviceStates.TryGetValue(metricName, out device))
+            {
+                if (deviceOrder.Count >= MaxStatusNames)
+                {
+                    LogStatusLimitLocked();
+                    return;
+                }
+
+                device = new string[2];
+                deviceStates[metricName] = device;
+                deviceOrder.Add(metricName);
+            }
+
+            device[field] = state;
+        }
+
+        // The system power names of Implementation_Guide.md, as the server matches them.
+        private static bool IsSystemPower(string name)
+        {
+            string value = name.Trim().ToLowerInvariant();
+            return value == "system power" || value == "system" ||
+                value.StartsWith("system power - ", StringComparison.Ordinal) ||
+                value.StartsWith("system - ", StringComparison.Ordinal);
+        }
+
+        private void LogStatusLimitLocked()
+        {
+            if (!statusLimitLogged)
+            {
+                statusLimitLogged = true;
+                Log("Heartbeat status lists at most " + MaxStatusDevices + " devices and " + MaxStatusBytes +
+                    " bytes; later devices are left out. Their events are still sent.", "warning");
+            }
+        }
+
+        // The heartbeat status snapshot as JSON, at most MaxStatusBytes.
+        private string StatusSnapshotLocked()
+        {
+            StringBuilder head = new StringBuilder();
+            head.Append("{\"v\":1,\"client\":\"crestron-csharp/").Append(Version).Append("\"");
+            head.Append(",\"program_start\":\"").Append(programStart).Append("\"");
+            if (heartbeatIntervalSeconds != 0)
+            {
+                head.Append(",\"interval_s\":").Append(heartbeatIntervalSeconds.ToString(CultureInfo.InvariantCulture));
+            }
+
+            head.Append(",\"devices\":{");
+            StringBuilder devices = new StringBuilder();
+            int size = Encoding.UTF8.GetByteCount(head.ToString()) + 2;
+            int count = 0;
+            foreach (string name in deviceOrder)
+            {
+                string[] device = deviceStates[name];
+                if (device[0] == null && name != SystemPower)
+                {
+                    // Only Start and Stop: a source or a mute, not a device.
+                    continue;
+                }
+
+                StringBuilder entry = new StringBuilder();
+                entry.Append(devices.Length > 0 ? "," : string.Empty);
+                entry.Append("\"").Append(JsonEscape(name)).Append("\":{");
+                if (device[0] != null)
+                {
+                    entry.Append("\"connection\":\"").Append(device[0]).Append("\"");
+                }
+
+                if (device[1] != null)
+                {
+                    entry.Append(device[0] != null ? "," : string.Empty);
+                    entry.Append("\"power\":\"").Append(device[1]).Append("\"");
+                }
+
+                entry.Append("}");
+                string text = entry.ToString();
+                int entrySize = Encoding.UTF8.GetByteCount(text);
+                if (count >= MaxStatusDevices || size + entrySize > MaxStatusBytes)
+                {
+                    LogStatusLimitLocked();
+                    break;
+                }
+
+                devices.Append(text);
+                size += entrySize;
+                count++;
+            }
+
+            return head.ToString() + devices.ToString() + "}}";
         }
 
         private static string JsonEscape(string value)
@@ -522,7 +744,9 @@ namespace AVSystemMetrics.Crestron
                         builder.Append("\\t");
                         break;
                     default:
-                        if (c < 32)
+                        // U+2028 and U+2029 are escaped as the server does, so
+                        // sizes measured here match the server's.
+                        if (c < 32 || c == '\u2028' || c == '\u2029')
                         {
                             builder.Append("\\u");
                             builder.Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
@@ -730,11 +954,17 @@ namespace AVSystemMetrics.Crestron
         private sealed class MetricMessage
         {
             public MetricMessage(string clientName, string timestamp, string metric, string action)
+                : this(clientName, timestamp, metric, action, null)
+            {
+            }
+
+            public MetricMessage(string clientName, string timestamp, string metric, string action, string status)
             {
                 ClientName = clientName;
                 Timestamp = timestamp;
                 Metric = metric;
                 Action = action;
+                Status = status;
             }
 
             public string ClientName { get; private set; }
@@ -744,6 +974,9 @@ namespace AVSystemMetrics.Crestron
             public string Metric { get; private set; }
 
             public string Action { get; private set; }
+
+            // Pre-built status snapshot JSON, or null.
+            public string Status { get; private set; }
         }
     }
 }

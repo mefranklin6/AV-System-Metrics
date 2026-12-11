@@ -66,7 +66,117 @@ public static class FailureLoggingChecks
         { Call(client, "Log", "test", "error"); }
     }
 }
+
+public static class StatusSnapshotChecks
+{
+    private static System.Reflection.BindingFlags Flags =
+        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+    private static void Check(bool condition, string message)
+    { if (!condition) throw new System.Exception(message); }
+    private static System.Collections.IList Cache(object client)
+    { return (System.Collections.IList)client.GetType().GetField("metricCache", Flags).GetValue(client); }
+    private static string Prop(object message, string name)
+    { return (string)message.GetType().GetProperty(name).GetValue(message, null); }
+    private static string LastStatus(object client)
+    {
+        var cache = Cache(client);
+        var last = cache[cache.Count - 1];
+        Check(Prop(last, "Action") == "Heartbeat" && Prop(last, "Metric") == "Ok", "Last message is not a heartbeat: " + Prop(last, "Action") + " " + Prop(last, "Metric") + " of " + cache.Count);
+        return Prop(last, "Status");
+    }
+    private static int Utf8(string text) { return System.Text.Encoding.UTF8.GetByteCount(text); }
+
+    public static void Run()
+    {
+        var logs = new System.Collections.Generic.List<string>();
+        using (var client = new AVSystemMetrics.Crestron.Metrics(
+            (message, level) => logs.Add(level + ":" + message),
+            "SCI-101", "https://example.invalid/metrics", "token", 25, 600, 250, 100, 300))
+        {
+            // As if a send were in progress, so Flush() only reschedules and
+            // every queued message stays in the cache for inspection.
+            client.GetType().GetField("sending", Flags).SetValue(client, true);
+            client.HeartbeatIntervalSeconds = 60;
+            client.Start("System Power - User");
+            client.Start("Display 1");
+            client.Connected("Projector 1");
+            client.Start("Projector 1");
+            client.Disconnected("Projector 1");
+            client.Trace("Projector 1");
+            client.Custom("Connected", "Camera \"1\"");
+            client.Start("Source - HDMI 1");
+            client.Start("Program Audio Mute");
+            client.Connected("Display 1");
+            client.Stop(" system - Inactivity");
+            client.Heartbeat();
+            string status = LastStatus(client);
+            string start = (string)client.GetType().GetField("programStart", Flags).GetValue(client);
+            string want = "{\"v\":1,\"client\":\"crestron-csharp/1.1.0\",\"program_start\":\"" + start +
+                "\",\"interval_s\":60,\"devices\":{\"System Power\":{\"power\":\"Stopped\"}," +
+                "\"Display 1\":{\"connection\":\"Connected\",\"power\":\"Started\"}," +
+                "\"Projector 1\":{\"connection\":\"Disconnected\",\"power\":\"Started\"}}}";
+            Check(status == want, "Unexpected snapshot: " + status);
+
+            // The queued heartbeat keeps the state it was sent with.
+            client.Connected("Projector 1");
+            var queued = Cache(client)[Cache(client).Count - 2];
+            Check(Prop(queued, "Status") == want, "Queued snapshot changed");
+
+            client.ClearStatus();
+            client.Heartbeat();
+            Check(LastStatus(client).EndsWith("\"devices\":{}}"), "ClearStatus left devices");
+            client.SendStatus = false;
+            client.Heartbeat();
+            Check(LastStatus(client) == null, "SendStatus=false still sent status");
+            client.SendStatus = true;
+            client.HeartbeatIntervalSeconds = 0;
+            client.Heartbeat();
+            Check(!LastStatus(client).Contains("interval_s"), "interval_s sent when 0");
+            foreach (int bad in new int[] { 9, 3601, -1 })
+            {
+                bool threw = false;
+                try { client.HeartbeatIntervalSeconds = bad; } catch (System.ArgumentException) { threw = true; }
+                Check(threw, "Accepted interval " + bad);
+            }
+
+            Cache(client).Clear();
+            for (int i = 0; i < 100; i++) { client.Start("Source - " + i); }
+            for (int i = 0; i < 70; i++) { client.Connected("Device " + i); }
+            client.Connected(new string('x', 129));
+            client.Heartbeat();
+            status = LastStatus(client);
+            Check(status.Contains("\"Device 63\"") && !status.Contains("\"Device 64\"") && !status.Contains("xxx"), "Device limit not applied");
+            Check(logs.FindAll(s => s.Contains("at most 64 devices")).Count == 1, "Device limit not logged once");
+
+            client.ClearStatus();
+            for (int i = 0; i < 40; i++) { client.Connected(i.ToString("000") + new string('\u00e9', 125)); }
+            client.Heartbeat();
+            status = LastStatus(client);
+            Check(Utf8(status) <= 4096, "Snapshot over 4 KB: " + Utf8(status));
+            Check(status.Contains("\"000") && !status.Contains("\"039"), "Size limit not applied");
+
+            // Batches end before the 10 KB body limit.
+            Cache(client).Clear();
+            for (int i = 0; i < 25; i++) { client.Custom("Pressed", i.ToString("00") + new string('\u4e2d', 126)); }
+            int count = (int)client.GetType().GetMethod("BatchCountLocked", Flags).Invoke(client, null);
+            Check(count > 0 && count < 25, "Batch was not ended early: " + count);
+            var build = client.GetType().GetMethod("BuildPayload", Flags);
+            var cache = Cache(client);
+            var first = (System.Collections.IList)System.Activator.CreateInstance(cache.GetType());
+            for (int i = 0; i < count; i++) { first.Add(cache[i]); }
+            Check(Utf8((string)build.Invoke(client, new object[] { first })) <= 10240, "Batch over 10 KB");
+            first.Add(cache[count]);
+            Check(Utf8((string)build.Invoke(client, new object[] { first })) > 10240, "Batch ended too early");
+
+            Cache(client).Clear();
+            for (int i = 0; i < 25; i++) { client.Trace("event-" + i); }
+            count = (int)client.GetType().GetMethod("BatchCountLocked", Flags).Invoke(client, null);
+            Check(count == 25, "Small messages did not fill the batch");
+        }
+    }
+}
 '@
 Add-Type -TypeDefinition ($clientSource + [Environment]::NewLine + $testSource)
 [FailureLoggingChecks]::Run()
-Write-Output 'Crestron offline logging checks passed'
+[StatusSnapshotChecks]::Run()
+Write-Output 'Crestron offline checks passed'
