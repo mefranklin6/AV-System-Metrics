@@ -113,10 +113,11 @@ func loadTLSConfig(cfg *config) error {
 		if cfg.tlsKeyFile == "" {
 			cfg.tlsKeyFile = defaultTLSKeyFile
 		}
-		for name, path := range map[string]string{"TLS_CERT_FILE": cfg.tlsCertFile, "TLS_KEY_FILE": cfg.tlsKeyFile} {
-			info, err := os.Stat(path)
+		// A slice, not a map, so the first missing file is always reported the same way.
+		for _, file := range []struct{ name, path string }{{"TLS_CERT_FILE", cfg.tlsCertFile}, {"TLS_KEY_FILE", cfg.tlsKeyFile}} {
+			info, err := os.Stat(file.path)
 			if err != nil || info.IsDir() {
-				return fmt.Errorf("%s must point to a readable file (TLS_MODE=provided)", name)
+				return fmt.Errorf("%s must point to a readable file (TLS_MODE=provided)", file.name)
 			}
 		}
 	default:
