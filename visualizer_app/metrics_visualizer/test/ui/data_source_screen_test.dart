@@ -298,11 +298,11 @@ void main() {
     expect(tokens, isEmpty);
   });
 
-  testWidgets('the insecure warning names only the supported TLS setup', (tester) async {
+  testWidgets('the insecure warning points to the server\'s https:// address', (tester) async {
     await pumpApp(tester, size: tallSize);
-    await tester.enterText(field('API address'), 'http://10.20.30.40:8081');
+    await tester.enterText(field('API address'), 'http://10.20.30.40:8443');
     await tester.pump();
-    expect(find.textContaining('TLS reverse proxy'), findsOneWidget);
+    expect(find.textContaining("Use the server's https:// address"), findsOneWidget);
     expect(find.textContaining('TLS_CERT_FILE'), findsNothing);
   });
 

@@ -88,7 +88,8 @@ func (f *fakeStore) Heartbeats(_ context.Context, q heartbeatQuery) ([]heartbeat
 
 func testConfig() config {
 	return config{
-		addr:         ":8081",
+		addr:         ":8443",
+		tlsMode:      tlsModeOff,
 		tokenDigests: [][sha256.Size]byte{sha256.Sum256([]byte(testToken)), sha256.Sum256([]byte(testToken2))},
 		corsOrigins:  map[string]struct{}{},
 	}
@@ -320,7 +321,7 @@ func TestSecurityHeadersOnEveryResponse(t *testing.T) {
 			}
 		}
 		if h.Get("Strict-Transport-Security") != "" {
-			t.Fatal("HSTS must only be sent when TLS is enabled")
+			t.Fatal("HSTS must only be sent with a provided certificate")
 		}
 		if h.Get("Access-Control-Allow-Origin") != "" {
 			t.Fatal("no CORS headers by default")
@@ -328,10 +329,15 @@ func TestSecurityHeadersOnEveryResponse(t *testing.T) {
 	}
 
 	cfg := testConfig()
-	cfg.tlsCertFile, cfg.tlsKeyFile = "c", "k"
+	cfg.tlsMode = tlsModeSelfSigned
 	rec := do(t, newTestServer(cfg, &fakeStore{}), http.MethodGet, "/health")
+	if rec.Header().Get("Strict-Transport-Security") != "" {
+		t.Fatal("HSTS would make a self-signed certificate warning impossible to click through")
+	}
+	cfg.tlsMode = tlsModeProvided
+	rec = do(t, newTestServer(cfg, &fakeStore{}), http.MethodGet, "/health")
 	if rec.Header().Get("Strict-Transport-Security") == "" {
-		t.Fatal("HSTS missing with TLS enabled")
+		t.Fatal("HSTS missing with a provided certificate")
 	}
 }
 
@@ -746,13 +752,13 @@ func TestInfoResponseShape(t *testing.T) {
 		HeartbeatPurge: heartbeatPurgeInfo{EnabledStatus: &status, RetentionDays: &days, Cutoff: tsPtr("2026-10-11T03:00:00Z"), FinishedAt: tsPtr("2026-11-10T03:00:12.512Z")},
 	}}
 	rec := do(t, newTestServer(testConfig(), st), http.MethodGet, "/api/v1/info", withToken(testToken))
-	want := `{"api_version":"1","server_time":"2026-11-11T00:22:09.709041Z","activity_range":{"first_event":"2026-02-03T14:00:01.000000Z","last_event":"2026-11-11T00:20:55.103221Z"},"heartbeat_purge":{"enabled_status":"succeeded","retention_days":30,"cutoff":"2026-10-11T03:00:00.000000Z","finished_at":"2026-11-10T03:00:12.512000Z"}}`
+	want := `{"api_version":"1","server_time":"2026-11-11T00:22:09.709041Z","activity_range":{"first_event":"2026-02-03T14:00:01.000000Z","last_event":"2026-11-11T00:20:55.103221Z"},"heartbeat_purge":{"enabled_status":"succeeded","retention_days":30,"cutoff":"2026-10-11T03:00:00.000000Z","finished_at":"2026-11-10T03:00:12.512000Z"},"tls":{"mode":"off","expires_at":null}}`
 	if strings.TrimSpace(rec.Body.String()) != want {
 		t.Fatalf("info body\n got %s\nwant %s", rec.Body.String(), want)
 	}
 
 	empty := do(t, newTestServer(testConfig(), &fakeStore{}), http.MethodGet, "/api/v1/info", withToken(testToken))
-	wantEmpty := `{"api_version":"1","server_time":"2026-11-11T00:22:09.709041Z","activity_range":{"first_event":null,"last_event":null},"heartbeat_purge":{"enabled_status":null,"retention_days":null,"cutoff":null,"finished_at":null}}`
+	wantEmpty := `{"api_version":"1","server_time":"2026-11-11T00:22:09.709041Z","activity_range":{"first_event":null,"last_event":null},"heartbeat_purge":{"enabled_status":null,"retention_days":null,"cutoff":null,"finished_at":null},"tls":{"mode":"off","expires_at":null}}`
 	if strings.TrimSpace(empty.Body.String()) != wantEmpty {
 		t.Fatalf("empty info body\n got %s\nwant %s", empty.Body.String(), wantEmpty)
 	}

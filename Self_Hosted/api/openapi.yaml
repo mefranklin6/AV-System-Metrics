@@ -72,10 +72,10 @@ info:
     name: See repository LICENSE
     url: https://github.com/mefranklin6/AV-System-Metrics
 servers:
-  - url: http://127.0.0.1:8081
-    description: Default local address published by Docker Compose
+  - url: https://avsm.example.edu:8443
+    description: Example address of the API's built-in HTTPS (default port 8443)
   - url: https://avsm.example.edu
-    description: Example address behind a TLS reverse proxy
+    description: Example address behind a TLS reverse proxy (TLS_MODE=off)
 security:
   - bearerAuth: []
 tags:
@@ -124,6 +124,30 @@ paths:
               schema:
                 type: string
         "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /ca.crt:
+    get:
+      tags: [Service]
+      operationId: getCACertificate
+      summary: Generated certificate authority (self-signed mode only)
+      description: |
+        With `TLS_MODE=self-signed`, the PEM certificate of the private certificate
+        authority that signed the server certificate, for testers to install on their
+        devices. Compare its SHA-256 fingerprint with the one in the server log before
+        trusting it. The authority's name constraints limit it to `TLS_HOSTNAMES`.
+        Not served (`404`) in the other modes.
+      security: []
+      responses:
+        "200":
+          description: The CA certificate, as a download named `avsm-ca.crt`
+          headers:
+            Cache-Control: { $ref: "#/components/headers/CacheControl" }
+          content:
+            application/x-x509-ca-cert:
+              schema:
+                type: string
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
         "429": { $ref: "#/components/responses/TooManyRequests" }
   /api/v1/info:
     get:
@@ -568,7 +592,7 @@ components:
     Info:
       type: object
       additionalProperties: false
-      required: [api_version, server_time, activity_range, heartbeat_purge]
+      required: [api_version, server_time, activity_range, heartbeat_purge, tls]
       properties:
         api_version: { type: string, const: "1" }
         server_time: { $ref: "#/components/schemas/Timestamp" }
@@ -591,6 +615,18 @@ components:
             retention_days: { type: [integer, "null"], minimum: 1 }
             cutoff: { $ref: "#/components/schemas/NullableTimestamp" }
             finished_at: { $ref: "#/components/schemas/NullableTimestamp" }
+        tls:
+          type: object
+          additionalProperties: false
+          required: [mode, expires_at]
+          properties:
+            mode:
+              description: The server's TLS_MODE.
+              type: string
+              enum: [self-signed, provided, "off"]
+            expires_at:
+              description: When the certificate the server presents expires; null when mode is off.
+              $ref: "#/components/schemas/NullableTimestamp"
     Client:
       type: object
       additionalProperties: false

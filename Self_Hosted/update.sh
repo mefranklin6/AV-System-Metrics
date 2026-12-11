@@ -778,6 +778,67 @@ validate_api_settings() {
   [[ "$provision_timeout" =~ ^(([0-9]{1,3})h)?(([0-9]{1,5})m)?(([0-9]{1,6})s)?$ ]] || die "API_PROVISION_TIMEOUT must be whole hours, minutes, or seconds, such as 15m, 1h, or 1h30m"
   API_PROVISION_SECONDS=$((10#${BASH_REMATCH[2]:-0} * 3600 + 10#${BASH_REMATCH[4]:-0} * 60 + 10#${BASH_REMATCH[6]:-0}))
   ((API_PROVISION_SECONDS > 0)) || die "API_PROVISION_TIMEOUT must be longer than zero"
+
+  validate_tls_settings "$env_file"
+}
+
+# TLS_MODE and TLS_HOSTNAMES, as in Self_Hosted/api (loadTLSConfig and
+# parseTLSHostnames). Compose defaults TLS_MODE to self-signed.
+validate_tls_settings() {
+  local env_file="$1"
+  local LC_ALL=C
+  local tls_mode hostnames remaining name position=0 octet
+  local dns_label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+  tls_mode="$(env_value "$env_file" TLS_MODE)"
+  tls_mode="${tls_mode:-self-signed}"
+  tls_mode="${tls_mode,,}"
+  case "$tls_mode" in
+    self-signed|provided|off) ;;
+    *) die "TLS_MODE must be self-signed, provided, or off" ;;
+  esac
+
+  hostnames="$(env_value "$env_file" TLS_HOSTNAMES)"
+  if [[ "$hostnames" == *[![:space:]]* ]]; then
+    remaining="$hostnames,"
+    while [[ -n "$remaining" ]]; do
+      name="${remaining%%,*}"
+      remaining="${remaining#*,}"
+      position=$((position + 1))
+      ((position <= 32)) || die "TLS_HOSTNAMES may list at most 32 names"
+      name="${name#"${name%%[![:space:]]*}"}"
+      name="${name%"${name##*[![:space:]]}"}"
+      name="${name,,}"
+      name="${name%.}"
+      [[ -n "$name" ]] || die "TLS_HOSTNAMES entry $position is empty (remove extra commas)"
+      if [[ "$name" =~ ^[0-9.]+$ ]]; then
+        # Digits and dots only: it must be an IPv4 address.
+        [[ "$name" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] ||
+          die "TLS_HOSTNAMES entry $position must be a host name (such as avsm.example.edu) or an IP address; wildcards are not supported"
+        for octet in "${BASH_REMATCH[@]:1}"; do
+          ((10#$octet <= 255)) ||
+            die "TLS_HOSTNAMES entry $position must be a host name (such as avsm.example.edu) or an IP address; wildcards are not supported"
+        done
+      elif [[ "$name" == *:* ]]; then
+        name="${name#[}"
+        name="${name%]}"
+        [[ "$name" =~ ^[0-9a-f:.]+$ && "$name" != *%* ]] ||
+          die "TLS_HOSTNAMES entry $position must be a host name (such as avsm.example.edu) or an IP address; wildcards are not supported"
+      else
+        [[ ${#name} -le 253 && "$name" =~ ^$dns_label(\.$dns_label)*$ ]] ||
+          die "TLS_HOSTNAMES entry $position must be a host name (such as avsm.example.edu) or an IP address; wildcards are not supported"
+      fi
+    done
+  fi
+
+  case "$tls_mode" in
+    self-signed)
+      ((position > 0)) || die "TLS_HOSTNAMES is required when TLS_MODE=self-signed: list the host names and IP addresses clients use to reach the server"
+      ;;
+    provided)
+      [[ -f "$SCRIPT_DIR/tls/tls.crt" ]] || die "TLS_MODE=provided needs the certificate chain in tls/tls.crt next to docker-compose.yml"
+      [[ -f "$SCRIPT_DIR/tls/tls.key" ]] || die "TLS_MODE=provided needs the private key in tls/tls.key next to docker-compose.yml"
+      ;;
+  esac
 }
 
 compose_file_arguments "$MERGED_ENV" "$STAGE_DIR" true

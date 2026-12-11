@@ -21,6 +21,9 @@ func setValidEnv(t *testing.T) {
 	t.Setenv("API_DATABASE_URL", testDBURL)
 	t.Setenv("API_ALLOWED_NET", "")
 	t.Setenv("API_CORS_ORIGINS", "")
+	t.Setenv("TLS_MODE", "")
+	t.Setenv("TLS_HOSTNAMES", "")
+	t.Setenv("TLS_DIR", "")
 	t.Setenv("TLS_CERT_FILE", "")
 	t.Setenv("TLS_KEY_FILE", "")
 }
@@ -31,8 +34,11 @@ func TestLoadConfigDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadConfig: %v", err)
 	}
-	if cfg.addr != ":8081" {
-		t.Fatalf("addr = %q, want :8081", cfg.addr)
+	if cfg.addr != ":8443" {
+		t.Fatalf("addr = %q, want :8443", cfg.addr)
+	}
+	if cfg.tlsMode != tlsModeOff {
+		t.Fatalf("tlsMode = %q, want off when TLS_MODE is unset", cfg.tlsMode)
 	}
 	if len(cfg.tokenDigests) != 1 || cfg.tokenDigests[0] != sha256.Sum256([]byte(testToken)) {
 		t.Fatal("token digest not stored")
@@ -55,6 +61,8 @@ func TestLoadConfigAcceptsMultipleTokensAndOptionalSettings(t *testing.T) {
 	t.Setenv("API_TOKENS", " "+testToken+" , "+testToken2+" ")
 	t.Setenv("API_ALLOWED_NET", "10.20.0.0/16, 192.0.2.10/32,2001:db8::/32")
 	t.Setenv("API_CORS_ORIGINS", "https://Viz.Example.edu, http://localhost:5173/")
+	t.Setenv("TLS_MODE", "Provided")
+	t.Setenv("TLS_HOSTNAMES", "AVSM.example.edu., 10.0.0.5")
 	t.Setenv("TLS_CERT_FILE", cert)
 	t.Setenv("TLS_KEY_FILE", key)
 
@@ -64,6 +72,10 @@ func TestLoadConfigAcceptsMultipleTokensAndOptionalSettings(t *testing.T) {
 	}
 	if cfg.addr != "127.0.0.1:9000" || len(cfg.tokenDigests) != 2 || len(cfg.allowedNets) != 3 || !cfg.tlsEnabled() {
 		t.Fatalf("unexpected config: %+v", cfg)
+	}
+	if cfg.tlsMode != tlsModeProvided || cfg.tlsCertFile != cert || cfg.tlsKeyFile != key ||
+		strings.Join(cfg.tlsHostnames, ",") != "avsm.example.edu,10.0.0.5" {
+		t.Fatalf("unexpected TLS config: %+v", cfg)
 	}
 	for _, origin := range []string{"https://viz.example.edu", "http://localhost:5173"} {
 		if _, ok := cfg.corsOrigins[origin]; !ok {
@@ -117,7 +129,17 @@ func TestLoadConfigRejectsInvalidSettings(t *testing.T) {
 		{"origin bad scheme", "API_CORS_ORIGINS", "ftp://viz.example.edu", "must use http or https"},
 		{"origin without scheme", "API_CORS_ORIGINS", "viz.example.edu", "must look like"},
 		{"empty origin entry", "API_CORS_ORIGINS", "https://a.example.edu,", "entry 2 is empty"},
-		{"tls cert without key", "TLS_CERT_FILE", "cert.pem", "must be set together"},
+		{"unknown tls mode", "TLS_MODE", "on", "TLS_MODE must be self-signed, provided, or off"},
+		{"self-signed without host names", "TLS_MODE", "self-signed", "TLS_HOSTNAMES is required"},
+		{"cert file without provided mode", "TLS_CERT_FILE", "cert.pem", "used only with TLS_MODE=provided"},
+		{"key file without provided mode", "TLS_KEY_FILE", "key.pem", "used only with TLS_MODE=provided"},
+		{"provided without files", "TLS_MODE", "provided", "TLS_CERT_FILE must point to a readable file"},
+		{"wildcard host name", "TLS_HOSTNAMES", "*.example.edu", "entry 1 must be a host name"},
+		{"host name with underscore", "TLS_HOSTNAMES", "avsm.example.edu,bad_name", "entry 2 must be a host name"},
+		{"host name with port", "TLS_HOSTNAMES", "avsm.example.edu:8443", "entry 1 must be a host name"},
+		{"malformed ip", "TLS_HOSTNAMES", "10.0.0.300", "entry 1 must be a host name"},
+		{"empty host name entry", "TLS_HOSTNAMES", "avsm.example.edu,", "entry 2 is empty"},
+		{"too many host names", "TLS_HOSTNAMES", strings.Repeat("a.example.edu,", maxTLSHostnames) + "b.example.edu", "at most 32 names"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -156,6 +178,7 @@ func TestLoadConfigErrorsNeverContainSecrets(t *testing.T) {
 func TestLoadConfigRejectsMissingTLSFiles(t *testing.T) {
 	setValidEnv(t)
 	dir := t.TempDir()
+	t.Setenv("TLS_MODE", "provided")
 	t.Setenv("TLS_CERT_FILE", filepath.Join(dir, "missing-cert.pem"))
 	t.Setenv("TLS_KEY_FILE", filepath.Join(dir, "missing-key.pem"))
 	if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), "must point to a readable file") {

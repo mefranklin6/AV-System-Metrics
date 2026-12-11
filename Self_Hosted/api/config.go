@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	defaultAddr = ":8081"
+	defaultAddr = ":8443"
 
 	// Example values shipped in .env.example. The service refuses to run with them.
 	exampleAPIToken         = "change-me-long-random-api-token"
@@ -37,11 +37,14 @@ type config struct {
 	databaseURL  string
 	allowedNets  []netip.Prefix
 	corsOrigins  map[string]struct{}
+	tlsMode      string
+	tlsHostnames []string
+	tlsDir       string
 	tlsCertFile  string
 	tlsKeyFile   string
 }
 
-func (c config) tlsEnabled() bool { return c.tlsCertFile != "" && c.tlsKeyFile != "" }
+func (c config) tlsEnabled() bool { return c.tlsMode != tlsModeOff }
 
 // loadConfig reads and validates the API server configuration from the environment.
 func loadConfig() (config, error) {
@@ -71,22 +74,55 @@ func loadConfig() (config, error) {
 		return cfg, err
 	}
 
-	cfg.tlsCertFile = strings.TrimSpace(os.Getenv("TLS_CERT_FILE"))
-	cfg.tlsKeyFile = strings.TrimSpace(os.Getenv("TLS_KEY_FILE"))
-	if (cfg.tlsCertFile == "") != (cfg.tlsKeyFile == "") {
-		return cfg, errors.New("TLS_CERT_FILE and TLS_KEY_FILE must be set together")
+	if err := loadTLSConfig(&cfg); err != nil {
+		return cfg, err
 	}
-	for name, path := range map[string]string{"TLS_CERT_FILE": cfg.tlsCertFile, "TLS_KEY_FILE": cfg.tlsKeyFile} {
-		if path == "" {
-			continue
-		}
-		info, err := os.Stat(path)
-		if err != nil || info.IsDir() {
-			return cfg, fmt.Errorf("%s must point to a readable file", name)
-		}
-	}
-
 	return cfg, nil
+}
+
+// loadTLSConfig reads TLS_MODE and the settings of the selected mode.
+// update.sh repeats these checks; change both together.
+func loadTLSConfig(cfg *config) error {
+	cfg.tlsMode = strings.ToLower(strings.TrimSpace(os.Getenv("TLS_MODE")))
+	if cfg.tlsMode == "" {
+		cfg.tlsMode = tlsModeOff
+	}
+	var err error
+	if cfg.tlsHostnames, err = parseTLSHostnames(os.Getenv("TLS_HOSTNAMES")); err != nil {
+		return err
+	}
+	certFile := strings.TrimSpace(os.Getenv("TLS_CERT_FILE"))
+	keyFile := strings.TrimSpace(os.Getenv("TLS_KEY_FILE"))
+	switch cfg.tlsMode {
+	case tlsModeOff, tlsModeSelfSigned:
+		if certFile != "" || keyFile != "" {
+			return errors.New("TLS_CERT_FILE and TLS_KEY_FILE are used only with TLS_MODE=provided")
+		}
+		if cfg.tlsMode == tlsModeSelfSigned {
+			if len(cfg.tlsHostnames) == 0 {
+				return errors.New("TLS_HOSTNAMES is required when TLS_MODE=self-signed: list the host names and IP addresses clients use to reach the server")
+			}
+			cfg.tlsDir = getenvDefault("TLS_DIR", defaultTLSDir)
+		}
+	case tlsModeProvided:
+		cfg.tlsCertFile = certFile
+		if cfg.tlsCertFile == "" {
+			cfg.tlsCertFile = defaultTLSCertFile
+		}
+		cfg.tlsKeyFile = keyFile
+		if cfg.tlsKeyFile == "" {
+			cfg.tlsKeyFile = defaultTLSKeyFile
+		}
+		for name, path := range map[string]string{"TLS_CERT_FILE": cfg.tlsCertFile, "TLS_KEY_FILE": cfg.tlsKeyFile} {
+			info, err := os.Stat(path)
+			if err != nil || info.IsDir() {
+				return fmt.Errorf("%s must point to a readable file (TLS_MODE=provided)", name)
+			}
+		}
+	default:
+		return errors.New("TLS_MODE must be self-signed, provided, or off")
+	}
+	return nil
 }
 
 // parseTokens validates the comma-separated API_TOKENS list.

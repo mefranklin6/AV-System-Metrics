@@ -59,6 +59,17 @@ func (s *server) handleOpenAPI(w http.ResponseWriter, _ *http.Request) {
 	_, _ = w.Write(openAPISpec)
 }
 
+// handleCACert serves the self-signed certificate authority for testers to
+// install. It is public information, like the certificate itself.
+func (s *server) handleCACert(w http.ResponseWriter, _ *http.Request) {
+	h := w.Header()
+	h.Set("Content-Type", "application/x-x509-ca-cert")
+	h.Set("Content-Disposition", `attachment; filename="avsm-ca.crt"`)
+	h.Set("Content-Length", strconv.Itoa(len(s.certs.caPEM)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(s.certs.caPEM)
+}
+
 // ---- /api/v1 routes ----
 
 type infoResponse struct {
@@ -66,6 +77,26 @@ type infoResponse struct {
 	ServerTime     apiTime            `json:"server_time"`
 	ActivityRange  activityRange      `json:"activity_range"`
 	HeartbeatPurge heartbeatPurgeInfo `json:"heartbeat_purge"`
+	TLS            tlsInfo            `json:"tls"`
+}
+
+type tlsInfo struct {
+	Mode      string   `json:"mode"`
+	ExpiresAt *apiTime `json:"expires_at"`
+}
+
+func (s *server) tlsInfo() tlsInfo {
+	info := tlsInfo{Mode: s.cfg.tlsMode}
+	if info.Mode == "" {
+		info.Mode = tlsModeOff
+	}
+	if s.certs != nil {
+		if expires := s.certs.expiresAt(); !expires.IsZero() {
+			t := newAPITime(expires)
+			info.ExpiresAt = &t
+		}
+	}
+	return info
 }
 
 func (s *server) handleInfo(w http.ResponseWriter, r *http.Request) {
@@ -85,6 +116,7 @@ func (s *server) handleInfo(w http.ResponseWriter, r *http.Request) {
 		ServerTime:     newAPITime(s.now()),
 		ActivityRange:  info.ActivityRange,
 		HeartbeatPurge: info.HeartbeatPurge,
+		TLS:            s.tlsInfo(),
 	})
 }
 

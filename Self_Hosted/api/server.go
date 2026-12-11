@@ -49,6 +49,7 @@ type routeHandler func(w http.ResponseWriter, r *http.Request)
 
 type server struct {
 	cfg     config
+	certs   *certSource // nil when TLS_MODE=off
 	store   store
 	limiter *limiter
 	now     func() time.Time
@@ -76,6 +77,15 @@ func newServer(cfg config, st store) *server {
 	return s
 }
 
+// setCertSource attaches the TLS certificate source; in self-signed mode it
+// also serves the CA certificate at /ca.crt.
+func (s *server) setCertSource(certs *certSource) {
+	s.certs = certs
+	if certs != nil && certs.mode == tlsModeSelfSigned {
+		s.routes["/ca.crt"] = s.handleCACert
+	}
+}
+
 // ServeHTTP enforces, in order: peer IP allow-list, method, authentication
 // with its rate limits, then the route handler (parameters, query).
 //
@@ -86,7 +96,7 @@ func newServer(cfg config, st store) *server {
 // with a valid token are charged to that token plus the client address.
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	header := w.Header()
-	setSecurityHeaders(header, s.cfg.tlsEnabled())
+	setSecurityHeaders(header, s.cfg.tlsMode == tlsModeProvided)
 	origin := r.Header.Get("Origin")
 	corsAllowed := s.applyCORS(header, origin)
 
@@ -177,13 +187,16 @@ func (s *server) writeTooManyRequests(w http.ResponseWriter, wait time.Duration)
 	writeError(w, http.StatusTooManyRequests, codeTooManyRequests, "Too many requests. Wait for the number of seconds in the Retry-After header, then try again.")
 }
 
-func setSecurityHeaders(h http.Header, tlsEnabled bool) {
+// setSecurityHeaders sets the headers every response carries. HSTS is sent
+// only with a provided certificate: after a browser has seen it, a
+// self-signed certificate's warning could no longer be clicked through.
+func setSecurityHeaders(h http.Header, hsts bool) {
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
 	h.Set("X-Frame-Options", "DENY")
-	if tlsEnabled {
+	if hsts {
 		h.Set("Strict-Transport-Security", "max-age=31536000")
 	}
 }

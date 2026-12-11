@@ -484,13 +484,15 @@ api_settings() {
   local tokens="${2-$API_TOKEN_ONE, $API_TOKEN_TWO}"
   local password="${3-$API_PASSWORD}"
   local image="${4:-ghcr.io/example/avsm-api:main}"
+  local hostnames="${5-avsm.example.edu, 10.20.0.15}"
   printf '%s\n' \
     "BEARER_TOKEN=$INGEST_TOKEN" \
     "POSTGRES_PASSWORD=$DATABASE_PASSWORD" \
     "ENABLE_API=$enabled" \
     "API_TOKENS=$tokens" \
     "API_DB_PASSWORD=$password" \
-    "API_IMAGE=$image"
+    "API_IMAGE=$image" \
+    "TLS_HOSTNAMES=$hostnames"
 }
 assert_no_secrets() {
   local text="$1"
@@ -593,6 +595,52 @@ run_rejected_api 'API_DB_PASSWORD must be 16 to 128 characters' \
 run_rejected_api 'API_DB_PASSWORD must not reuse POSTGRES_PASSWORD' \
   "$(api_settings true "$API_TOKEN_ONE" "$DATABASE_PASSWORD")"
 
+# TLS settings mirror loadTLSConfig in Self_Hosted/api/config.go. TLS_MODE
+# defaults to self-signed, which needs the names clients use.
+run_rejected_api 'TLS_MODE must be self-signed, provided, or off' "$(api_settings)"$'\n''TLS_MODE=on'
+run_rejected_api 'TLS_HOSTNAMES is required when TLS_MODE=self-signed' \
+  "$(api_settings true "$API_TOKEN_ONE" "$API_PASSWORD" '' '')"
+run_rejected_api 'TLS_HOSTNAMES is required when TLS_MODE=self-signed' \
+  "$(api_settings true "$API_TOKEN_ONE" "$API_PASSWORD" '' ' ')"$'\n''TLS_MODE=Self-Signed'
+run_rejected_api 'TLS_HOSTNAMES entry 1 must be a host name' \
+  "$(api_settings true "$API_TOKEN_ONE" "$API_PASSWORD" '' '*.example.edu')"
+run_rejected_api 'TLS_HOSTNAMES entry 2 must be a host name' \
+  "$(api_settings true "$API_TOKEN_ONE" "$API_PASSWORD" '' 'avsm.example.edu,10.20.0.300')"
+run_rejected_api 'TLS_HOSTNAMES entry 2 must be a host name' \
+  "$(api_settings true "$API_TOKEN_ONE" "$API_PASSWORD" '' 'avsm.example.edu,avsm.example.edu:8443')"
+run_rejected_api 'TLS_HOSTNAMES entry 1 must be a host name' \
+  "$(api_settings true "$API_TOKEN_ONE" "$API_PASSWORD" '' 'bad_name.example.edu')"
+run_rejected_api 'TLS_HOSTNAMES entry 2 is empty' \
+  "$(api_settings true "$API_TOKEN_ONE" "$API_PASSWORD" '' 'avsm.example.edu,')"
+run_rejected_api 'TLS_HOSTNAMES may list at most 32 names' \
+  "$(api_settings true "$API_TOKEN_ONE" "$API_PASSWORD" '' "$(printf 'a.example.edu,%.0s' {1..32})b.example.edu")"
+run_rejected_api 'TLS_MODE=provided needs the certificate chain in tls/tls.crt' \
+  "$(api_settings)"$'\n''TLS_MODE=provided'
+
+# Accepted TLS variants: provided certificate files, IPv6 and trailing dots,
+# and plain HTTP without host names.
+run_accepted_api() {
+  local settings="$1"
+  local with_certificate="${2:-false}"
+  local accepted_install="$TEST_ROOT/accepted-api-install"
+  rm -rf -- "$accepted_install"
+  make_install "$accepted_install" 'ghcr.io/example/metrics-ingest:main' "$settings"
+  if [[ "$with_certificate" == true ]]; then
+    mkdir -p "$accepted_install/tls"
+    printf 'certificate\n' > "$accepted_install/tls/tls.crt"
+    printf 'key\n' > "$accepted_install/tls/tls.key"
+  fi
+  : > "$DOCKER_LOG"
+  PATH="$MOCK_BIN:$PATH" AVSM_REPOSITORY_URL='https://example.invalid/repository' \
+    bash "$accepted_install/update.sh" --check >/dev/null 2>&1 || {
+    printf 'Valid TLS settings rejected:\n%s\n' "$settings" >&2
+    exit 1
+  }
+}
+run_accepted_api "$(api_settings true "$API_TOKEN_ONE" "$API_PASSWORD" '' '')"$'\n''TLS_MODE=provided' true
+run_accepted_api "$(api_settings true "$API_TOKEN_ONE" "$API_PASSWORD" '' '')"$'\n''TLS_MODE=off'
+run_accepted_api "$(api_settings true "$API_TOKEN_ONE" "$API_PASSWORD" '' 'AVSM.Example.edu.,[2001:db8::15],10.20.0.15')"
+
 # Disabled installs never need API server secrets, even the example values.
 DISABLED_INSTALL="$TEST_ROOT/disabled-install"
 DOCKER_LOG="$TEST_ROOT/disabled-docker.log"
@@ -634,6 +682,10 @@ grep -qx 'API_PROVISION_TIMEOUT=1h' "$TIMEOUT_INSTALL/.env"
 
 # The real template carries API_PROVISION_TIMEOUT so it is never "retired".
 grep -qx 'API_PROVISION_TIMEOUT=15m' <(tr -d '\r' < "$SOURCE_DIR/.env.example")
+# The real template defaults to built-in HTTPS on port 8443.
+grep -qx 'TLS_MODE=self-signed' <(tr -d '\r' < "$SOURCE_DIR/.env.example")
+grep -qx 'TLS_HOSTNAMES=' <(tr -d '\r' < "$SOURCE_DIR/.env.example")
+grep -qx 'API_PORT=8443' <(tr -d '\r' < "$SOURCE_DIR/.env.example")
 
 # Installs from before the Analytics API became the API server keep their values
 # under the new names. ANALYTICS_API_IMAGE names the retired image, so it is kept
@@ -647,7 +699,8 @@ make_install "$RENAMED_INSTALL" 'ghcr.io/example/metrics-ingest:main' "$(printf 
   'ENABLE_ANALYTICS_API=true' \
   "ANALYTICS_API_TOKEN=$API_TOKEN_ONE" \
   "ANALYTICS_DB_PASSWORD=$API_PASSWORD" \
-  'ANALYTICS_API_IMAGE=ghcr.io/example/analytics-api:main')"
+  'ANALYTICS_API_IMAGE=ghcr.io/example/analytics-api:main' \
+  'TLS_HOSTNAMES=avsm.example.edu')"
 OLD_COMPOSE_FILE='docker-compose.yml:docker-compose.database-expose-${EXPOSE_DATABASE}.yml:docker-compose.analytics-${ENABLE_ANALYTICS_API}.yml'
 sed -i "s/^COMPOSE_FILE=.*/COMPOSE_FILE=$OLD_COMPOSE_FILE/" "$RENAMED_INSTALL/.env"
 cat > "$RENAMED_INSTALL/.env.example" <<EOF

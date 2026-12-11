@@ -57,8 +57,8 @@ func TestHealthcheckURLFromAddr(t *testing.T) {
 		{"10.0.0.5:8081", false, "http://10.0.0.5:8081/health"},
 		{"[::1]:8081", false, "http://[::1]:8081/health"},
 		{":8443", true, "https://127.0.0.1:8443/health"},
-		{"garbage", false, "http://127.0.0.1:8081/health"},
-		{"", true, "https://127.0.0.1:8081/health"},
+		{"garbage", false, "http://127.0.0.1:8443/health"},
+		{"", true, "https://127.0.0.1:8443/health"},
 	}
 	for _, tc := range cases {
 		if got := healthcheckURLFromAddr(tc.addr, tc.tls); got != tc.want {
@@ -91,8 +91,7 @@ func TestIsLoopbackURL(t *testing.T) {
 func TestRunHealthcheck(t *testing.T) {
 	healthy := httptest.NewServer(newTestServer(testConfig(), &fakeStore{}))
 	defer healthy.Close()
-	t.Setenv("TLS_CERT_FILE", "")
-	t.Setenv("TLS_KEY_FILE", "")
+	t.Setenv("TLS_MODE", "")
 	t.Setenv("HEALTHCHECK_URL", healthy.URL+"/health")
 	if err := runHealthcheck(); err != nil {
 		t.Fatalf("healthy: %v", err)

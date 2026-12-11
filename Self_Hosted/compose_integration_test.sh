@@ -7,7 +7,8 @@ set -Eeuo pipefail
 # update.sh runs it. It checks, in order:
 #   1. the default install (ENABLE_API=false) becomes healthy and the
 #      one-shot api-db-disable job exits 0,
-#   2. enabling the API server provisions metrics_reader and serves requests,
+#   2. enabling the API server provisions metrics_reader and serves requests
+#      over HTTPS with a generated certificate that survives re-creation,
 #   3. disabling it removes the API containers and disables the database login,
 #   4. stopping ingestion and restarting it by container ID (as maintenance.sh
 #      does) works even after the exited one-shot job has been pruned.
@@ -20,7 +21,7 @@ export COMPOSE_PROJECT_NAME="avsm-compose-it-$RUN_ID"
 INGEST_IMAGE="avsm-compose-it/metrics-ingest:$RUN_ID"
 API_IMAGE_TAG="avsm-compose-it/avsm-api:$RUN_ID"
 APP_PORT="${AVSM_IT_APP_PORT:-18080}"
-API_PORT="${AVSM_IT_API_PORT:-18081}"
+API_PORT="${AVSM_IT_API_PORT:-18443}"
 WORK_DIR="$(mktemp -d)"
 
 docker() { MSYS_NO_PATHCONV=1 command docker "$@"; }
@@ -71,6 +72,7 @@ set_env API_PULL_POLICY never
 set_env API_PORT "$API_PORT"
 set_env API_TOKENS "$API_TOKEN"
 set_env API_DB_PASSWORD "$READER_PASSWORD"
+set_env TLS_HOSTNAMES localhost,127.0.0.1
 
 # The same command update.sh runs after installing the files.
 compose_up() { docker compose up -d --remove-orphans --wait --wait-timeout 300; }
@@ -132,11 +134,20 @@ expect_ingest_healthy
 expect_exited_zero api-db-provision
 [[ -z "$(service_containers api-db-disable)" ]] || fail "--remove-orphans kept api-db-disable"
 [[ "$(reader_can_login)" == true ]] || fail "metrics_reader cannot log in after enabling"
-curl -fsS "http://127.0.0.1:$API_PORT/health" >/dev/null || fail "API /health failed"
-curl -fsS -H "Authorization: Bearer $API_TOKEN" "http://127.0.0.1:$API_PORT/api/v1/info" | grep -q '"api_version":"1"' \
-  || fail "authenticated /api/v1/info failed"
-status="$(curl -s -o /dev/null -w '%{http_code} %{content_type}' -H 'Authorization: Bearer wrong-token-wrong-token-wrong-token-0' \
-  "http://127.0.0.1:$API_PORT/api/v1/info")"
+# TLS_MODE defaults to self-signed: fetch the generated CA, then verify with it.
+API_URL="https://127.0.0.1:$API_PORT"
+curl -fsS --insecure "$API_URL/ca.crt" -o ca.crt || fail "could not download /ca.crt"
+grep -q 'BEGIN CERTIFICATE' ca.crt || fail "/ca.crt is not a PEM certificate"
+headers="$(curl -fsS --cacert ca.crt -D - -o /dev/null "$API_URL/health")" || fail "API /health failed over verified HTTPS"
+[[ "${headers,,}" != *strict-transport-security* ]] || fail "HSTS sent with a self-signed certificate"
+curl -fsS --cacert ca.crt -H "Authorization: Bearer $API_TOKEN" "$API_URL/api/v1/info" | grep -q '"tls":{"mode":"self-signed","expires_at":"' \
+  || fail "authenticated /api/v1/info failed or lacks the TLS status"
+[[ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$API_PORT/health")" == 400 ]] \
+  || fail "plain HTTP to the HTTPS port was not refused"
+docker compose up -d --no-deps --force-recreate --wait --wait-timeout 120 avsm-api >/dev/null
+curl -fsS --cacert ca.crt "$API_URL/ca.crt" | cmp -s - ca.crt || fail "re-creating the API container replaced the CA"
+status="$(curl -s --cacert ca.crt -o /dev/null -w '%{http_code} %{content_type}' -H 'Authorization: Bearer wrong-token-wrong-token-wrong-token-0' \
+  "$API_URL/api/v1/info")"
 [[ "$status" == '403 application/problem+json'* ]] || fail "wrong token returned '$status', want 403 application/problem+json"
 api_logs="$(docker compose logs api-db-provision avsm-api 2>&1)"
 [[ "$api_logs" != *"$API_TOKEN"* && "$api_logs" != *"$READER_PASSWORD"* && "$api_logs" != *"$DATABASE_PASSWORD"* ]] \

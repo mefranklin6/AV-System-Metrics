@@ -234,8 +234,8 @@ setup, the security model and the endpoint reference. The same API can be
 used to build your own reports and apps.
 
 In the app, open **Data source > Connect to the Analytics API**, enter the
-address your administrator gave you (normally the HTTPS reverse proxy in
-front of the API, for example `https://avsm.example.edu` or
+address your administrator gave you (for example
+`https://avsm.example.edu:8443`, or a reverse proxy address such as
 `https://avsm.example.edu/analytics`) and your token, choose **Test connection**, then choose the
 period and rooms to download. The app pages through `/api/v1/events` and
 downloads hourly heartbeat counts in chunks of 92 days or less. You can
@@ -394,12 +394,11 @@ are in [ACCESSIBILITY.md](ACCESSIBILITY.md).
   `Authorization` header. Redirects are not followed, so it cannot be
   forwarded to another host.
 - **Use HTTPS.** The app warns when the API address uses plain `http` to any
-  host other than this computer. With the bundled Docker Compose files, put
-  the API behind a TLS reverse proxy (see the reverse proxy examples in the
-  [API server guide](../../Self_Hosted/api/README.md)). The
-  API's built-in TLS option applies only to installs outside the bundled
-  Compose files. Use `http://<server>:8081` only on a trusted, isolated
-  management network.
+  host other than this computer. The API serves HTTPS itself. If your server
+  uses a generated test certificate, install its certificate authority on
+  this computer first (see Certificates in the
+  [API server guide](../../Self_Hosted/api/README.md)). Use plain `http://`
+  only on a trusted, isolated management network.
 - **CSV exports from the app are spreadsheet-safe.** Cells that would start
   with `=`, `+`, `-` or `@` are prefixed with an apostrophe, so room or
   device names cannot run as formulas in Excel.

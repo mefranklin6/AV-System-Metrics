@@ -244,7 +244,7 @@ The API server is an optional, read-only REST API (described by an OpenAPI 3.1 d
 When `ENABLE_API=true`, Compose adds two services from `docker-compose.api-true.yml`:
 
 - `api-db-provision` - a one-shot job that runs after ingestion is healthy. It creates or updates the restricted `metrics_reader` database role (read-only, `SELECT` on only the columns the API needs, no client IP addresses) and builds two supporting indexes, then exits. Only this job receives the database owner's credentials.
-- `avsm-api` - the API itself, published at `API_HOST:API_PORT` (default `127.0.0.1:8081`). It connects as `metrics_reader` and refuses to start if that role could write.
+- `avsm-api` - the API itself, served over HTTPS at `API_HOST:API_PORT` (default `127.0.0.1:8443`). It connects as `metrics_reader` and refuses to start if that role could write.
 
 ### Enabling
 
@@ -255,15 +255,19 @@ When `ENABLE_API=true`, Compose adds two services from `docker-compose.api-true.
    ENABLE_API=true
    API_TOKENS=<long random token>
    API_DB_PASSWORD=<long random password>
-   API_HOST=127.0.0.1
-   API_PORT=8081
+   API_HOST=0.0.0.0
+   API_PORT=8443
    API_ALLOWED_NET=
    API_CORS_ORIGINS=
+   TLS_MODE=self-signed
+   TLS_HOSTNAMES=avsm.example.edu,10.20.0.15
    ```
 
    - `API_TOKENS` - required; 32 to 512 characters from `A-Z a-z 0-9 . _ ~ + / = -` (such as `openssl rand -hex 32`). List several separated by commas to rotate tokens or give each person or app its own. Characters such as `$`, quotes, and `#` are refused because Docker Compose changes them when it reads `.env`.
    - `API_DB_PASSWORD` - required; 16 to 128 characters using only `A-Z a-z 0-9 . _ ~ -`.
-   - `API_HOST` - keep `127.0.0.1` when a reverse proxy on this server publishes the API; use `0.0.0.0` only on a trusted network.
+   - `API_HOST` - `0.0.0.0` lets workstations connect; keep `127.0.0.1` when a reverse proxy on this server publishes the API.
+   - `TLS_MODE` - `self-signed` (the default) generates a test certificate and a certificate authority to install on each device; `provided` uses your campus CA's certificate from `tls/tls.crt` and `tls/tls.key`; `off` serves plain HTTP for a reverse proxy. See [Certificates](/Self_Hosted/api/README.md#certificates).
+   - `TLS_HOSTNAMES` - the host names and IP addresses people use to reach the server, separated by commas. Required for `self-signed`.
    - `API_ALLOWED_NET` - optional CIDR allow-list, such as `10.20.0.0/16`.
    - `API_CORS_ORIGINS` - exact browser origins, such as `https://viz.example.edu`. **Required for the web build of the visualizer**: list the origin the app is served from, or the browser blocks every response. The desktop builds do not need it.
 
@@ -276,16 +280,17 @@ When `ENABLE_API=true`, Compose adds two services from `docker-compose.api-true.
    ```
 
    The first provisioning on a large database can take several minutes while indexes are built; ingestion keeps running. Check progress with `docker compose logs api-db-provision avsm-api`.
-4. Test it from the server:
+4. Test it from the server (with `TLS_MODE=self-signed`, the first command downloads the generated certificate authority):
 
    ```sh
-   curl -fsS http://127.0.0.1:8081/health
-   curl -fsS -H 'Authorization: Bearer <API token>' http://127.0.0.1:8081/api/v1/info
+   curl -fsS --insecure https://127.0.0.1:8443/ca.crt -o avsm-ca.crt
+   curl -fsS --cacert avsm-ca.crt --resolve avsm.example.edu:8443:127.0.0.1 https://avsm.example.edu:8443/health
+   curl -fsS --cacert avsm-ca.crt --resolve avsm.example.edu:8443:127.0.0.1 -H 'Authorization: Bearer <API token>' https://avsm.example.edu:8443/api/v1/info
    ```
 
-5. Publish it through a TLS reverse proxy (nginx, Caddy, IIS ARR, or a campus load balancer) that forwards to `127.0.0.1:8081`, and allow only the proxy, or trusted reporting workstations, through the firewall. The [reverse proxy examples](/Self_Hosted/api/README.md#reverse-proxy-examples) have ready-made nginx, Caddy, and IIS configurations and a check with `curl`.
+5. With a self-signed certificate, install the certificate authority on every device that will use the API, after checking its fingerprint against the API log. The [Certificates](/Self_Hosted/api/README.md#certificates) section has the steps for Windows, macOS, iPhone, iPad, and Android. Then allow trusted reporting workstations to `API_PORT` through the firewall. To publish the API through a reverse proxy (nginx, Caddy, IIS ARR) instead, use `TLS_MODE=off` and the [reverse proxy examples](/Self_Hosted/api/README.md#reverse-proxy-examples).
 6. Connect the Metrics Visualizer. Give each person who needs reports:
-   - the **public HTTPS address of the proxy**, such as `https://avsm.example.edu` or `https://avsm.example.edu/analytics` (not `http://127.0.0.1:8081`, which only works on the server itself), and
+   - the **HTTPS address of the API**, such as `https://avsm.example.edu:8443`, or of your reverse proxy, such as `https://avsm.example.edu/analytics` (not `https://127.0.0.1:8443`, which only works on the server itself), and
    - **their own token**, added to the comma-separated `API_TOKENS` list (apply it with `docker compose up -d --remove-orphans`). One token per person or app lets you revoke one person's access without affecting anyone else, and keeps their rate limits separate.
 
    In the app they open **Data source > Connect to the Analytics API**, enter the address and token, and choose **Test connection**, then **Load data**. For the web build of the Visualizer, also list the site it is served from in `API_CORS_ORIGINS` (step 2). To revoke access later, see the [security notes](#api-server-security-notes). Users who should not have API access can still use a [CSV export](#exporting-a-csv-for-the-metrics-visualizer).
@@ -317,7 +322,7 @@ Set `ENABLE_API=false` and run the updater, or `docker compose up -d --remove-or
 - Access needs its own bearer token, separate from the ingest `BEARER_TOKEN`. Failed attempts are rate limited, and repeated failures block further failing attempts from the source address for 15 minutes; requests with a valid token are never blocked, so wrong tokens sent through a shared reverse proxy cannot lock everyone out. Each token is also limited to about 10 requests per second and 3 requests in progress at once per client address, so give each person or app its own token.
 - If a reverse proxy publishes the API, let it pass query strings of at least 8 KiB: apps that filter by many rooms send long URLs. nginx's defaults are enough; IIS allows only 2,048 bytes of query string by default, so raise `maxQueryString` to `8192` for the API's site. See the [API server README](/Self_Hosted/api/README.md#errors).
 - The API can only read: it uses a separate read-only database role with column-level grants, runs every query in a read-only transaction, and checks its own privileges at startup.
-- The bundled Compose overlay serves plain HTTP. Keep `API_HOST=127.0.0.1` and publish the API through a TLS reverse proxy (the only supported TLS setup for Compose installs), or use it only on a trusted network with `API_ALLOWED_NET` set. Tokens are visible to anyone who can observe plain HTTP traffic. Behind a reverse proxy on the same host, the API sees Docker's network gateway rather than `127.0.0.1`; see the [API server README](/Self_Hosted/api/README.md#enable-the-api) before setting `API_ALLOWED_NET`.
+- The API serves HTTPS itself (TLS 1.2 or newer). The generated test certificate authority can only sign the names in `TLS_HOSTNAMES`, and it is kept in the `api_tls` Docker volume, so do not remove that volume. For production use a certificate from your campus CA (`TLS_MODE=provided`). With `TLS_MODE=off` tokens are visible to anyone who can observe the traffic, so use it only behind a TLS reverse proxy. Behind a reverse proxy on the same host, the API sees Docker's network gateway rather than `127.0.0.1`; see the [API server README](/Self_Hosted/api/README.md#reverse-proxy-examples) before setting `API_ALLOWED_NET`.
 - The containers use the same hardening as the rest of the stack: non-root user, read-only filesystem, no Linux capabilities, `no-new-privileges`, and resource limits. The API is on its own Docker network plus the internal database network.
 - Remove a person's access by deleting their token from `API_TOKENS` and running `docker compose up -d --remove-orphans`.
 

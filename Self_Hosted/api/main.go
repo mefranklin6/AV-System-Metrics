@@ -89,17 +89,27 @@ func runServer() error {
 	}
 	log.Printf("avsm-api: database role %q passed the read-only self-check", result.User)
 
+	certs, err := newCertSource(cfg, time.Now, log.Printf)
+	if err != nil {
+		return fmt.Errorf("TLS error: %w", err)
+	}
+
 	srv := newServer(cfg, newPGStore(db))
+	srv.setCertSource(certs)
 	httpServer := newHTTPServer(cfg, srv)
+	if certs != nil {
+		httpServer.TLSConfig.GetCertificate = certs.getCertificate
+		go certs.run(ctx)
+	}
 
 	errCh := make(chan error, 1)
 	go func() {
-		if cfg.tlsEnabled() {
-			log.Printf("avsm-api: listening on %s (HTTPS)", cfg.addr)
-			errCh <- httpServer.ListenAndServeTLS(cfg.tlsCertFile, cfg.tlsKeyFile)
+		if certs != nil {
+			log.Printf("avsm-api: listening on %s (HTTPS, TLS_MODE=%s)", cfg.addr, cfg.tlsMode)
+			errCh <- httpServer.ListenAndServeTLS("", "")
 			return
 		}
-		log.Printf("avsm-api: listening on %s (HTTP; use a TLS reverse proxy or TLS_* outside trusted networks)", cfg.addr)
+		log.Printf("avsm-api: listening on %s (plain HTTP, TLS_MODE=off; use a TLS reverse proxy outside trusted networks)", cfg.addr)
 		errCh <- httpServer.ListenAndServe()
 	}()
 
@@ -215,7 +225,8 @@ func openReaderDB(ctx context.Context, dsn string) (*sql.DB, error) {
 }
 
 func runHealthcheck() error {
-	tlsEnabled := strings.TrimSpace(os.Getenv("TLS_CERT_FILE")) != "" && strings.TrimSpace(os.Getenv("TLS_KEY_FILE")) != ""
+	mode := strings.ToLower(strings.TrimSpace(os.Getenv("TLS_MODE")))
+	tlsEnabled := mode == tlsModeSelfSigned || mode == tlsModeProvided
 	endpoint := strings.TrimSpace(os.Getenv("HEALTHCHECK_URL"))
 	if endpoint == "" {
 		endpoint = healthcheckURLFromAddr(getenvDefault("ADDR", defaultAddr), tlsEnabled)
@@ -267,7 +278,8 @@ func healthcheckURLFromAddr(addr string, tlsEnabled bool) string {
 	}
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil || port == "" {
-		return scheme + "://127.0.0.1:8081/health"
+		_, port, _ = net.SplitHostPort(defaultAddr)
+		return scheme + "://" + net.JoinHostPort("127.0.0.1", port) + "/health"
 	}
 	if host == "" || host == "0.0.0.0" || host == "::" {
 		host = "127.0.0.1"

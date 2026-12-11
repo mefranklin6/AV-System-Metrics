@@ -62,18 +62,21 @@ enabled the API.
    `API_TOKENS` (`openssl rand -hex 32` each) and one
    `API_DB_PASSWORD` (`openssl rand -hex 24`).
 6. **Enable the API** in `.env` (`ENABLE_API=true`, the token list,
-   the database password, and `API_CORS_ORIGINS` if the web Visualizer
-   will be used), then apply it with the updater or
+   the database password, `TLS_MODE` and `TLS_HOSTNAMES`, and
+   `API_CORS_ORIGINS` if the web Visualizer will be used), then apply it
+   with the updater or
    `docker compose up -d --remove-orphans`. See
    [Enabling](../README.md#enabling).
-7. **Check the API on the server**: `curl -fsS http://127.0.0.1:8081/health`
-   and the `/api/v1/info` request with a token, and confirm the logs show
+7. **Check the API on the server** with the `curl` commands in
+   [Enable the API](README.md#enable-the-api), and confirm the logs show
    `api provisioning complete` and `passed the read-only self-check`.
-8. **Set up the TLS reverse proxy and firewall.** Use the
-   [reverse proxy examples](README.md#reverse-proxy-examples)
-   (nginx, Caddy, IIS). Allow only the proxy, or trusted reporting
-   workstations, to reach the API. Control processors never need it.
-9. **Distribute tokens**: give each person the proxy's HTTPS address and
+8. **Set up certificates and the firewall.** With a self-signed certificate,
+   install its certificate authority on each device after checking the
+   fingerprint; with a campus certificate, place it in `tls/` (see
+   [Certificates](README.md#certificates)). Allow only trusted reporting
+   workstations, or your reverse proxy, to reach the API. Control
+   processors never need it.
+9. **Distribute tokens**: give each person the API's HTTPS address and
    their own token, through a channel suitable for passwords.
 10. **Connect the app**: in the Metrics Visualizer, **Data source > Connect
     to the Analytics API**, enter the address and token, then **Test

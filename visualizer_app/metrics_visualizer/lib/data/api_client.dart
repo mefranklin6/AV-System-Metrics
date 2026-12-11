@@ -161,10 +161,10 @@ class ApiClientSummary {
 
 /// Typed access to the Analytics API.
 class AnalyticsApiClient {
-  /// [baseUrl] is the server root: normally the TLS reverse proxy in front
-  /// of the service (e.g. `https://avsm.example.edu`, or a path prefix such
-  /// as `https://av.example.edu/analytics`). `http://<server>:8081` only
-  /// suits trusted networks. Use
+  /// [baseUrl] is the server root: the API's own HTTPS address (e.g.
+  /// `https://avsm.example.edu:8443`) or a TLS reverse proxy in front of it,
+  /// possibly with a path prefix (`https://av.example.edu/analytics`). A
+  /// plain `http://` address only suits trusted networks. Use
   /// [parseBaseUrl] to validate user input first.
   ///
   /// [sleep] waits before a rate-limit retry (injectable for tests).

@@ -947,8 +947,7 @@ class InsecureConnectionWarning extends StatelessWidget {
             Expanded(
               child: Text(
                 'Not encrypted: the token and data would travel to $host in plain text. '
-                'Use an https:// address (on Docker Compose installs, a TLS reverse proxy in front of the '
-                'Analytics API) unless this is a trusted, isolated network.',
+                "Use the server's https:// address unless this is a trusted, isolated network.",
                 style: theme.textTheme.bodyMedium?.copyWith(color: cs.onTertiaryContainer),
               ),
             ),

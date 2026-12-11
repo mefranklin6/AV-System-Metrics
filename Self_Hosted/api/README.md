@@ -16,7 +16,7 @@ The machine-readable API description is [`openapi.yaml`](openapi.yaml)
 load it into Swagger UI, Postman, Insomnia, or a client code generator.
 
 ```text
-Visualizer / your app ──HTTPS──> reverse proxy ──> avsm-api ──(metrics_reader, read-only)──> PostgreSQL
+Visualizer / your app ──HTTPS──> avsm-api ──(metrics_reader, read-only)──> PostgreSQL
 Control processors ──HTTP──> metrics-ingest ──(metrics_user)──────────────────────────────────────┘
 ```
 
@@ -24,6 +24,7 @@ Control processors ──HTTP──> metrics-ingest ──(metrics_user)──�
 
 - [Security model](#security-model)
 - [Enable the API](#enable-the-api)
+- [Certificates](#certificates)
 - [Reverse proxy examples](#reverse-proxy-examples)
 - [Disable the API](#disable-the-api)
 - [Configuration reference](#configuration-reference)
@@ -49,10 +50,10 @@ cannot change or destroy your data. Each layer works on its own:
 | Column-level grants | `metrics_reader` may `SELECT` only `id, clientname, event_timestamp, metric, action, event_id, received_at` from `metric_events`, plus `heartbeat_purge_status`. It cannot read `source_ip` or `sort_key`, and holds no `INSERT`, `UPDATE`, `DELETE`, or `TRUNCATE` privilege. It cannot create tables or schemas, temporary tables, or large objects: provisioning revokes PostgreSQL's default `TEMPORARY` database privilege and `EXECUTE` on `lo_create`, `lo_creat`, `lo_from_bytea`, and `lo_put` from `PUBLIC` (only the database owner, a superuser, keeps them). |
 | Read-only by default | The role's sessions default to `default_transaction_read_only = on` with `statement_timeout = 30s`, `idle_in_transaction_session_timeout = 60s`, and `lock_timeout = 5s`. These are defaults a session could change, so the grants above are what actually prevent writes. Every API query also runs in an explicit `READ ONLY` transaction, fully parameterized, with a 20-second request deadline and at most 5 database connections. |
 | Startup self-check | Before listening, the API checks its own database session. It **refuses to start** if the session is not read-only by default, if the role is a superuser or can create roles/databases, bypass row-level security, replicate, or `SET ROLE` to another role, if it holds any table- or column-level `INSERT` or `UPDATE` privilege or `DELETE`/`TRUNCATE` on the tables it reads, if it can create objects in `public`, schemas or temporary tables in the database, or large objects, or if it can read `source_ip` or `sort_key`. There is no override. |
-| Network allow-list | `API_ALLOWED_NET` limits which client IP addresses may use the API (CIDR list). `X-Forwarded-For` is ignored on purpose, so behind a reverse proxy the API sees the proxy (see [Publish it safely](#enable-the-api)). |
+| Network allow-list | `API_ALLOWED_NET` limits which client IP addresses may use the API (CIDR list). `X-Forwarded-For` is ignored on purpose, so behind a reverse proxy the API sees the proxy (see [Reverse proxy examples](#reverse-proxy-examples)). |
 | Rate limiting | Requests with a valid token: about 10 per second (bursts of 40) and at most 3 at a time, per token and client address. Requests without a valid token: about 10 per second per client address, and ten failed sign-ins within 5 minutes block further failing attempts from that address for 15 minutes. A valid token is never blocked by that lockout, so wrong tokens sent through a shared reverse proxy cannot lock out everyone else. |
 | Browser hardening | No CORS by default; only exact origins listed in `API_CORS_ORIGINS` are allowed (never `*`). Every response the API writes carries `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, and `X-Frame-Options: DENY`. Only `GET`, `HEAD`, and `OPTIONS` are accepted. |
-| Encryption in transit | With the bundled Compose files the API serves plain HTTP; publish it through a TLS reverse proxy. (`TLS_CERT_FILE` and `TLS_KEY_FILE` apply only when you run the binary or image yourself; the Compose files do not pass them or mount certificates.) Use plain HTTP only on a trusted network: the token travels in every request. |
+| Encryption in transit | The API serves HTTPS itself (TLS 1.2 or newer, HTTP/2), with a generated test certificate (`TLS_MODE=self-signed`, the default) or your campus CA's certificate (`provided`). The generated certificate authority can only sign the names in `TLS_HOSTNAMES`. `Strict-Transport-Security` is sent only with a provided certificate. `TLS_MODE=off` serves plain HTTP for a TLS reverse proxy; use it only on a trusted network, because the token travels in every request. See [Certificates](#certificates). |
 | Disabling revokes access | Setting `ENABLE_API=false` and restarting runs `api-db-disable`, which sets `metrics_reader` to `NOLOGIN` and ends its open sessions. |
 | No secrets in output | Error responses never repeat request values or database errors. Logs never contain tokens or passwords. |
 
@@ -103,15 +104,21 @@ already running.
    ENABLE_API=true
    API_TOKENS=<first secret>
    API_DB_PASSWORD=<second secret>
-   API_HOST=127.0.0.1      # keep for a reverse proxy on the same host
-   API_PORT=8081
+   API_HOST=0.0.0.0        # 127.0.0.1 for a reverse proxy on the same host
+   API_PORT=8443
    API_ALLOWED_NET=        # e.g. 10.50.0.0/16 (see below)
    API_CORS_ORIGINS=       # e.g. https://viz.example.edu for the web Visualizer
+   TLS_MODE=self-signed    # or provided, or off (see Certificates)
+   TLS_HOSTNAMES=avsm.example.edu,10.20.0.15
    ```
 
    Put each value on its own line: Compose does not strip comments after a
    value. The services refuse to start while the `.env.example` values are
    still in place.
+
+   `TLS_HOSTNAMES` lists every host name and IP address people and apps use
+   to reach the server, separated by commas. The certificate is valid only
+   for those names.
 
    **Using the web build of the Metrics Visualizer?** A browser only lets the
    app read the API when the app's exact origin (scheme, host, and port, such
@@ -138,32 +145,102 @@ already running.
    ```bash
    docker compose ps avsm-api
    docker compose logs api-db-provision avsm-api
-   curl -fsS http://127.0.0.1:8081/health
+   curl -fsS --insecure https://127.0.0.1:8443/ca.crt -o avsm-ca.crt
+   curl -fsS --cacert avsm-ca.crt --resolve avsm.example.edu:8443:127.0.0.1 https://avsm.example.edu:8443/health
    ```
 
    The provisioning log ends with `api provisioning complete`, and the API
-   log shows `passed the read-only self-check`.
+   log shows `passed the read-only self-check` and, with a self-signed
+   certificate, the certificate authority's SHA-256 fingerprint. The last
+   command prints `{"ok":true}`. With a provided certificate, skip the
+   download and leave out `--cacert`.
 
-5. **Publish it safely.** Put the API behind your TLS reverse proxy (nginx,
-   Caddy, IIS ARR, a campus load balancer) and point the proxy at
-   `127.0.0.1:8081`. This is the only supported way to add TLS with the
-   bundled Compose files. If you must expose the port directly, set
-   `API_HOST=0.0.0.0` only on a trusted network and restrict it with
-   `API_ALLOWED_NET` and your firewall.
+5. **Install the certificate authority** on every device that will use the
+   API (self-signed mode only). See [Certificates](#certificates).
 
-   Firewall rule to add: **trusted admin / reporting workstations (or your
-   reverse proxy) to the API port only.** Control processors never need
-   access to it.
+6. **Open the firewall** for trusted admin and reporting workstations to the
+   API port only. Control processors never need access to it. To publish
+   the API through a reverse proxy instead, see
+   [Reverse proxy examples](#reverse-proxy-examples).
 
-   Let the proxy pass query strings of at least 8 KiB. Apps that filter by
-   many rooms send long URLs: the Metrics Visualizer keeps each query string
-   under about 6 KiB. nginx's default (an 8 KiB request line) is enough. IIS
-   request filtering allows only 2,048 bytes of query string by default and
-   answers longer ones with `404.15`, which apps cannot tell apart from a
-   missing page; raise `maxQueryString` to `8192` for the API's site.
+## Certificates
 
-   See [Reverse proxy examples](#reverse-proxy-examples) for nginx, Caddy,
-   and IIS configurations.
+The API serves HTTPS on `API_PORT` (default `8443`). Choose a mode with
+`TLS_MODE` in `.env`, then apply it with `docker compose up -d
+--remove-orphans`. `GET /api/v1/info` reports the mode and when the
+certificate expires.
+
+### Self-signed (default, for testing)
+
+On first start the API creates a private certificate authority (CA) and a
+server certificate for the names in `TLS_HOSTNAMES`, and keeps them in the
+`api_tls` Docker volume. The server certificate is valid for 397 days and
+renews itself 30 days before it expires; devices that trust the CA keep
+working. Browsers and apps warn about the certificate until you install the
+CA on each device:
+
+1. Download it from `https://<server>:8443/ca.crt`. The browser warns first,
+   because the CA is not installed yet.
+2. Check that its SHA-256 fingerprint matches the one in the API log
+   (`docker compose logs avsm-api | grep fingerprint`). On the device run
+   `openssl x509 -in avsm-ca.crt -noout -fingerprint -sha256`, or open the
+   file and compare the SHA-256 fingerprint shown. Install it only if they
+   match.
+3. Install it as a trusted root:
+   - **Windows:** `certutil -addstore -user Root avsm-ca.crt` for your
+     account, or, as an administrator, `certutil -addstore Root avsm-ca.crt`
+     for every user.
+   - **macOS:** open it in Keychain Access, add it to the **System**
+     keychain, and set **When using this certificate** to **Always Trust**.
+   - **iPhone and iPad:** open the file, install the profile in **Settings**,
+     then turn it on under **General > About > Certificate Trust Settings**.
+   - **Android:** **Settings > Security > Encryption & credentials > Install
+     a certificate > CA certificate**.
+   - **Firefox** keeps its own list: **Settings > Privacy & Security >
+     Certificates > View Certificates > Authorities > Import**.
+
+The CA can only sign the names in `TLS_HOSTNAMES` (X.509 name
+constraints), so a device that trusts it does not trust it for any other
+site, even if its private key were stolen. If you later add a name the CA
+does not cover, the API creates a new CA and logs that it did: install the
+new `ca.crt` on every device again. Removing a name keeps the CA. Keep the
+`api_tls` volume; `docker compose down -v` deletes it and with it the CA.
+
+For a production service, use a certificate from your campus CA instead.
+
+### Provided (campus CA)
+
+1. Request a server certificate for the names people use, such as
+   `avsm.example.edu`.
+2. In the install directory, put the certificate followed by your CA's
+   intermediate certificates (the full chain) in `tls/tls.crt` and the
+   private key in `tls/tls.key`, both PEM. The API runs as UID 65532, which
+   must be able to read them:
+
+   ```bash
+   mkdir -p tls
+   cp avsm.example.edu.fullchain.pem tls/tls.crt
+   cp avsm.example.edu.key tls/tls.key
+   sudo chown -R 65532:65532 tls
+   sudo chmod 700 tls && sudo chmod 600 tls/tls.key
+   ```
+
+3. Set `TLS_MODE=provided` and list the names in `TLS_HOSTNAMES`. The API
+   refuses to start if the key does not match the certificate, if the
+   certificate has expired, or if it does not cover a listed name.
+
+To renew, replace both files. The API loads them within a minute, without a
+restart, and keeps the current certificate if the new files are unusable.
+It logs a daily warning from 30 days before expiry. With a provided
+certificate the API also sends `Strict-Transport-Security`.
+
+### Off (behind a TLS reverse proxy)
+
+`TLS_MODE=off` serves plain HTTP on the same port, for a reverse proxy that
+terminates TLS. Keep `API_HOST=127.0.0.1` when the proxy runs on the same
+server. See [Reverse proxy examples](#reverse-proxy-examples).
+
+## Reverse proxy examples
 
 > `API_ALLOWED_NET` matches the address the API sees, and
 > `X-Forwarded-For` is ignored. Behind a reverse proxy every request comes from
@@ -172,7 +249,7 @@ already running.
 >
 > - A proxy on **another host** appears with its own address: list it, for
 >   example `API_ALLOWED_NET=10.20.0.15/32`.
-> - A proxy on **the same host** that connects to `127.0.0.1:8081` does not
+> - A proxy on **the same host** that connects to `127.0.0.1:8443` does not
 >   appear as `127.0.0.1`: Docker forwards the connection from the gateway of
 >   the API's network, an address such as `172.19.0.1`. Listing `127.0.0.1/32`
 >   blocks every request. List the gateway of each of the API's networks with
@@ -186,11 +263,9 @@ already running.
 > Health probes (`/health`) are always allowed so Docker and load balancers can
 > check the service.
 
-## Reverse proxy examples
-
 These are minimal starting points for a TLS reverse proxy **on the same
-host** as the Compose stack, forwarding to the API at `127.0.0.1:8081`
-(`API_HOST=127.0.0.1`, the default). Replace the host name and
+host** as the Compose stack, forwarding to the API at `127.0.0.1:8443`
+(`API_HOST=127.0.0.1` and `TLS_MODE=off`). Replace the host name and
 certificate paths with your own. They are not exercised by this repository's
 tests, so check the result with the `curl` commands at the end.
 
@@ -205,7 +280,12 @@ Whatever proxy you use:
   `Cache-Control: no-store`. Do not enable `proxy_cache`, Caddy cache
   plugins, or IIS output caching for the API.
 - **Pass long query strings** (at least 8 KiB) and leave the `Authorization`
-  header untouched.
+  header untouched. Apps that filter by many rooms send long URLs: the
+  Metrics Visualizer keeps each query string under about 6 KiB. nginx's
+  default (an 8 KiB request line) is enough. IIS request filtering allows
+  only 2,048 bytes of query string by default and answers longer ones with
+  `404.15`, which apps cannot tell apart from a missing page; raise
+  `maxQueryString` to `8192` for the API's site.
 - **Do the per-user limits at the proxy.** The API sees every request coming
   from the proxy (see the note on `API_ALLOWED_NET` above), so address
   filtering and request rate limiting by client belong at the proxy.
@@ -242,7 +322,7 @@ server {
         # deny  all;
         limit_req zone=avsm_api burst=20 nodelay;
 
-        proxy_pass http://127.0.0.1:8081;
+        proxy_pass http://127.0.0.1:8443;
         proxy_set_header Host $host;
         proxy_http_version 1.1;
         proxy_read_timeout 60s;
@@ -256,7 +336,7 @@ trailing `/` on `proxy_pass` strips the prefix):
 ```nginx
     location /analytics/ {
         limit_req zone=avsm_api burst=20 nodelay;
-        proxy_pass http://127.0.0.1:8081/;
+        proxy_pass http://127.0.0.1:8443/;
         proxy_set_header Host $host;
         proxy_http_version 1.1;
         proxy_read_timeout 60s;
@@ -270,7 +350,7 @@ avsm.example.edu {
     # Caddy obtains a certificate automatically when the name is public.
     # On an internal network use your own certificate instead:
     # tls /etc/ssl/certs/avsm.example.edu.fullchain.pem /etc/ssl/private/avsm.example.edu.key
-    reverse_proxy 127.0.0.1:8081
+    reverse_proxy 127.0.0.1:8443
 }
 ```
 
@@ -279,7 +359,7 @@ With a path prefix, `handle_path` strips it:
 ```caddyfile
 avsm.example.edu {
     handle_path /analytics/* {
-        reverse_proxy 127.0.0.1:8081
+        reverse_proxy 127.0.0.1:8443
     }
 }
 ```
@@ -289,19 +369,25 @@ Caddy redacts the `Authorization` header in its access logs unless the
 
 ### IIS (Application Request Routing)
 
-IIS normally runs on a separate Windows server. Then the hop from IIS to the
-API is plain HTTP: set `API_HOST=0.0.0.0` on the metrics server, set
-`API_ALLOWED_NET` to the IIS server's address (for example
-`10.20.0.15/32`), allow only that address to port 8081 in the firewall, and
-keep both servers on a trusted network segment.
+IIS normally runs on a separate Windows server. Set `API_HOST=0.0.0.0` on
+the metrics server, set `API_ALLOWED_NET` to the IIS server's address (for
+example `10.20.0.15/32`), and allow only that address to port 8443 in the
+firewall. For the hop from IIS to the API, either:
+
+- keep `TLS_MODE=self-signed` with the metrics server's name in
+  `TLS_HOSTNAMES`, install `ca.crt` in the IIS server's **Local Computer >
+  Trusted Root Certification Authorities** store, and use `https://` in the
+  rule below, or
+- use `TLS_MODE=off` and `http://` when both servers are on a trusted
+  network segment.
 
 1. Install the **URL Rewrite** and **Application Request Routing** modules.
 2. In IIS Manager, select the server, open **Application Request Routing
    Cache > Server Proxy Settings**, and tick **Enable proxy**. Leave disk
    caching off for the API.
 3. Create an HTTPS site for `avsm.example.edu` with your certificate, and put
-   this `web.config` in its root (replace `10.20.0.20` with the metrics
-   server's address):
+   this `web.config` in its root (replace `metrics.example.edu` with the
+   metrics server's name):
 
    ```xml
    <?xml version="1.0" encoding="UTF-8"?>
@@ -311,7 +397,7 @@ keep both servers on a trusted network segment.
          <rules>
            <rule name="AVSM API" stopProcessing="true">
              <match url="(.*)" />
-             <action type="Rewrite" url="http://10.20.0.20:8081/{R:1}" appendQueryString="true" />
+             <action type="Rewrite" url="https://metrics.example.edu:8443/{R:1}" appendQueryString="true" />
            </rule>
          </rules>
        </rewrite>
@@ -388,11 +474,11 @@ re-enables the login.
 ## Configuration reference
 
 With the bundled Compose files you only edit `.env`. The overlay passes
-`API_TOKENS`, `API_ALLOWED_NET`, and `API_CORS_ORIGINS`
-from `.env`, builds `API_DATABASE_URL` from `API_DB_PASSWORD`, and
-sets `ADDR=:8081`. It does **not** pass `TLS_CERT_FILE` or
-`TLS_KEY_FILE` or mount certificates, so adding them to `.env` has no
-effect: use a TLS reverse proxy.
+`API_TOKENS`, `API_ALLOWED_NET`, `API_CORS_ORIGINS`, `TLS_MODE`, and
+`TLS_HOSTNAMES` from `.env`, builds `API_DATABASE_URL` from
+`API_DB_PASSWORD`, and sets `ADDR=:8443`. It keeps generated certificates in
+the `api_tls` volume and mounts the install directory's `tls/` folder at
+`/tls` for a provided certificate.
 
 **Compose settings in `.env`** (besides the ones passed to the API)
 
@@ -400,7 +486,9 @@ effect: use a TLS reverse proxy.
 | --- | --- | --- |
 | `ENABLE_API` | `false` | `true` selects `docker-compose.api-true.yml`; `false` selects `docker-compose.api-false.yml`, which runs `api-db-disable`. |
 | `API_DB_PASSWORD` | none | Password of `metrics_reader`; required when enabled (rules in [Enable the API](#enable-the-api)). |
-| `API_HOST`, `API_PORT` | `127.0.0.1`, `8081` | Host address and port where Docker publishes the API. |
+| `API_HOST`, `API_PORT` | `127.0.0.1`, `8443` | Host address and port where Docker publishes the API. `127.0.0.1` allows connections from this server only. |
+| `TLS_MODE` | `self-signed` | `self-signed`, `provided` (`tls/tls.crt` and `tls/tls.key`), or `off`. See [Certificates](#certificates). |
+| `TLS_HOSTNAMES` | none | Host names and IP addresses clients use, separated by commas (at most 32). Required for `self-signed`; with `provided` the certificate must cover them. |
 | `API_PROVISION_TIMEOUT` | `15m` | Upper bound for the provisioning job (see below). |
 | `API_IMAGE`, `API_PULL_POLICY` | `ghcr.io/mefranklin6/av-system-metrics/avsm-api:main`, `always` | Image for both `api-db-provision` and `avsm-api`. |
 | `API_CPUS`, `API_MEMORY_LIMIT`, `API_PIDS_LIMIT` | `0.50`, `256m`, `100` | Resource limits for both containers. |
@@ -413,10 +501,13 @@ The full list below is for people who run the binary or image directly.
 | --- | --- | --- |
 | `API_TOKENS` | yes | One token, or up to 64 separated by commas. Each 32 to 512 characters from `A-Z a-z 0-9 . _ ~ + / = -` (for example `openssl rand -hex 32`). |
 | `API_DATABASE_URL` | yes | PostgreSQL URL for `metrics_reader`, e.g. `postgres://metrics_reader:<pw>@postgres:5432/metrics?sslmode=disable&connect_timeout=5`. |
-| `ADDR` | no | Listen address. Default `:8081`. |
+| `ADDR` | no | Listen address. Default `:8443`. |
+| `TLS_MODE` | no | `self-signed`, `provided`, or `off`. Default `off` for direct runs (the Compose files default to `self-signed`). |
+| `TLS_HOSTNAMES` | for `self-signed` | Comma-separated host names and IP addresses for the certificate. No wildcards. |
+| `TLS_DIR` | no | `self-signed` only: writable directory for the generated CA and certificate. Default `/var/lib/avsm-api/tls`. |
 | `API_ALLOWED_NET` | no | Comma-separated CIDR allow-list (at most 256 entries), e.g. `10.20.0.0/16,192.0.2.10/32`. Empty allows any address that can reach the port. |
 | `API_CORS_ORIGINS` | no | Comma-separated exact origins (at most 32) allowed to call the API from a browser, e.g. `https://viz.example.edu`. Required for the web build of the Metrics Visualizer. Empty disables CORS. Wildcards and `null` are rejected. |
-| `TLS_CERT_FILE`, `TLS_KEY_FILE` | no | Direct runs only (not passed by the Compose files). PEM certificate and key readable by UID 65532. When both are set the API serves HTTPS only (TLS 1.2+) and sends `Strict-Transport-Security`. |
+| `TLS_CERT_FILE`, `TLS_KEY_FILE` | no | `provided` only: PEM certificate chain and private key readable by the API. Default `/tls/tls.crt` and `/tls/tls.key`. Refused in the other modes. |
 | `GOMEMLIMIT` | no | Go heap limit. When unset, the API sets it to 80% of the container's memory limit. |
 | `HEALTHCHECK_URL` | no | Override the URL used by `avsm-api healthcheck`. |
 
@@ -445,14 +536,17 @@ end up in your shell history:
 
 ```bash
 export AVSM_API_TOKEN='<token>'
-export AVSM_API_URL='http://127.0.0.1:8081'
+export AVSM_API_URL='https://avsm.example.edu:8443'
 ```
 
 ```powershell
 $env:AVSM_API_TOKEN = Read-Host -Prompt 'API token' -MaskInput   # PowerShell 7
-$env:AVSM_API_URL   = 'https://avsm.example.edu'
+$env:AVSM_API_URL   = 'https://avsm.example.edu:8443'
 $headers = @{ Authorization = "Bearer $env:AVSM_API_TOKEN" }
 ```
+
+With a self-signed certificate, install its CA first (see
+[Certificates](#certificates)), or pass `--cacert avsm-ca.crt` to curl.
 
 On Windows PowerShell 5.1 use `Read-Host -AsSecureString` or paste the token,
 and run `[Net.ServicePointManager]::SecurityProtocol = 'Tls12'` once per
@@ -490,7 +584,8 @@ session before calling an HTTPS address.
 | --- | --- | --- |
 | `GET /health` | none | Database reachability (`{"ok":true}` or 503 `{"ok":false}`) |
 | `GET /openapi.yaml` | none | This API's OpenAPI 3.1 description |
-| `GET /api/v1/info` | token | Server time, data coverage, heartbeat purge status |
+| `GET /ca.crt` | none | The generated certificate authority to install on devices (`TLS_MODE=self-signed` only) |
+| `GET /api/v1/info` | token | Server time, data coverage, heartbeat purge status, TLS mode and certificate expiry |
 | `GET /api/v1/clients` | token | Rooms seen in a range with counts and last-seen times |
 | `GET /api/v1/events` | token | Raw events, paginated |
 | `GET /api/v1/summary` | token | Counts grouped by room, metric, and action |
@@ -524,7 +619,8 @@ Invoke-RestMethod "$env:AVSM_API_URL/api/v1/info" -Headers $headers
   "server_time": "2026-11-11T00:22:09.709041Z",
   "activity_range": {"first_event": "2026-02-03T14:00:01.000000Z", "last_event": "2026-11-11T00:20:55.103221Z"},
   "heartbeat_purge": {"enabled_status": "succeeded", "retention_days": 30,
-                      "cutoff": "2026-10-11T03:00:00.000000Z", "finished_at": "2026-11-10T03:00:12.512000Z"}
+                      "cutoff": "2026-10-11T03:00:00.000000Z", "finished_at": "2026-11-10T03:00:12.512000Z"},
+  "tls": {"mode": "self-signed", "expires_at": "2027-12-13T00:22:09.000000Z"}
 }
 ```
 
@@ -532,6 +628,8 @@ Invoke-RestMethod "$env:AVSM_API_URL/api/v1/info" -Headers $headers
 ingest service's latest heartbeat cleanup (`running`, `succeeded`, or
 `failed`); every field is `null` if none has run. Use `retention_days` and
 `cutoff` to know how far back heartbeat-based online statistics are complete.
+`tls` gives `TLS_MODE` (`self-signed`, `provided`, or `off`) and when the
+certificate the server presents expires (`null` when `off`).
 
 ### `GET /api/v1/clients`
 

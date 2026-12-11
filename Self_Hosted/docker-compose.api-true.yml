@@ -65,13 +65,21 @@ services:
       api-db-provision:
         condition: service_completed_successfully
     environment:
-      ADDR: ":8081"
+      ADDR: ":8443"
+      # self-signed (default): certificates generated in the api_tls volume.
+      # provided: tls/tls.crt (full chain) and tls/tls.key in the install
+      # directory, readable by UID 65532. off: plain HTTP behind a TLS proxy.
+      TLS_MODE: "${TLS_MODE:-self-signed}"
+      TLS_HOSTNAMES: "${TLS_HOSTNAMES:-}"
       API_TOKENS: "${API_TOKENS:?Set API_TOKENS in .env when ENABLE_API=true}"
       API_DATABASE_URL: "postgres://metrics_reader:${API_DB_PASSWORD:?Set API_DB_PASSWORD in .env when ENABLE_API=true}@postgres:5432/metrics?sslmode=disable&connect_timeout=5"
       API_ALLOWED_NET: "${API_ALLOWED_NET:-}"
       API_CORS_ORIGINS: "${API_CORS_ORIGINS:-}"
     ports:
-      - "${API_HOST:-127.0.0.1}:${API_PORT:-8081}:8081"
+      - "${API_HOST:-127.0.0.1}:${API_PORT:-8443}:8443"
+    volumes:
+      - api_tls:/var/lib/avsm-api/tls
+      - ./tls:/tls:ro
     networks:
       - api_net
       - db_net
@@ -87,6 +95,11 @@ services:
       retries: 3
       start_period: 15s
     restart: unless-stopped
+
+volumes:
+  # Generated certificate authority and server certificate (TLS_MODE=self-signed).
+  # Keep it: replacing the CA means installing the new ca.crt on every device.
+  api_tls:
 
 networks:
   # Published API traffic only; separate from the ingest network (app_net).
