@@ -1,0 +1,8 @@
+# Flutter regenerates its plugin registrants with LF line endings on every
+# `flutter pub get`. Check them out as LF too, so core.autocrlf on Windows
+# does not show them as modified.
+**/linux/flutter/generated_plugin_registrant.* text eol=lf
+**/linux/flutter/generated_plugins.cmake text eol=lf
+**/windows/flutter/generated_plugin_registrant.* text eol=lf
+**/windows/flutter/generated_plugins.cmake text eol=lf
+**/macos/Flutter/GeneratedPluginRegistrant.swift text eol=lf
