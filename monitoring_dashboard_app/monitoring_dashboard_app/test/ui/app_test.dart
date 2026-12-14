@@ -116,6 +116,18 @@ void main() {
     expect(find.text('Signed in as alice.'), findsOneWidget);
   });
 
+  testWidgets('settings load and refresh the server information', (tester) async {
+    await pumpDashboard(tester);
+    await goTo(tester, 'Settings');
+    final refresh = find.text('Refresh server information');
+    await reveal(tester, refresh);
+    await settle(tester);
+    expect(find.text('TLS: self-signed'), findsOneWidget);
+    await tester.tap(refresh);
+    await settle(tester);
+    expect(tester.takeException(), isNull);
+  });
+
   group('desktop sign-in', () {
     testWidgets('checks the address and trusts a server CA after confirmation', (tester) async {
       final d = await pumpDashboard(

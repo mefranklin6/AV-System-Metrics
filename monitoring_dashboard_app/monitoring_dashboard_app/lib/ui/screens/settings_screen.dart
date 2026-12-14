@@ -166,7 +166,11 @@ class _ServerSectionState extends State<_ServerSection> {
 
   void _load() {
     final client = context.read<SessionState>().client;
-    setState(() => _info = client?.info());
+    // A block body: an arrow would return the Future, which setState rejects.
+    final info = client?.info();
+    setState(() {
+      _info = info;
+    });
   }
 
   @override

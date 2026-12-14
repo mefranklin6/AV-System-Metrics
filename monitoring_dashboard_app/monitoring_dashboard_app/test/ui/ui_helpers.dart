@@ -31,6 +31,15 @@ Future<void> setSize(WidgetTester tester, Size size) async {
   addTearDown(tester.view.reset);
 }
 
+/// `GET /api/v1/info` from the fake server.
+final serverInfo = {
+  'server_time': iso(now),
+  'activity_range': {'first_event': iso(now), 'last_event': iso(now)},
+  'heartbeat_purge': {'enabled_status': 'succeeded', 'retention_days': 30, 'finished_at': iso(now)},
+  'tls': {'mode': 'self-signed', 'expires_at': null},
+  'monitor': {'state': 'ready', 'since': iso(now), 'rooms': 2},
+};
+
 /// Pumps the app signed in to a fake server.
 Future<Dashboard> pumpDashboard(
   WidgetTester tester, {
@@ -54,7 +63,13 @@ Future<Dashboard> pumpDashboard(
       token: token,
       handleCookies: false,
       httpClient: MockClient(
-        (r) async => (hasSession = hasSession || r.url.path == '/auth/login')
+        (r) async => r.url.path == '/api/v1/info' && hasSession
+            ? http.Response(
+                jsonEncode(serverInfo),
+                200,
+                headers: {'content-type': 'application/json'},
+              )
+            : (hasSession = hasSession || r.url.path == '/auth/login')
             ? http.Response(
                 jsonEncode({
                   'username': 'alice',
