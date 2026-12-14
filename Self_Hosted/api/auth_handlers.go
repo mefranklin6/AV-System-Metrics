@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
@@ -191,7 +192,10 @@ func (s *server) handleLogin(w http.ResponseWriter, r *http.Request, peer netip.
 		if validName {
 			s.auth.users.recordFailure(username, now)
 		}
-		s.denyLog.printf("avsm-api: failed sign-in from %s", peer)
+		// The response never says which part was wrong; the log does, for
+		// the administrator. Each address is locked out after a few
+		// failures, so these lines cannot flood the log.
+		s.authLog("avsm-api: failed sign-in %s from %s", loginFailureReason(validName, username, found, user.Disabled, usable), peer)
 		writeError(w, http.StatusUnauthorized, codeInvalidCredentials, "The username or password is incorrect.")
 		return
 	}
@@ -216,8 +220,47 @@ func (s *server) handleLogin(w http.ResponseWriter, r *http.Request, peer netip.
 		return
 	}
 	s.authLog("avsm-api: %s signed in from %s", user.Username, peer)
+	if insecurePageOrigin(r.Header.Get("Origin")) {
+		s.authLog("avsm-api: %s signed in from a page loaded over plain HTTP (%s); browsers keep the session cookie only on HTTPS pages, so the dashboard will return to sign-in. Open it with an https:// address",
+			user.Username, r.Header.Get("Origin"))
+	}
 	setSessionCookie(w, id, s.cfg.sessionMaxAge)
 	writeJSON(w, http.StatusOK, s.sessionInfo(principal{name: user.Username, expiresAt: expires}))
+}
+
+// loginFailureReason describes a failed sign-in for the server log. A name
+// that is not a valid username is not echoed: it may be a mistyped password.
+func loginFailureReason(validName bool, username string, found, disabled, usable bool) string {
+	switch {
+	case !validName:
+		return "with an invalid username"
+	case !found:
+		return fmt.Sprintf("for unknown username %q", username)
+	case disabled:
+		return fmt.Sprintf("for disabled user %q", username)
+	case !usable:
+		return fmt.Sprintf("for %q (empty or too long password)", username)
+	default:
+		return fmt.Sprintf("for %q (wrong password)", username)
+	}
+}
+
+// insecurePageOrigin reports whether a browser request came from a page
+// loaded over plain HTTP from a host other than localhost. Browsers discard
+// the session cookie there, because it requires Secure.
+func insecurePageOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || !strings.EqualFold(u.Scheme, "http") {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return false
+	}
+	if addr, err := netip.ParseAddr(host); err == nil && addr.IsLoopback() {
+		return false
+	}
+	return true
 }
 
 // handleLogout ends the current session, if any, and clears the cookie.

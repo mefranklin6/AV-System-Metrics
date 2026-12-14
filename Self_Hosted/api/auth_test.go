@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -179,6 +180,57 @@ func TestLoginFailuresAreIndistinguishable(t *testing.T) {
 	}
 	if h.store.sessionCount() != 0 {
 		t.Fatal("a failed sign-in created a session")
+	}
+}
+
+func TestLoginOutcomesAreLogged(t *testing.T) {
+	h := newAuthHarness(t, testConfig())
+	h.store.addUser("disabled.user", testPassword)
+	h.store.users["disabled.user"].Disabled = true
+	var lines []string
+	h.s.auth.logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+	for i, c := range []struct{ body, want string }{
+		{loginBody(testUser, "not the password at all"), `failed sign-in for "alice" (wrong password) from 192.0.2.10`},
+		{loginBody("mallory", testPassword), `failed sign-in for unknown username "mallory" from 192.0.2.11`},
+		{loginBody("disabled.user", testPassword), `failed sign-in for disabled user "disabled.user" from 192.0.2.12`},
+		{loginBody(testUser, ""), `failed sign-in for "alice" (empty or too long password) from 192.0.2.13`},
+		{loginBody("my secret pw!", testPassword), `failed sign-in with an invalid username from 192.0.2.14`},
+		{loginBody(testUser, testPassword), `alice signed in from 192.0.2.15`},
+	} {
+		lines = nil
+		do(t, h.s, http.MethodPost, "/auth/login", withJSON(c.body), withRemote("192.0.2."+itoa(10+i)+":1"))
+		if len(lines) != 1 || !strings.HasSuffix(lines[0], c.want) {
+			t.Fatalf("log = %q, want one line ending %q", lines, c.want)
+		}
+		if strings.Contains(lines[0], "secret") {
+			t.Fatalf("an invalid username was logged: %q", lines[0])
+		}
+	}
+
+	lines = nil
+	do(t, h.s, http.MethodPost, "/auth/login", withJSON(loginBody(testUser, testPassword)),
+		withHeader("Origin", "http://avsm.example.edu:8443"), func(r *http.Request) { r.Host = "avsm.example.edu:8443" })
+	if len(lines) != 2 || !strings.Contains(lines[1], "plain HTTP (http://avsm.example.edu:8443)") {
+		t.Fatalf("no plain-HTTP warning: %q", lines)
+	}
+}
+
+func TestInsecurePageOrigin(t *testing.T) {
+	for origin, want := range map[string]bool{
+		"http://avsm.example.edu:8443":  true,
+		"http://10.0.0.5":               true,
+		"HTTP://avsm.example.edu":       true,
+		"https://avsm.example.edu:8443": false,
+		"http://localhost:18081":        false,
+		"http://app.localhost":          false,
+		"http://127.0.0.1:8081":         false,
+		"http://[::1]:8081":             false,
+		"":                              false,
+		"null":                          false,
+	} {
+		if got := insecurePageOrigin(origin); got != want {
+			t.Errorf("insecurePageOrigin(%q) = %v, want %v", origin, got, want)
+		}
 	}
 }
 

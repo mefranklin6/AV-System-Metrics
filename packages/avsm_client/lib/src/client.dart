@@ -99,6 +99,11 @@ class AvsmClient implements LiveStatusSource {
 
   /// Signs in. On success the server sets the session cookie (kept by the
   /// browser, or by this client elsewhere).
+  ///
+  /// In a browser the cookie is out of the app's reach, so the session is
+  /// checked once: a browser that drops the cookie (a plain-HTTP page, or a
+  /// proxy that rewrites it) fails here with [ApiErrorKind.cookieRejected]
+  /// instead of on the next request.
   Future<Session> login(String username, String password) async {
     final j = await _json(
       'POST',
@@ -106,7 +111,14 @@ class AvsmClient implements LiveStatusSource {
       body: {'username': username, 'password': password},
       authenticated: false,
     );
-    return Session.fromJson(j);
+    final signedIn = Session.fromJson(j);
+    if (!_handleCookies && await session() == null) {
+      throw ApiException(
+        ApiErrorKind.cookieRejected,
+        ApiException.describe(ApiErrorKind.cookieRejected, null),
+      );
+    }
+    return signedIn;
   }
 
   /// The signed-in user, or null when there is no valid session.

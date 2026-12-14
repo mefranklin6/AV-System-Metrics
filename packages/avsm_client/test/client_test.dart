@@ -81,6 +81,40 @@ void main() {
     expect(client.sessionCookie, isNull);
   });
 
+  group('in a browser, sign-in checks that the cookie was kept', () {
+    AvsmClient browserClient({required bool kept, required List<String> paths}) => AvsmClient(
+      baseUrl: base,
+      handleCookies: false,
+      httpClient: MockClient((r) async {
+        paths.add(r.url.path);
+        final session = {'username': 'alice', 'expires_at': t2, 'idle_timeout_seconds': 3600};
+        if (r.url.path == '/auth/login' || kept) return json(session);
+        return json({'code': 'unauthorized', 'detail': 'You are not signed in.'}, status: 401);
+      }),
+    );
+
+    test('kept', () async {
+      final paths = <String>[];
+      final session = await browserClient(kept: true, paths: paths).login('alice', 'pw');
+      expect(session.username, 'alice');
+      expect(paths, ['/auth/login', '/auth/session']);
+    });
+
+    test('dropped', () async {
+      final paths = <String>[];
+      await expectLater(
+        browserClient(kept: false, paths: paths).login('alice', 'pw'),
+        throwsA(
+          isA<ApiException>()
+              .having((e) => e.kind, 'kind', ApiErrorKind.cookieRejected)
+              .having((e) => e.needsSignIn, 'needsSignIn', isFalse)
+              .having((e) => e.message, 'message', contains('https://')),
+        ),
+      );
+      expect(paths, ['/auth/login', '/auth/session']);
+    });
+  });
+
   test('waits out short rate limits and reports long ones', () async {
     final waits = <Duration>[];
     var calls = 0;

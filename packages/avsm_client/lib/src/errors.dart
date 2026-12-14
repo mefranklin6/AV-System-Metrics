@@ -20,6 +20,10 @@ enum ApiErrorKind {
   invalidResponse,
   redirect,
   cancelled,
+
+  /// Sign-in succeeded, but the browser did not keep the session cookie,
+  /// usually because the page was not loaded over HTTPS.
+  cookieRejected,
   unknown,
 }
 
@@ -170,6 +174,10 @@ class ApiException implements Exception {
         return 'The server answered with a redirect. Enter its final address.';
       case ApiErrorKind.cancelled:
         return 'The request was cancelled.';
+      case ApiErrorKind.cookieRejected:
+        return 'The password was accepted, but this browser did not keep the '
+            'sign-in. Browsers keep it only when the page address starts with '
+            'https://. Open the page with https:// and sign in again.';
       case ApiErrorKind.unknown:
         return 'The server returned an unexpected response.';
     }

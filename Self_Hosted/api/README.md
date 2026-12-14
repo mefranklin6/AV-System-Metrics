@@ -245,7 +245,15 @@ these endpoints for you:
 - `POST` requests must send `Content-Type: application/json`, and browsers
   must send them from a page served by this server.
 - A wrong username, a wrong password, and a disabled account all get the same
-  `401 invalid_credentials` answer.
+  `401 invalid_credentials` answer. The API log (`docker compose logs
+  avsm-api`) records each sign-in and each failed attempt with the username,
+  the reason and the client address. A name that is not a valid username is
+  not logged, because it may be a mistyped password.
+- If the dashboard returns to sign-in right after a correct password, the
+  browser did not keep the session cookie. The sign-in page then says so, and
+  the log warns when the page was loaded over plain HTTP. Open the page with
+  an `https://` address, and check that a reverse proxy passes the
+  `Set-Cookie` and `Cookie` headers unchanged.
 
 ## Certificates
 

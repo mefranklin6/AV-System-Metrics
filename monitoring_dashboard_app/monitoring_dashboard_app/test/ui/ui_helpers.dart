@@ -44,6 +44,8 @@ Future<Dashboard> pumpDashboard(
   await setSize(tester, size);
   SharedPreferences.setMockInitialValues({'text_scale': textScale, ...preferences});
   final settings = await SettingsState.load();
+  // Like a browser, the fake server keeps the session from a sign-in.
+  var hasSession = signedIn;
   final session = SessionState(
     settings: settings,
     servedFrom: web ? server : null,
@@ -52,7 +54,7 @@ Future<Dashboard> pumpDashboard(
       token: token,
       handleCookies: false,
       httpClient: MockClient(
-        (r) async => signedIn || r.url.path == '/auth/login'
+        (r) async => (hasSession = hasSession || r.url.path == '/auth/login')
             ? http.Response(
                 jsonEncode({
                   'username': 'alice',
