@@ -79,6 +79,7 @@ void main() {
     if (Platform.environment['AVSM_UPDATE_GOLDEN'] == '1') {
       file.writeAsStringSync(summary);
     }
-    expect(summary, file.readAsStringSync());
+    // A Windows checkout with core.autocrlf gives the file CRLF line endings.
+    expect(summary, file.readAsStringSync().replaceAll('\r\n', '\n'));
   });
 }
