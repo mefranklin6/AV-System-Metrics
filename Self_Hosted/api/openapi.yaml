@@ -24,6 +24,11 @@ info:
     * The history endpoints never filter by client name; synthetic clients such
       as `AVSM-System` (server lifecycle traces) are returned like any other
       client. The live status endpoints leave `AVSM-System` out.
+    * Rooms that report with ingest contract v2 (`Ingest_Contract_v2.md`) are
+      read from `/api/v1/records` and `/api/v1/runs`. `/api/v1/events`,
+      `/api/v1/summary` and `/api/v1/heartbeats` hold contract 1 data, which
+      stays as history. `/api/v1/clients` and the live status endpoints cover
+      both.
     * The source IP address of devices is never exposed.
 
     ## Rate limits (429)
@@ -357,10 +362,13 @@ paths:
       summary: Clients (rooms) seen in a time range
       description: |
         One entry per `clientname` with at least one event (including heartbeats)
-        in `[from, to)`, sorted by `clientname` in binary (code point) order.
-        `event_count`, `first_event`, and `last_event` consider non-heartbeat
-        events only; clients that only sent heartbeats have `event_count` 0 and
-        `null` event timestamps.
+        or contract v2 record in `[from, to)`, sorted by `clientname` in binary
+        (code point) order. `event_count`, `first_event`, and `last_event`
+        consider non-heartbeat events only; clients that only sent heartbeats
+        have `event_count` 0 and `null` event timestamps. `record_count`,
+        `first_record`, and `last_record` count state, event and measure
+        records (not manifests); they are 0 and `null` for rooms that report
+        with contract 1 only.
       parameters:
         - $ref: "#/components/parameters/From"
         - $ref: "#/components/parameters/To"
@@ -380,6 +388,18 @@ paths:
                     first_event: "2026-10-12T14:01:22.120000Z"
                     last_event: "2026-11-10T22:15:09.004000Z"
                     last_heartbeat: "2026-11-10T23:59:40.000000Z"
+                    record_count: 0
+                    first_record: null
+                    last_record: null
+                  - clientname: GCP_101
+                    event_count: 0
+                    heartbeat_count: 0
+                    first_event: null
+                    last_event: null
+                    last_heartbeat: null
+                    record_count: 3120
+                    first_record: "2026-10-20T13:58:02.410000Z"
+                    last_record: "2026-11-10T21:40:55.120000Z"
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
@@ -465,6 +485,153 @@ paths:
         "429": { $ref: "#/components/responses/TooManyRequests" }
         "500": { $ref: "#/components/responses/Internal" }
         "503": { $ref: "#/components/responses/Unavailable" }
+  /api/v1/records:
+    get:
+      tags: [Analytics]
+      operationId: listRecords
+      summary: Contract v2 records, paginated
+      description: |
+        Records from rooms that report with ingest contract v2
+        (`Ingest_Contract_v2.md`), in `[from, to)` by the record's `at`, ordered
+        by (`at`, `id`) ascending. Paging works as for `/api/v1/events`: repeat
+        the request with the same filters and `cursor` set to the previous
+        `next_cursor` until it is `null`, and re-fetch recent ranges (at least
+        the last 48 hours) before treating them as final, because rooms upload
+        buffered records later with their original `at`.
+
+        `label` and `value_label` come from the manifest of the record's run as
+        the server holds it now. Use `/api/v1/runs` for every subject a run
+        declared.
+      parameters:
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+        - $ref: "#/components/parameters/Client"
+        - name: type
+          in: query
+          description: Record type filter. Repeat for several values.
+          required: false
+          style: form
+          explode: true
+          schema:
+            type: array
+            maxItems: 4
+            items: { type: string, enum: [manifest, state, event, measure] }
+        - name: subject
+          in: query
+          description: Exact subject ID filter, such as `projector-1` or `room`. Repeat for several values (at most 50).
+          required: false
+          style: form
+          explode: true
+          schema:
+            type: array
+            maxItems: 50
+            items: { type: string, minLength: 1, maxLength: 128 }
+        - name: key
+          in: query
+          description: Exact key filter (the state attribute, event name or measure name), such as `power`, `comms`, `source` or `pressed`. Repeat for several values (at most 50).
+          required: false
+          style: form
+          explode: true
+          schema:
+            type: array
+            maxItems: 50
+            items: { type: string, minLength: 1, maxLength: 128 }
+        - name: limit
+          in: query
+          description: Maximum records per page.
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 5000, default: 1000 }
+        - name: cursor
+          in: query
+          description: Opaque pagination cursor from a previous `next_cursor`. Must be passed unchanged.
+          required: false
+          schema: { type: string, pattern: "^[A-Za-z0-9_-]{34}$" }
+      responses:
+        "200":
+          description: A page of records
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RecordsResponse" }
+              example:
+                from: "2026-11-10T00:00:00.000000Z"
+                to: "2026-11-11T00:00:00.000000Z"
+                records:
+                  - id: 51234
+                    clientname: GCP_101
+                    run: 6f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f
+                    seq: 418
+                    at: "2026-11-10T14:02:11.250000Z"
+                    received_at: "2026-11-10T14:02:11.300000Z"
+                    type: state
+                    subject: main-display
+                    label: Main Display
+                    key: source
+                    value: pc
+                    value_label: Lectern PC
+                    cause: user
+                    clock_skew_ms: 40
+                    record: { seq: 418, at: "2026-11-10T14:02:11.250Z", type: state, subject: main-display, attr: source, value: pc, cause: user }
+                next_cursor: null
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "405": { $ref: "#/components/responses/MethodNotAllowed" }
+        "414": { $ref: "#/components/responses/URITooLong" }
+        "431": { $ref: "#/components/responses/RequestHeaderFieldsTooLarge" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /api/v1/runs:
+    get:
+      tags: [Analytics]
+      operationId: listRuns
+      summary: Contract v2 program runs with their manifests
+      description: |
+        Each run of a control program that reports with ingest contract v2 and
+        was active in `[from, to)` (first seen before `to`, last seen at or
+        after `from`), sorted by `clientname` in binary (code point) order, then
+        by `first_seen_at`. `subjects` is the run's current manifest, ordered by
+        ID. At most 5,000 runs are returned; `truncated` is `true` when there
+        were more. Narrow the range or filter by client.
+      parameters:
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+        - $ref: "#/components/parameters/Client"
+      responses:
+        "200":
+          description: Runs in the range
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RunsResponse" }
+              example:
+                from: "2026-11-10T00:00:00.000000Z"
+                to: "2026-11-11T00:00:00.000000Z"
+                truncated: false
+                runs:
+                  - clientname: GCP_101
+                    run: 6f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f
+                    first_seen_at: "2026-11-10T07:59:58.910000Z"
+                    last_seen_at: "2026-11-10T23:59:40.002000Z"
+                    started_at: "2026-11-10T07:59:58.100000Z"
+                    agent: avsm-gcp/0.4.0
+                    max_seq: 1840
+                    program: { name: Lecture Hall }
+                    room: null
+                    subjects:
+                      - { id: main-display, kind: output, label: Main Display, main: true }
+                      - { id: pc, kind: source, label: Lectern PC }
+                      - { id: projector, kind: device, label: Projector }
+                    status_at: "2026-11-10T23:59:40.002000Z"
+                    clock_skew_ms: 40
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "405": { $ref: "#/components/responses/MethodNotAllowed" }
+        "414": { $ref: "#/components/responses/URITooLong" }
+        "431": { $ref: "#/components/responses/RequestHeaderFieldsTooLarge" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
   /api/v1/summary:
     get:
       tags: [Analytics]
@@ -518,6 +685,11 @@ paths:
         Heartbeat counts bucketed by UTC hour or day (`date_trunc` on the UTC
         event time). Only non-empty buckets are returned; a missing bucket means
         no heartbeat was received (the processor was offline or unreachable).
+        For a room on ingest contract v2, `count` is the number of batches the
+        server accepted from it in that UTC hour or day of receipt, since any
+        batch is contact from the room; a room that used both contracts gets
+        the sum. Use `count` as a sign of presence, not as a number of
+        messages.
         Series are sorted by `clientname` (binary order) and buckets ascend.
         With `bucket=hour` the range may span at most 92 days. At most 200,000
         buckets are returned in total (for example about 500 clients for 16 days
@@ -586,6 +758,7 @@ paths:
                 stream_position: 3f9a1c07b2d4-18342
                 clients:
                   - clientname: SCI-101
+                    contract: 1
                     presence:
                       state: online
                       last_seen_at: "2026-11-11T00:21:40.002000Z"
@@ -594,6 +767,7 @@ paths:
                       interval_source: declared
                       offline_after_seconds: 180
                     system_power: { state: Started, since: "2026-11-10T14:00:03.000000Z", source: event }
+                    main_source: { state: Lectern PC, since: "2026-11-10T14:00:09.000000Z", source: event }
                     devices: { total: 3, connected: 2, disconnected: 1 }
                     attention_count: 1
                     client_version: extron-python/2.2.0
@@ -633,6 +807,7 @@ paths:
                 stream_position: 3f9a1c07b2d4-18342
                 client:
                   clientname: SCI-101
+                  contract: 1
                   presence:
                     state: online
                     last_seen_at: "2026-11-11T00:21:40.002000Z"
@@ -641,6 +816,7 @@ paths:
                     interval_source: declared
                     offline_after_seconds: 180
                   system_power: { state: Started, since: "2026-11-10T14:00:03.000000Z", source: event }
+                  main_source: { state: Lectern PC, since: "2026-11-10T14:00:09.000000Z", source: event }
                   devices: { total: 1, connected: 0, disconnected: 1 }
                   attention_count: 1
                   client_version: extron-python/2.2.0
@@ -669,6 +845,7 @@ paths:
                     action: Disconnected
                     event_id: 0f8c3c6e-5d0a-4b8e-9b1e-2f3c4d5e6f70
                     received_at: "2026-11-11T00:12:32.004000Z"
+                recent_records: []
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
@@ -752,7 +929,8 @@ paths:
 
         | `event` | `data` | Sent when |
         | --- | --- | --- |
-        | `event` | `Event` | The server accepts a non-heartbeat event. |
+        | `event` | `Event` | The server accepts a non-heartbeat event (contract 1). |
+        | `record` | `Record` | The server accepts a state, event or measure record (contract 2). |
         | `device` | `StreamDeviceChange` | A device's connection or power state changes, or a device leaves the room's heartbeat status. |
         | `client` | `ClientStatus` | A room's presence, device counts, system power, attention count, or heartbeat status details change. |
         | `attention` | `StreamAttentionChange` | An attention item opens, changes, or closes. |
@@ -760,7 +938,7 @@ paths:
         | `reset` | `StreamReset` | The stream cannot continue from where the client left off. Load the snapshot endpoints again and keep reading. |
 
         Messages for one change arrive together and in order. With `client`
-        filters, the `event`, `device`, `client`, and `attention` messages of
+        filters, the `event`, `record`, `device`, `client`, and `attention` messages of
         other rooms are left out; `monitor` and `reset` are always sent.
 
         **Resuming.** Load a snapshot (`/api/v1/status/clients`,
@@ -1123,7 +1301,7 @@ components:
       required: [state, since, source]
       description: A reported state; null when nothing has been reported.
       properties:
-        state: { type: string, description: "`Connected` or `Disconnected` for a connection; `Started` or `Stopped` for power." }
+        state: { type: string, description: "`Connected` or `Disconnected` for a connection; `Started` or `Stopped` for power; the source name for `main_source`." }
         since:
           $ref: "#/components/schemas/Timestamp"
           description: The event time (processor clock) of the report that set this state.
@@ -1134,9 +1312,16 @@ components:
     ClientStatus:
       type: object
       additionalProperties: false
-      required: [clientname, presence, system_power, devices, attention_count, client_version, program_start, status_at]
+      required: [clientname, contract, presence, system_power, main_source, devices, attention_count, client_version, program_start, status_at]
       properties:
         clientname: { type: string, maxLength: 128 }
+        contract:
+          type: integer
+          enum: [1, 2]
+          description: >-
+            The ingest contract the room reported with last: `1` (events and heartbeats) or `2` (runs and
+            records, `Ingest_Contract_v2.md`). A room that changes contract starts again from the new
+            contract's reports.
         presence:
           type: object
           additionalProperties: false
@@ -1154,6 +1339,13 @@ components:
               description: "`declared` by the room's heartbeat status, `observed` from its recent heartbeats, or `assumed` (5 minutes)."
             offline_after_seconds: { type: integer, minimum: 1 }
         system_power: { $ref: "#/components/schemas/StateValue" }
+        main_source:
+          $ref: "#/components/schemas/StateValue"
+          description: >-
+            The source on the room's main display. For contract 1, from `Started` on `Source - <name>` (or
+            `Source:`, `Source Select:`, `Input -`, `Input:`); for contract 2, the label of the source on the
+            room's main output. Null when no source is known, when it was stopped, or when system power changed
+            after it was selected.
         devices:
           type: object
           additionalProperties: false
@@ -1167,7 +1359,7 @@ components:
         program_start: { $ref: "#/components/schemas/NullableTimestamp" }
         status_at:
           $ref: "#/components/schemas/NullableTimestamp"
-          description: When the server received the room's latest heartbeat status.
+          description: When the server received the room's latest heartbeat status (contract 1) or status (contract 2).
     DeviceStatus:
       type: object
       additionalProperties: false
@@ -1231,7 +1423,7 @@ components:
     StatusClientResponse:
       type: object
       additionalProperties: false
-      required: [server_time, monitor, stream_position, client, devices, attention, recent_events]
+      required: [server_time, monitor, stream_position, client, devices, attention, recent_events, recent_records]
       properties:
         server_time: { $ref: "#/components/schemas/Timestamp" }
         monitor: { $ref: "#/components/schemas/MonitorInfo" }
@@ -1248,7 +1440,13 @@ components:
         recent_events:
           type: array
           maxItems: 100
+          description: The room's newest events, for a contract 1 room. Empty for contract 2.
           items: { $ref: "#/components/schemas/Event" }
+        recent_records:
+          type: array
+          maxItems: 100
+          description: The room's newest state, event and measure records, newest first, for a contract 2 room. Empty for contract 1.
+          items: { $ref: "#/components/schemas/Record" }
     StatusAttentionResponse:
       type: object
       additionalProperties: false
@@ -1298,7 +1496,7 @@ components:
     Client:
       type: object
       additionalProperties: false
-      required: [clientname, event_count, heartbeat_count, first_event, last_event, last_heartbeat]
+      required: [clientname, event_count, heartbeat_count, first_event, last_event, last_heartbeat, record_count, first_record, last_record]
       properties:
         clientname: { type: string, maxLength: 128 }
         event_count: { type: integer, minimum: 0, description: Non-heartbeat events in the range. }
@@ -1306,6 +1504,9 @@ components:
         first_event: { $ref: "#/components/schemas/NullableTimestamp" }
         last_event: { $ref: "#/components/schemas/NullableTimestamp" }
         last_heartbeat: { $ref: "#/components/schemas/NullableTimestamp" }
+        record_count: { type: integer, minimum: 0, description: Contract v2 state, event and measure records in the range. }
+        first_record: { $ref: "#/components/schemas/NullableTimestamp" }
+        last_record: { $ref: "#/components/schemas/NullableTimestamp" }
     ClientsResponse:
       type: object
       additionalProperties: false
@@ -1328,6 +1529,92 @@ components:
         action: { type: string, maxLength: 128 }
         event_id: { type: string, format: uuid }
         received_at: { $ref: "#/components/schemas/Timestamp" }
+    Record:
+      type: object
+      additionalProperties: false
+      required: [id, clientname, run, seq, at, received_at, type, subject, label, key, value, value_label, cause]
+      description: >-
+        A contract v2 record. `at` is the room's clock when it happened; the server stores it as sent.
+        `label` is the subject's label and `value_label` the label of the source a `source` state names,
+        from the run's manifest; both are null when not declared.
+      properties:
+        id: { type: integer, format: int64 }
+        clientname: { type: string, maxLength: 64 }
+        run: { type: string, format: uuid }
+        seq: { type: integer, format: int64, minimum: 1 }
+        at: { $ref: "#/components/schemas/Timestamp" }
+        received_at: { $ref: "#/components/schemas/Timestamp" }
+        type: { type: string, enum: [manifest, state, event, measure] }
+        subject: { type: [string, "null"], maxLength: 64, description: Null for manifests. }
+        label: { type: [string, "null"] }
+        key: { type: [string, "null"], maxLength: 64, description: "The state attribute, event or measure name. Null for manifests." }
+        value: { description: "The state or measure value, or the event's value; null when none." }
+        value_label: { type: [string, "null"] }
+        cause: { type: [string, "null"], maxLength: 16 }
+    StoredRecord:
+      allOf:
+        - $ref: "#/components/schemas/Record"
+        - type: object
+          required: [clock_skew_ms, record]
+          properties:
+            clock_skew_ms:
+              type: [integer, "null"]
+              description: The server's receive time minus the batch's `sent_at`, in milliseconds.
+            record:
+              type: object
+              description: The record exactly as the room sent it.
+    RecordsResponse:
+      type: object
+      additionalProperties: false
+      required: [from, to, records, next_cursor]
+      properties:
+        from: { $ref: "#/components/schemas/Timestamp" }
+        to: { $ref: "#/components/schemas/Timestamp" }
+        records:
+          type: array
+          items: { $ref: "#/components/schemas/StoredRecord" }
+        next_cursor: { type: [string, "null"], description: Pass as `cursor` for the next page. Null on the last page. }
+    Run:
+      type: object
+      additionalProperties: false
+      required: [clientname, run, first_seen_at, last_seen_at, started_at, agent, max_seq, program, room, subjects, status_at, clock_skew_ms]
+      properties:
+        clientname: { type: string, maxLength: 64 }
+        run: { type: string, format: uuid }
+        first_seen_at: { $ref: "#/components/schemas/Timestamp" }
+        last_seen_at: { $ref: "#/components/schemas/Timestamp" }
+        started_at:
+          $ref: "#/components/schemas/NullableTimestamp"
+          description: "`at` of the run's first full manifest (the program start, room clock)."
+        agent: { type: [string, "null"], maxLength: 64 }
+        max_seq: { type: integer, format: int64, minimum: 0 }
+        program: { type: [object, "null"], description: The manifest's program details. }
+        room: { type: [object, "null"], description: The manifest's room details. }
+        subjects:
+          type: array
+          items:
+            type: object
+            required: [id, kind, label]
+            properties:
+              id: { type: string, maxLength: 64 }
+              kind: { type: string }
+              label: { type: string }
+              main: { type: boolean }
+        status_at:
+          $ref: "#/components/schemas/NullableTimestamp"
+          description: When the server received the run's latest status.
+        clock_skew_ms: { type: [integer, "null"] }
+    RunsResponse:
+      type: object
+      additionalProperties: false
+      required: [from, to, truncated, runs]
+      properties:
+        from: { $ref: "#/components/schemas/Timestamp" }
+        to: { $ref: "#/components/schemas/Timestamp" }
+        truncated: { type: boolean }
+        runs:
+          type: array
+          items: { $ref: "#/components/schemas/Run" }
     EventsResponse:
       type: object
       additionalProperties: false

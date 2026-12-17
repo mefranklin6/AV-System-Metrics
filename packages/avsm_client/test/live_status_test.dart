@@ -83,7 +83,7 @@ void main() {
     source.send('s1-15', 'monitor', monitorJson('reconnecting'));
     await settle();
     expect(live.clients['SCI-101']!.devices.disconnected, 1);
-    expect(live.feed.single.action, 'Disconnected');
+    expect((live.feed.single as LiveEvent).action, 'Disconnected');
     expect(live.monitor!.state, 'reconnecting');
     expect(notified, greaterThan(0));
 
@@ -138,6 +138,37 @@ void main() {
 
     live.closeRoom('SCI-101');
     expect(live.room('SCI-101'), isNull);
+    await live.dispose();
+  });
+
+  test('records from contract 2 rooms join the feed and the room detail', () async {
+    final source = FakeSource();
+    final live = sync(source);
+    await live.start();
+    await settle();
+    final opening = live.openRoom('GCP-101');
+    await settle();
+    source.rooms['GCP-101']!.complete(
+      roomResponse(
+        's1-10',
+        'GCP-101',
+        records: [recordJson('GCP-101', 'help', 'pressed', null, id: 4, type: 'event')],
+      ),
+    );
+    final detail = await opening;
+    source.send(
+      's1-11',
+      'record',
+      recordJson('GCP-101', 'projector', 'comms', 'offline', id: 5, label: 'Projector'),
+    );
+    source.send('s1-12', 'event', eventJson('SCI-101', 'Projector 1', 'Disconnected', id: 9));
+    await settle();
+    expect(live.feed.map((a) => a.clientName), ['SCI-101', 'GCP-101']);
+    final record = live.feed.last as LiveRecord;
+    expect(record.name, 'Projector');
+    expect(record.value, 'offline');
+    expect(detail.events.map((e) => e.id), [5, 4]);
+    expect(detail.events.first, isA<LiveRecord>());
     await live.dispose();
   });
 

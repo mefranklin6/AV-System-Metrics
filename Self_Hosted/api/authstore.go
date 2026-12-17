@@ -349,7 +349,13 @@ const authSelfCheckSQL = `SELECT
     r.rolsuper, r.rolcreaterole, r.rolcreatedb, r.rolbypassrls, r.rolreplication,
     EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member = r.oid),
     has_any_column_privilege(current_user, 'public.metric_events', 'SELECT, INSERT, UPDATE, REFERENCES')
-        OR has_table_privilege(current_user, 'public.metric_events', 'DELETE, TRUNCATE'),
+        OR has_table_privilege(current_user, 'public.metric_events', 'DELETE, TRUNCATE')
+        OR has_any_column_privilege(current_user, 'public.v2_records', 'SELECT, INSERT, UPDATE, REFERENCES')
+        OR has_table_privilege(current_user, 'public.v2_records', 'DELETE, TRUNCATE')
+        OR has_any_column_privilege(current_user, 'public.v2_runs', 'SELECT, INSERT, UPDATE, REFERENCES')
+        OR has_table_privilege(current_user, 'public.v2_runs', 'DELETE, TRUNCATE')
+        OR has_any_column_privilege(current_user, 'public.v2_contact', 'SELECT, INSERT, UPDATE, REFERENCES')
+        OR has_table_privilege(current_user, 'public.v2_contact', 'DELETE, TRUNCATE'),
     has_any_column_privilege(current_user, 'public.client_status', 'SELECT, INSERT, UPDATE, REFERENCES')
         OR has_table_privilege(current_user, 'public.client_status', 'DELETE, TRUNCATE'),
     has_schema_privilege(current_user, 'public', 'CREATE'),
@@ -395,7 +401,7 @@ func (r authSelfCheckResult) problems() []string {
 	add(r.BypassRLS, "role bypasses row-level security")
 	add(r.Replication, "role has the replication attribute")
 	add(r.MemberOfRoles, "role is a member of other roles (it could SET ROLE to gain privileges)")
-	add(r.CanUseEvents, "role has privileges on metric_events")
+	add(r.CanUseEvents, "role has privileges on metric_events, v2_records, v2_runs or v2_contact")
 	add(r.CanUseClientStatus, "role has privileges on client_status")
 	add(r.CanCreateInPublic, "role can CREATE objects in schema public")
 	add(r.CanCreateInDB, "role can create schemas or temporary tables in the database (CREATE or TEMPORARY)")

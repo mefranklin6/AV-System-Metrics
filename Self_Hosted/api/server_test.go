@@ -41,6 +41,44 @@ type fakeStore struct {
 	recent        []event
 	lastRecent    string
 	calls         int
+	records       []storedRecord
+	recordsMore   bool
+	lastRecords   recordQuery
+	runs          []runView
+	runsTruncated bool
+	lastRuns      runQuery
+	recentRecords []recordView
+}
+
+func (f *fakeStore) Records(_ context.Context, q recordQuery) ([]storedRecord, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	f.lastRecords = q
+	return f.records, f.recordsMore, f.err
+}
+
+func (f *fakeStore) Runs(_ context.Context, q runQuery) ([]runView, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	f.lastRuns = q
+	return f.runs, f.runsTruncated, f.err
+}
+
+func (f *fakeStore) RecentRecords(_ context.Context, client string, _ time.Time, limit int) ([]recordView, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	f.lastRecent = client
+	records := f.recentRecords
+	if len(records) > limit {
+		records = records[:limit]
+	}
+	if records == nil {
+		records = []recordView{}
+	}
+	return records, f.err
 }
 
 func (f *fakeStore) Ping(context.Context) error { return f.pingErr }
@@ -805,7 +843,8 @@ func TestClientsResponseShape(t *testing.T) {
 	if len(body.Clients) != 2 {
 		t.Fatalf("clients = %s", rec.Body.String())
 	}
-	keys := []string{"clientname", "event_count", "heartbeat_count", "first_event", "last_event", "last_heartbeat"}
+	keys := []string{"clientname", "event_count", "heartbeat_count", "first_event", "last_event", "last_heartbeat",
+		"record_count", "first_record", "last_record"}
 	for _, c := range body.Clients {
 		if len(c) != len(keys) {
 			t.Fatalf("client keys = %v", c)

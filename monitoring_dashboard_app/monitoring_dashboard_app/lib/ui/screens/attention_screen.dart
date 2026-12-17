@@ -7,161 +7,206 @@ import '../../state/settings_state.dart';
 import '../../status/format.dart';
 import '../../status/view.dart';
 import '../clock.dart';
+import '../navigation.dart';
 import '../widgets/common.dart';
+import '../widgets/monitoring_list.dart';
 
-/// Open attention items: what the data shows that someone may want to look
-/// at. Filterable by kind, building, and name.
 class AttentionScreen extends StatefulWidget {
-  const AttentionScreen({super.key, required this.onOpenRoom});
+  const AttentionScreen({super.key, required this.onOpenRoom, required this.headingFocus});
 
-  final ValueChanged<String> onOpenRoom;
+  final OpenRoom onOpenRoom;
+  final FocusNode headingFocus;
 
   @override
   State<AttentionScreen> createState() => _AttentionScreenState();
 }
 
 class _AttentionScreenState extends State<AttentionScreen> {
-  String? _kind;
-  String? _building;
-  String _query = '';
+  final _search = TextEditingController();
+  String _kind = '';
+  String _building = '';
+
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
+  }
+
+  void _clear() {
+    setState(() {
+      _search.clear();
+      _kind = '';
+      _building = '';
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
     final live = context.watch<LiveState>();
     if (!live.loaded) return LoadingOrError(error: live.error, onRetry: live.reload);
-    final t = TimeText(
+    final time = TimeText(
       context.watch<NowClock>().now,
       use24Hour: context.select<SettingsState, bool>((s) => s.use24Hour),
     );
-    final buildings = {for (final a in live.attention) buildingOf(a.clientName)}.toList()..sort();
-    if (_building != null && !buildings.contains(_building)) buildings.add(_building!);
-    final rows = attentionRows(live.attention, kind: _kind, building: _building, query: _query);
-    final filtered = _kind != null || _building != null || _query.isNotEmpty;
-
-    return ListView(
-      padding: const EdgeInsets.all(16),
-      children: [
-        Heading('Needs attention (${live.attention.length})'),
-        const SizedBox(height: 4),
-        Text(
-          filtered
-              ? 'Showing ${rows.length} of ${live.attention.length}.'
-              : _summary(live.attention),
-          style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant),
-        ),
-        const SizedBox(height: 12),
-        Wrap(
-          spacing: 12,
-          runSpacing: 12,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          children: [
-            SizedBox(
-              width: 280,
-              child: SearchField(
-                label: 'Search rooms and devices',
-                onChanged: (v) => setState(() => _query = v),
-              ),
-            ),
-            DropdownMenu<String?>(
-              label: const Text('Kind'),
-              initialSelection: _kind,
-              onSelected: (v) => setState(() => _kind = v),
-              dropdownMenuEntries: [
-                const DropdownMenuEntry(value: null, label: 'All kinds'),
-                for (final k in AttentionKind.order)
-                  DropdownMenuEntry(value: k, label: kindLabel(k)),
-              ],
-            ),
-            DropdownMenu<String?>(
-              label: const Text('Building'),
-              initialSelection: _building,
-              onSelected: (v) => setState(() => _building = v),
-              dropdownMenuEntries: [
-                const DropdownMenuEntry(value: null, label: 'All buildings'),
-                for (final b in buildings) DropdownMenuEntry(value: b, label: b),
-              ],
-            ),
-          ],
-        ),
-        const SizedBox(height: 16),
-        if (rows.isEmpty)
-          EmptyState(
-            icon: Icons.task_alt,
-            text: live.attention.isEmpty
-                ? 'Nothing needs attention.'
-                : 'No attention items match the filters.',
-          )
-        else
-          for (final item in rows) ...[
-            AttentionCard(
-              item: item,
-              time: t,
-              onOpenRoom: () => widget.onOpenRoom(item.clientName),
-            ),
-            const SizedBox(height: 12),
-          ],
-      ],
+    final buildings = {
+      for (final item in live.attention) buildingOf(item.clientName),
+      if (_building.isNotEmpty) _building,
+    }.toList()..sort();
+    final rows = attentionRows(
+      live.attention,
+      kind: _kind.isEmpty ? null : _kind,
+      building: _building.isEmpty ? null : _building,
+      query: _search.text,
     );
-  }
+    final filtered = _kind.isNotEmpty || _building.isNotEmpty || _search.text.trim().isNotEmpty;
+    final rooms = {for (final item in live.attention) item.clientName}.length;
 
-  static String _summary(List<AttentionItem> items) {
-    if (items.isEmpty) return 'Every room is reporting and no device is disconnected.';
-    final rooms = {for (final i in items) i.clientName}.length;
-    return '${plural(items.length, 'item')} in ${plural(rooms, 'room')}.';
+    return MonitoringList(
+      title: 'Needs attention (${live.attention.length})',
+      headingFocus: widget.headingFocus,
+      controls: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          MonitoringFilters(
+            children: [
+              SearchField(
+                label: 'Search rooms and devices',
+                controller: _search,
+                onChanged: (_) => setState(() {}),
+              ),
+              MonitoringFilter(
+                label: 'Issue type',
+                value: _kind,
+                options: {
+                  '': 'All types',
+                  for (final kind in AttentionKind.order) kind: kindLabel(kind),
+                },
+                onChanged: (value) => setState(() => _kind = value),
+              ),
+              MonitoringFilter(
+                label: 'Building',
+                value: _building,
+                options: {
+                  '': 'All buildings',
+                  for (final building in buildings) building: building,
+                },
+                onChanged: (value) => setState(() => _building = value),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 12,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(
+                filtered
+                    ? 'Showing ${rows.length} of ${live.attention.length} items.'
+                    : '${plural(live.attention.length, 'item')} in ${plural(rooms, 'room')}.',
+              ),
+              if (filtered) TextButton(onPressed: _clear, child: const Text('Clear filters')),
+            ],
+          ),
+        ],
+      ),
+      count: rows.length,
+      rowIndices: {for (final (index, item) in rows.indexed) ValueKey(item.id): index},
+      rowBuilder: (context, index) => AttentionRow(
+        key: ValueKey(rows[index].id),
+        item: rows[index],
+        time: time,
+        onOpenRoom: widget.onOpenRoom,
+      ),
+      empty: EmptyState(
+        icon: live.attention.isEmpty ? Icons.task_alt : Icons.search_off,
+        text: live.attention.isEmpty
+            ? 'No open attention items.'
+            : 'No attention items match the filters.',
+      ),
+    );
   }
 }
 
-/// One attention item: the server's summary, the facts in local time, and
-/// a link to the room.
-class AttentionCard extends StatelessWidget {
-  const AttentionCard({super.key, required this.item, required this.time, this.onOpenRoom});
+class AttentionRow extends StatefulWidget {
+  const AttentionRow({super.key, required this.item, required this.time, this.onOpenRoom});
 
   final AttentionItem item;
   final TimeText time;
-  final VoidCallback? onOpenRoom;
+  final OpenRoom? onOpenRoom;
+
+  @override
+  State<AttentionRow> createState() => _AttentionRowState();
+}
+
+class _AttentionRowState extends State<AttentionRow> {
+  bool _expanded = false;
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final title = item.device == null ? item.clientName : '${item.device} in ${item.clientName}';
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Wrap(
-              spacing: 8,
-              runSpacing: 4,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                StatusChip(
-                  label: kindLabel(item.kind),
-                  icon: kindIcon(item.kind),
-                  tone: kindTone(item.kind),
-                ),
-                Heading(title, level: 2),
-              ],
-            ),
-            const SizedBox(height: 8),
-            Text(item.summary, style: theme.textTheme.bodyLarge),
-            const SizedBox(height: 4),
-            for (final line in attentionFacts(item, time))
-              Text(line, style: TextStyle(color: theme.colorScheme.onSurfaceVariant)),
-            if (onOpenRoom != null) ...[
-              const SizedBox(height: 8),
-              Align(
-                alignment: AlignmentDirectional.centerStart,
-                child: TextButton.icon(
-                  onPressed: onOpenRoom,
-                  icon: const Icon(Icons.meeting_room_outlined),
-                  label: Text('Open ${item.clientName}'),
-                ),
+    final item = widget.item;
+    final time = widget.time;
+    final facts = attentionFacts(item, time);
+    final openRoom = widget.onOpenRoom;
+    final since = item.facts.since;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Divider(height: 1),
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Heading(
+                item.device == null ? item.clientName : '${item.clientName} · ${item.device}',
+                level: openRoom == null ? 3 : 2,
               ),
+              const SizedBox(height: 4),
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  StatusChip(
+                    label: kindLabel(item.kind),
+                    icon: kindIcon(item.kind),
+                    tone: kindTone(item.kind),
+                  ),
+                  Text(since == null ? 'Listed ${time.since(item.openedAt)}' : time.since(since)),
+                ],
+              ),
+              Wrap(
+                spacing: 8,
+                children: [
+                  if (openRoom != null)
+                    RoomLink(
+                      name: item.clientName,
+                      onOpen: openRoom,
+                      builder: (focus, open) => TextButton(
+                        focusNode: focus,
+                        onPressed: open,
+                        child: IconLabel(Icons.meeting_room_outlined, 'Open ${item.clientName}'),
+                      ),
+                    ),
+                  Semantics(
+                    expanded: _expanded,
+                    child: TextButton.icon(
+                      onPressed: () => setState(() => _expanded = !_expanded),
+                      icon: Icon(_expanded ? Icons.expand_less : Icons.expand_more),
+                      label: Text(_expanded ? 'Hide issue details' : 'Issue details'),
+                    ),
+                  ),
+                ],
+              ),
+              if (_expanded) ...[
+                Text(item.summary),
+                const SizedBox(height: 4),
+                for (final fact in facts) Text(fact),
+              ],
             ],
-          ],
+          ),
         ),
-      ),
+      ],
     );
   }
 }

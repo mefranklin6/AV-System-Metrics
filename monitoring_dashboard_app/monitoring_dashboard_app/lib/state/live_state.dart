@@ -20,7 +20,7 @@ class RoomView {
   final ApiException? error;
   final ClientStatus? client;
   final List<DeviceStatus> devices;
-  final List<LiveEvent> events;
+  final List<Activity> events;
 }
 
 /// What the screens show: the live status from [sync], frozen while the
@@ -45,7 +45,7 @@ class LiveState extends ChangeNotifier {
 
   Map<String, ClientStatus> clients = const {};
   List<AttentionItem> attention = const [];
-  List<LiveEvent> feed = const [];
+  List<Activity> feed = const [];
   MonitorInfo? monitor;
   final Map<String, RoomView> _rooms = {};
   final Set<String> _opened = {};

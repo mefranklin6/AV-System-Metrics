@@ -106,14 +106,19 @@ func TestLoadProvisionConfig(t *testing.T) {
 
 func TestProvisionStatementText(t *testing.T) {
 	grants := strings.Join(privilegeSQL(), "\n")
-	column := ""
+	var columns []string
 	for _, stmt := range privilegeSQL() {
 		if strings.HasPrefix(stmt, "GRANT SELECT (") {
-			column = stmt
+			columns = append(columns, stmt)
 		}
 	}
-	if column != "GRANT SELECT (id, clientname, event_timestamp, metric, action, event_id, received_at) ON public.metric_events TO metrics_reader" {
-		t.Fatalf("column grant = %q", column)
+	if strings.Join(columns, "\n") != "GRANT SELECT (id, clientname, event_timestamp, metric, action, event_id, received_at) ON public.metric_events TO metrics_reader\n"+
+		"GRANT SELECT (id, clientname, run, seq, at, type, subject, key, value, cause, received_at, clock_skew_ms, record) ON public.v2_records TO metrics_reader" {
+		t.Fatalf("column grants = %q", columns)
+	}
+	if !strings.Contains(grants, "GRANT SELECT ON public.v2_runs TO metrics_reader") ||
+		!strings.Contains(grants, "GRANT SELECT ON public.v2_contact TO metrics_reader") {
+		t.Fatalf("no v2_runs grant:\n%s", grants)
 	}
 	for _, forbidden := range []string{"source_ip", "sort_key", "INSERT", "UPDATE", "DELETE", "ALL PRIVILEGES", "GRANT ALL"} {
 		if strings.Contains(grants, forbidden) {
@@ -177,13 +182,16 @@ func TestProvisionStatementText(t *testing.T) {
 	}
 
 	for _, idx := range provisionIndexes {
-		if !strings.HasPrefix(idx.createSQL, "CREATE INDEX CONCURRENTLY IF NOT EXISTS "+idx.name+" ON public.metric_events") {
+		prefix := "CREATE INDEX CONCURRENTLY IF NOT EXISTS " + idx.name + " ON public."
+		if !strings.HasPrefix(idx.createSQL, prefix+"metric_events") && !strings.HasPrefix(idx.createSQL, prefix+"v2_records") {
 			t.Fatalf("index statement = %q", idx.createSQL)
 		}
 	}
 	if !strings.Contains(provisionIndexes[0].createSQL, "(event_timestamp, event_id) WHERE action <> 'Heartbeat'") ||
 		!strings.Contains(provisionIndexes[1].createSQL, "(clientname, event_timestamp) WHERE action = 'Heartbeat'") ||
-		!strings.Contains(provisionIndexes[2].createSQL, "(clientname, metric, event_timestamp DESC) INCLUDE (action, event_id) WHERE action IN ('Connected', 'Disconnected', 'Started', 'Stopped')") {
+		!strings.Contains(provisionIndexes[2].createSQL, "(clientname, metric, event_timestamp DESC) INCLUDE (action, event_id) WHERE action IN ('Connected', 'Disconnected', 'Started', 'Stopped')") ||
+		!strings.Contains(provisionIndexes[3].createSQL, "v2_records (at, id)") ||
+		!strings.Contains(provisionIndexes[4].createSQL, "v2_records (at) WHERE type = 'state' AND key = 'comms'") {
 		t.Fatal("index definitions do not match the spec")
 	}
 }
@@ -253,7 +261,7 @@ func TestProvisionFlowCreatesRoleGrantsAndIndexes(t *testing.T) {
 		t.Fatalf("provision: %v", err)
 	}
 	if !summary.roleCreated || !summary.authRoleCreated || summary.membershipsRevoked != 1 ||
-		strings.Join(summary.indexes, ";") != "idx_metric_events_activity_ts created;idx_metric_events_heartbeat_client_ts rebuilt;idx_metric_events_state_client_metric_ts present" {
+		strings.Join(summary.indexes, ";") != "idx_metric_events_activity_ts created;idx_metric_events_heartbeat_client_ts rebuilt;idx_metric_events_state_client_metric_ts present;idx_v2_records_at present;idx_v2_records_comms_at present" {
 		t.Fatalf("summary = %+v", summary)
 	}
 	if strings.Contains(summary.String(), testReaderPassword) || strings.Contains(summary.String(), testAuthPassword) {
@@ -346,7 +354,7 @@ func TestProvisionExistingRoleAndValidIndexes(t *testing.T) {
 		t.Fatalf("provision: %v", err)
 	}
 	if summary.roleCreated || summary.authRoleCreated || summary.membershipsRevoked != 0 ||
-		strings.Join(summary.indexes, ";") != "idx_metric_events_activity_ts present;idx_metric_events_heartbeat_client_ts present;idx_metric_events_state_client_metric_ts present" {
+		strings.Join(summary.indexes, ";") != "idx_metric_events_activity_ts present;idx_metric_events_heartbeat_client_ts present;idx_metric_events_state_client_metric_ts present;idx_v2_records_at present;idx_v2_records_comms_at present" {
 		t.Fatalf("summary = %+v", summary)
 	}
 	calls := fake.recorded()

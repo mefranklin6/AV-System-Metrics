@@ -39,6 +39,12 @@ var (
 // source_ip and sort_key are deliberately excluded.
 var readerColumns = []string{"id", "clientname", "event_timestamp", "metric", "action", "event_id", "received_at"}
 
+// readerV2RecordColumns are the only v2_records columns metrics_reader may
+// read; source_ip is deliberately excluded. v2_runs holds no address, so the
+// reader may read all of it.
+var readerV2RecordColumns = []string{"id", "clientname", "run", "seq", "at", "type", "subject", "key", "value",
+	"cause", "received_at", "clock_skew_ms", "record"}
+
 type indexSpec struct {
 	name      string
 	createSQL string
@@ -61,12 +67,27 @@ var provisionIndexes = []indexSpec{
 		name:      "idx_metric_events_state_client_metric_ts",
 		createSQL: `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_metric_events_state_client_metric_ts ON public.metric_events (clientname, metric, event_timestamp DESC) INCLUDE (action, event_id) WHERE action IN ('Connected', 'Disconnected', 'Started', 'Stopped')`,
 	},
+	{
+		// /api/v1/records without a client filter pages through records in
+		// time order.
+		name:      "idx_v2_records_at",
+		createSQL: `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_v2_records_at ON public.v2_records (at, id)`,
+	},
+	{
+		// The live status engine reads recent connection changes of every
+		// v2 room for the repeated-changes window.
+		name:      "idx_v2_records_comms_at",
+		createSQL: `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_v2_records_comms_at ON public.v2_records (at) WHERE type = 'state' AND key = 'comms'`,
+	},
 }
 
 const (
 	provisionReadySQL = `SELECT to_regclass('public.metric_events') IS NOT NULL
     AND to_regclass('public.heartbeat_purge_status') IS NOT NULL
-    AND to_regclass('public.client_status') IS NOT NULL`
+    AND to_regclass('public.client_status') IS NOT NULL
+    AND to_regclass('public.v2_runs') IS NOT NULL
+    AND to_regclass('public.v2_records') IS NOT NULL
+    AND to_regclass('public.v2_contact') IS NOT NULL`
 	roleExistsSQL = `SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)`
 	// Utility statements cannot take bind parameters, so PostgreSQL itself
 	// quotes the identifier (%I) and password literal (%L) from bind values.
@@ -183,6 +204,9 @@ func privilegeSQL() []string {
 		`GRANT SELECT (` + strings.Join(readerColumns, ", ") + `) ON public.metric_events TO ` + readerRole,
 		`GRANT SELECT ON public.heartbeat_purge_status TO ` + readerRole,
 		`GRANT SELECT ON public.client_status TO ` + readerRole,
+		`GRANT SELECT ON public.v2_runs TO ` + readerRole,
+		`GRANT SELECT ON public.v2_contact TO ` + readerRole,
+		`GRANT SELECT (` + strings.Join(readerV2RecordColumns, ", ") + `) ON public.v2_records TO ` + readerRole,
 	}
 }
 

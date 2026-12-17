@@ -33,6 +33,7 @@ type statusClientResponse struct {
 	Devices        []deviceView    `json:"devices"`
 	Attention      []attentionItem `json:"attention"`
 	RecentEvents   []event         `json:"recent_events"`
+	RecentRecords  []recordView    `json:"recent_records"`
 }
 
 type statusAttentionResponse struct {
@@ -94,7 +95,14 @@ func (s *server) handleStatusClient(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), requestTimeout)
 	defer cancel()
-	events, err := s.store.RecentEvents(ctx, name, s.now().Add(-recentEventsWindow), recentEventsLimit)
+	// A room's recent activity is in the version it reports with now.
+	events, records := []event{}, []recordView{}
+	var err error
+	if detail.Client.Contract == 2 {
+		records, err = s.store.RecentRecords(ctx, name, s.now().Add(-recentEventsWindow), recentEventsLimit)
+	} else {
+		events, err = s.store.RecentEvents(ctx, name, s.now().Add(-recentEventsWindow), recentEventsLimit)
+	}
 	if err != nil {
 		s.writeStoreError(w, r, "status client", err)
 		return
@@ -107,6 +115,7 @@ func (s *server) handleStatusClient(w http.ResponseWriter, r *http.Request) {
 		Devices:        detail.Devices,
 		Attention:      detail.Attention,
 		RecentEvents:   events,
+		RecentRecords:  records,
 	})
 }
 

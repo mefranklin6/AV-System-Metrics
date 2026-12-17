@@ -117,6 +117,13 @@ FROM (VALUES
   ('AVSM-System', 8, 'Update Started', 'Trace')
 ) AS v(c, n, m, a);
 INSERT INTO heartbeat_purge_status VALUES (1, 'succeeded', now() - interval '2 hours', now() - interval '119 minutes', now() - interval '30 days', 30, 0);
+INSERT INTO v2_runs (clientname, run, first_seen_at, last_seen_at, agent, max_seq, subjects, status, status_at)
+VALUES ('GCP_101', '6f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f', now() - interval '1 hour', now(), 'it/2.0', 2,
+  '{"main-display":{"id":"main-display","kind":"output","label":"Main Display","main":true},"pc":{"id":"pc","kind":"source","label":"Lectern PC"}}',
+  '{"interval_s":30,"states":{"room":{"power":"on"}}}', now());
+INSERT INTO v2_records (clientname, run, seq, at, type, subject, key, value, received_at, source_ip, record) VALUES
+  ('GCP_101', '6f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f', 1, now() - interval '50 minutes', 'state', 'room', 'power', '"on"', now(), '192.0.2.10', '{}'),
+  ('GCP_101', '6f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f', 2, now() - interval '49 minutes', 'state', 'main-display', 'source', '"pc"', now(), '192.0.2.10', '{}');
 SQL
 
 provision() {
@@ -270,6 +277,10 @@ expect '/api/v1/events?client=BSS_245&include_heartbeats=true' "$TOKEN" 200 '"ac
 expect '/api/v1/summary?client=BSS_245' "$TOKEN" 200 '"metric":"hdmi"' >/dev/null
 expect '/api/v1/heartbeats?bucket=day' "$TOKEN" 200 '"bucket":"day"' >/dev/null
 expect '/api/v1/events?limit=0' "$TOKEN" 400 "" >/dev/null
+expect /api/v1/clients "$TOKEN" 200 '"clientname":"GCP_101"' >/dev/null
+records="$(expect '/api/v1/records?client=GCP_101&key=source' "$TOKEN" 200 '"value_label":"Lectern PC"')"
+[[ "$records" != *192.0.2.10* ]] || fail "records leaked source_ip"
+expect '/api/v1/runs?client=GCP_101' "$TOKEN" 200 '"agent":"it/2.0"' >/dev/null
 expect /api/v1/nope "$TOKEN" 404 "" >/dev/null
 expect / "" 200 '<title>AV Monitoring Dashboard</title>' >/dev/null
 expect /index.html "" 200 '<title>AV Monitoring Dashboard</title>' >/dev/null

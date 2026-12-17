@@ -48,6 +48,7 @@ Future<Dashboard> pumpDashboard(
   bool signedIn = true,
   bool web = true,
   CaDownloader? downloadCa,
+  FakeSource? source,
   Map<String, Object> preferences = const {},
 }) async {
   await setSize(tester, size);
@@ -87,7 +88,7 @@ Future<Dashboard> pumpDashboard(
       ),
     ),
   );
-  final d = Dashboard(FakeSource(), settings, session);
+  final d = Dashboard(source ?? FakeSource(), settings, session);
   await session.restore();
   await tester.pumpWidget(
     DashboardApp(
@@ -117,9 +118,8 @@ Future<void> expectAccessible(WidgetTester tester) async {
 /// Scrolls the list inside [within] (the first list by default) until
 /// [target] is built and visible.
 Future<void> reveal(WidgetTester tester, Finder target, {Finder? within}) async {
-  final list = within == null
-      ? find.byType(ListView).first
-      : find.descendant(of: within, matching: find.byType(ListView));
+  final lists = find.byWidgetPredicate((widget) => widget is ScrollView);
+  final list = within == null ? lists.first : find.descendant(of: within, matching: lists);
   await tester.scrollUntilVisible(
     target,
     300,

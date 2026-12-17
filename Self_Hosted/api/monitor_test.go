@@ -564,3 +564,168 @@ func TestAttentionFactsJSON(t *testing.T) {
 		t.Fatalf("facts = %s", b)
 	}
 }
+
+func TestSourceName(t *testing.T) {
+	cases := map[string]string{
+		"Source - HDMI 1":       "HDMI 1",
+		"source-Lectern PC":     "Lectern PC",
+		"Source:  Doc   Cam ":   "Doc Cam",
+		"Source Select: PC":     "PC",
+		"Input - Wireless":      "Wireless",
+		"INPUT:Laptop":          "Laptop",
+		"Source -":              "",
+		"Sources - PC":          "",
+		"Source PC":             "",
+		"Program Audio":         "",
+		"Btn_Source_PC Pressed": "",
+	}
+	for metric, want := range cases {
+		got, ok := sourceName(metric)
+		if got != want || ok != (want != "") {
+			t.Errorf("sourceName(%q) = %q, %v; want %q", metric, got, ok, want)
+		}
+	}
+}
+
+func mainSource(t *testing.T, h *monitorHarness, client string) string {
+	t.Helper()
+	detail, ok := h.m.client(client)
+	if !ok {
+		t.Fatalf("no room %s", client)
+	}
+	if detail.Client.MainSource == nil {
+		return ""
+	}
+	return detail.Client.MainSource.State
+}
+
+func TestMonitorMainSourceFromEvents(t *testing.T) {
+	h := newMonitorHarness(t)
+	h.heartbeat("SCI-101")
+	h.event("SCI-101", "System Power", "Started", -time.Minute)
+	h.event("SCI-101", "Source - Lectern PC", "Started", -50*time.Second)
+	if got := mainSource(t, h, "SCI-101"); got != "Lectern PC" {
+		t.Fatalf("source = %q", got)
+	}
+	// A source is not a device.
+	if detail, _ := h.m.client("SCI-101"); len(detail.Devices) != 0 || detail.Client.MainSource.Source != sourceEvent {
+		t.Fatalf("detail = %+v", detail)
+	}
+	h.take()
+	h.event("SCI-101", "Source: HDMI 1", "Started", -40*time.Second)
+	if got := mainSource(t, h, "SCI-101"); got != "HDMI 1" {
+		t.Fatalf("source = %q", got)
+	}
+	published := false
+	for _, c := range h.take() {
+		if v, ok := c.Data.(clientView); ok && v.MainSource != nil && v.MainSource.State == "HDMI 1" {
+			published = true
+		}
+	}
+	if !published {
+		t.Fatal("source change was not published")
+	}
+	// An older report does not move it back; Stopped of another source
+	// does not end it; Trace is not a selection.
+	h.event("SCI-101", "Source - Lectern PC", "Started", -45*time.Second)
+	h.event("SCI-101", "Source - Lectern PC", "Stopped", -30*time.Second)
+	h.event("SCI-101", "Source - Wireless", "Trace", -25*time.Second)
+	if got := mainSource(t, h, "SCI-101"); got != "HDMI 1" {
+		t.Fatalf("source = %q", got)
+	}
+	h.event("SCI-101", "source - hdmi 1", "Stopped", -20*time.Second)
+	if got := mainSource(t, h, "SCI-101"); got != "" {
+		t.Fatalf("source after Stopped = %q", got)
+	}
+}
+
+func TestMonitorMainSourceEndsWithSystemPower(t *testing.T) {
+	h := newMonitorHarness(t)
+	h.heartbeat("SCI-101")
+	h.event("SCI-101", "System Power", "Started", -10*time.Minute)
+	h.event("SCI-101", "Source - PC", "Started", -9*time.Minute)
+	h.event("SCI-101", "System Power", "Stopped", -5*time.Minute)
+	if got := mainSource(t, h, "SCI-101"); got != "" {
+		t.Fatalf("source after power off = %q", got)
+	}
+	// Powering on again does not bring back the earlier session's source.
+	h.event("SCI-101", "System Power", "Started", -time.Minute)
+	if got := mainSource(t, h, "SCI-101"); got != "" {
+		t.Fatalf("source after power on = %q", got)
+	}
+	h.event("SCI-101", "Source - HDMI", "Started", -50*time.Second)
+	if got := mainSource(t, h, "SCI-101"); got != "HDMI" {
+		t.Fatalf("source = %q", got)
+	}
+}
+
+func TestMonitorMainSourceFromSnapshotAndLoad(t *testing.T) {
+	h := newMonitorHarness(t)
+	now := h.clock.now()
+	row := func(at time.Time, source *string) clientStatusRow {
+		status := map[string]any{"v": 1, "devices": map[string]any{"System Power": map[string]string{"power": "Started"}}}
+		if source != nil {
+			status["main_source"] = *source
+		}
+		raw, _ := json.Marshal(status)
+		return clientStatusRow{ClientName: "GCP-1", LastSeenAt: at, LastHeartbeatAt: at, StatusAt: at,
+			StatusEventTimestamp: at, IntervalSeconds: 20, Status: raw}
+	}
+	pc, none := "PC", ""
+	h.m.applyStatusRows([]clientStatusRow{row(now, &pc)})
+	if got := mainSource(t, h, "GCP-1"); got != "PC" {
+		t.Fatalf("source = %q", got)
+	}
+	if detail, _ := h.m.client("GCP-1"); detail.Client.MainSource.Source != sourceSnapshot {
+		t.Fatalf("origin = %+v", detail.Client.MainSource)
+	}
+	// A snapshot without the field (any v1 client) leaves it alone.
+	h.clock.advance(time.Minute)
+	h.m.applyStatusRows([]clientStatusRow{row(h.clock.now(), nil)})
+	if got := mainSource(t, h, "GCP-1"); got != "PC" {
+		t.Fatalf("source = %q", got)
+	}
+	h.clock.advance(time.Minute)
+	h.m.applyStatusRows([]clientStatusRow{row(h.clock.now(), &none)})
+	if got := mainSource(t, h, "GCP-1"); got != "" {
+		t.Fatalf("source after none = %q", got)
+	}
+
+	// After a reload, the newest source event wins whatever the row order.
+	at := h.clock.now()
+	h.m.load(monitorSnapshot{
+		Clients: []clientStatusRow{{ClientName: "SCI-101", LastSeenAt: at, LastHeartbeatAt: at}},
+		Latest: []stateReportRow{
+			{ClientName: "SCI-101", Metric: "Source - HDMI 1", Action: "Started", EventTimestamp: at.Add(-time.Minute), EventID: "a"},
+			{ClientName: "SCI-101", Metric: "Source - PC", Action: "Started", EventTimestamp: at.Add(-2 * time.Minute), EventID: "b"},
+			{ClientName: "SCI-101", Metric: "System Power", Action: "Started", EventTimestamp: at.Add(-3 * time.Minute), EventID: "c"},
+		},
+	})
+	if got := mainSource(t, h, "SCI-101"); got != "HDMI 1" {
+		t.Fatalf("source after load = %q", got)
+	}
+}
+
+func TestMonitorMainSourceKeptWhenPowerFirstSeenInSnapshot(t *testing.T) {
+	h := newMonitorHarness(t)
+	h.heartbeat("SCI-101")
+	h.event("SCI-101", "Source - PC", "Started", -time.Minute)
+	// The first snapshot says power is on. That is not a change after the
+	// selection, so the source stays.
+	now := h.clock.now()
+	raw, _ := json.Marshal(map[string]any{"v": 1, "devices": map[string]any{"System Power": map[string]string{"power": "Started"}}})
+	h.m.applyStatusRows([]clientStatusRow{{ClientName: "SCI-101", LastSeenAt: now, LastHeartbeatAt: now, StatusAt: now,
+		StatusEventTimestamp: now, IntervalSeconds: 60, Status: raw}})
+	if got := mainSource(t, h, "SCI-101"); got != "PC" {
+		t.Fatalf("source = %q", got)
+	}
+	// A later snapshot reporting power off ends it.
+	h.clock.advance(time.Minute)
+	later := h.clock.now()
+	raw, _ = json.Marshal(map[string]any{"v": 1, "devices": map[string]any{"System Power": map[string]string{"power": "Stopped"}}})
+	h.m.applyStatusRows([]clientStatusRow{{ClientName: "SCI-101", LastSeenAt: later, LastHeartbeatAt: later, StatusAt: later,
+		StatusEventTimestamp: later, IntervalSeconds: 60, Status: raw}})
+	if got := mainSource(t, h, "SCI-101"); got != "" {
+		t.Fatalf("source after power off = %q", got)
+	}
+}

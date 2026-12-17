@@ -184,13 +184,15 @@ func TestStatusAttention(t *testing.T) {
 // ---- Runner ----
 
 type fakeMonitorSource struct {
-	mu       sync.Mutex
-	snap     monitorSnapshot
-	loadErr  error
-	loads    int
-	rows     map[string]clientStatusRow
-	fetched  [][]string
-	fetchErr error
+	mu        sync.Mutex
+	snap      monitorSnapshot
+	loadErr   error
+	loads     int
+	rows      map[string]clientStatusRow
+	fetched   [][]string
+	fetchErr  error
+	v2Rows    map[string]v2RunRow
+	fetchedV2 [][]string
 }
 
 func (f *fakeMonitorSource) LoadMonitor(context.Context, time.Time, monitorSettings) (monitorSnapshot, error) {
@@ -207,6 +209,19 @@ func (f *fakeMonitorSource) StatusRows(_ context.Context, clients []string) ([]c
 	var rows []clientStatusRow
 	for _, name := range clients {
 		if row, ok := f.rows[name]; ok {
+			rows = append(rows, row)
+		}
+	}
+	return rows, f.fetchErr
+}
+
+func (f *fakeMonitorSource) V2RunRows(_ context.Context, clients []string) ([]v2RunRow, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.fetchedV2 = append(f.fetchedV2, clients)
+	var rows []v2RunRow
+	for _, name := range clients {
+		if row, ok := f.v2Rows[name]; ok {
 			rows = append(rows, row)
 		}
 	}
@@ -356,5 +371,66 @@ func TestMonitorRunnerPingsAnIdleConnection(t *testing.T) {
 	_ = r.receive(ctx, conn, make(chan string, 1))
 	if conn.pings == 0 {
 		t.Fatal("idle connection was not pinged")
+	}
+}
+
+func TestStatusClientDetailV2(t *testing.T) {
+	label, key := "Help", "pressed"
+	st := &fakeStore{recent: []event{{ID: 7}}, recentRecords: []recordView{{ID: 9, ClientName: "GCP-1", Run: v2RunA, Seq: 4,
+		Type: "event", Label: &label, Key: &key}}}
+	s := loadedStatusServer(t, st)
+	now := fixedNow
+	s.monitor.load(monitorSnapshot{V2Runs: []v2RunRow{{ClientName: "GCP-1", Run: v2RunA, LastSeenAt: now.Add(-time.Minute),
+		Subjects: []byte(`{}`)}}})
+	rec := do(t, s, http.MethodGet, "/api/v1/status/clients/GCP-1", withToken(testToken))
+	var body struct {
+		Client struct {
+			Contract int `json:"contract"`
+		} `json:"client"`
+		RecentEvents  []json.RawMessage `json:"recent_events"`
+		RecentRecords []recordView      `json:"recent_records"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	if body.Client.Contract != 2 || len(body.RecentEvents) != 0 || body.RecentEvents == nil || len(body.RecentRecords) != 1 ||
+		body.RecentRecords[0].ID != 9 || st.lastRecent != "GCP-1" {
+		t.Fatalf("body = %s", rec.Body)
+	}
+	if !strings.Contains(rec.Body.String(), `"recent_events":[]`) {
+		t.Fatalf("recent_events is not an empty array: %s", rec.Body)
+	}
+}
+
+func TestMonitorRunnerV2Notices(t *testing.T) {
+	m := newMonitor(defaultMonitorSettings(), time.Now)
+	now := time.Now().UTC()
+	source := &fakeMonitorSource{v2Rows: map[string]v2RunRow{"GCP-1": {ClientName: "GCP-1", Run: v2RunA, LastSeenAt: now,
+		Agent: "GCP 0.4.0", Subjects: []byte(`{"display":{"id":"display","kind":"device","label":"Display"}}`),
+		Status: []byte(`{"interval_s":30,"states":{"display":{"comms":"online"}}}`), StatusAt: now}}}
+	conn := newFakeNotificationConn()
+	r := newMonitorRunner(m, source, func(context.Context) (notificationConn, error) { return conn, nil })
+	r.logf = func(string, ...any) {}
+	r.waitStep = 10 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = r.session(ctx) }()
+	waitFor(t, "the first load", m.ready)
+
+	ts := now.Format(time.RFC3339Nano)
+	conn.payloads <- `{"type":"v2_record","id":3,"clientname":"SCI-101","run":"` + v2RunA + `","seq":3,"at":"` + ts +
+		`","received_at":"` + ts + `","record_type":"state","subject":"projector-1","kind":"device","label":"Projector 1","key":"comms","value":"offline"}`
+	conn.payloads <- `{"type":"v2_batch","clientname":"SCI-101","run":"` + v2RunA + `","received_at":"` + ts + `","status":false,"manifest":false}`
+	conn.payloads <- `{"type":"v2_batch","clientname":"GCP-1","run":"` + v2RunA + `","received_at":"` + ts + `","status":true,"manifest":false}`
+	waitFor(t, "the record", func() bool { d, ok := m.client("SCI-101"); return ok && d.Client.Devices.Disconnected == 1 })
+	waitFor(t, "the run fetch", func() bool { d, ok := m.client("GCP-1"); return ok && d.Client.Devices.Connected == 1 })
+	source.mu.Lock()
+	fetched := source.fetchedV2
+	source.mu.Unlock()
+	if len(fetched) != 1 || len(fetched[0]) != 1 || fetched[0][0] != "GCP-1" {
+		t.Fatalf("fetched = %v", fetched)
+	}
+	if d, _ := m.client("GCP-1"); d.Client.ClientVersion == nil || *d.Client.ClientVersion != "GCP 0.4.0" || d.Client.Contract != 2 {
+		t.Fatalf("GCP-1 = %+v", d.Client)
 	}
 }

@@ -22,6 +22,7 @@ Map<String, Object?> clientJson(
   int total = 2,
   int disconnected = 0,
   int attention = 0,
+  String? mainSource,
 }) => {
   'clientname': name,
   'presence': {
@@ -35,6 +36,9 @@ Map<String, Object?> clientJson(
     'offline_after_seconds': 180,
   },
   'system_power': {'state': 'Started', 'since': ago(const Duration(hours: 2)), 'source': 'event'},
+  'main_source': mainSource == null
+      ? null
+      : {'state': mainSource, 'since': ago(const Duration(minutes: 30)), 'source': 'event'},
   'devices': {'total': total, 'connected': total - disconnected, 'disconnected': disconnected},
   'attention_count': attention,
   'client_version': 'extron-python/2.2.0',
@@ -120,13 +124,38 @@ Map<String, Object?> eventJson(String room, String metric, String action, {int i
   'received_at': ago(const Duration(minutes: 12)),
 };
 
+Map<String, Object?> recordJson(
+  String room,
+  String subject,
+  String key,
+  Object? value, {
+  int id = 1,
+  String type = 'state',
+  String? label,
+  String? valueLabel,
+}) => {
+  'id': id,
+  'clientname': room,
+  'run': '6f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f',
+  'seq': id,
+  'at': ago(const Duration(minutes: 12)),
+  'received_at': ago(const Duration(minutes: 12)),
+  'type': type,
+  'subject': subject,
+  'label': label,
+  'key': key,
+  'value': value,
+  'value_label': valueLabel,
+  'cause': 'user',
+};
+
 /// A server for LiveStatusSync, driven by the test.
 class FakeSource implements LiveStatusSource {
   FakeSource({List<Map<String, Object?>>? clients, List<Map<String, Object?>>? attention})
     : clients =
           clients ??
           [
-            clientJson('SCI-101', disconnected: 1, attention: 2),
+            clientJson('SCI-101', disconnected: 1, attention: 2, mainSource: 'Lectern PC'),
             clientJson('LIB-210', presence: 'offline', attention: 1),
             clientJson('HOLT_155'),
           ],
@@ -177,7 +206,7 @@ class FakeSource implements LiveStatusSource {
         'client': c,
         'devices': [
           deviceJson('Projector 1', 'Disconnected', power: 'Started'),
-          deviceJson('Display 2', 'Connected'),
+          deviceJson('Display 2', 'Connected', power: 'Stopped'),
         ],
         'attention': <Object?>[],
         'recent_events': [eventJson(name, 'Projector 1', 'Disconnected')],

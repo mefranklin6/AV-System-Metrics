@@ -86,6 +86,8 @@ func newServer(cfg config, st store, as authStore) *server {
 		"/api/v1/events":           s.handleEvents,
 		"/api/v1/summary":          s.handleSummary,
 		"/api/v1/heartbeats":       s.handleHeartbeats,
+		"/api/v1/records":          s.handleRecords,
+		"/api/v1/runs":             s.handleRuns,
 		"/api/v1/status/clients":   s.handleStatusClients,
 		"/api/v1/status/attention": s.handleStatusAttention,
 		streamPath:                 s.handleStream,

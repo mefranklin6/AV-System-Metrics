@@ -116,6 +116,8 @@ func changeRoom(c monitorChange) string {
 	switch d := c.Data.(type) {
 	case liveEventView:
 		return d.ClientName
+	case recordView:
+		return d.ClientName
 	case clientView:
 		return d.ClientName
 	case deviceChange:

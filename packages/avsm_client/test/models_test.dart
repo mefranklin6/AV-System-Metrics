@@ -13,7 +13,16 @@ void main() {
     expect(c.presence.state, 'online');
     expect(c.presence.lastSeenAt, DateTime.utc(2026, 11, 11, 0, 1));
     expect(c.systemPower!.state, 'Started');
+    expect(c.mainSource, isNull);
     expect(c.devices.disconnected, 1);
+    final withSource = ClientStatus.fromJson(
+      JsonReader(clientJson('SCI-102', mainSource: 'Lectern PC')),
+    );
+    expect(withSource.mainSource!.state, 'Lectern PC');
+    expect(withSource.mainSource!.source, 'snapshot');
+    // A server older than main_source leaves the key out.
+    final older = clientJson('SCI-103')..remove('main_source');
+    expect(ClientStatus.fromJson(JsonReader(older)).mainSource, isNull);
     expect(c.programStart, isNull);
 
     final room = StatusClient.fromJson(
@@ -29,6 +38,46 @@ void main() {
     expect(room.devices.single.connection!.state, 'Disconnected');
     expect(room.devices.single.power, isNull);
     expect(room.recentEvents.single.eventId, 'e1');
+    expect(room.recentRecords, isEmpty);
+    expect(room.client.contract, 1);
+
+    final v2 = StatusClient.fromJson(
+      JsonReader(
+        roomResponse(
+          'abc-15',
+          'GCP-101',
+          records: [
+            recordJson(
+              'GCP-101',
+              'main-display',
+              'source',
+              'pc',
+              id: 9,
+              label: 'Main Display',
+              valueLabel: 'Lectern PC',
+              at: t2,
+            ),
+            recordJson('GCP-101', 'help', 'pressed', null, id: 8, type: 'event'),
+            recordJson('GCP-101', 'mic-1', 'level', 31.5, id: 7, type: 'measure', at: t0),
+          ],
+        ),
+      ),
+    );
+    final source = v2.recentRecords.first;
+    expect(source.name, 'Main Display');
+    expect(source.value, 'pc');
+    expect(source.valueLabel, 'Lectern PC');
+    expect(v2.recentRecords[1].name, 'help');
+    expect(v2.recentRecords[1].value, isNull);
+    expect(v2.recentRecords[2].value, 31.5);
+    expect(v2.recentActivity.map((a) => a.id), [9, 8, 7]);
+    // Servers older than recent_records and contract leave them out.
+    final olderRoom = roomResponse('abc-16', 'SCI-101')..remove('recent_records');
+    (olderRoom['client']! as Map<String, Object?>).remove('contract');
+    final parsed = StatusClient.fromJson(JsonReader(olderRoom));
+    expect(parsed.recentRecords, isEmpty);
+    expect(parsed.client.contract, 1);
+    expect(ClientStatus.fromJson(JsonReader(clientJson('GCP-101', contract: 2))).contract, 2);
 
     final attention = StatusAttention.fromJson(
       JsonReader(attentionResponse('abc-14', [attentionJson('SCI-101', 'Projector 1')])),

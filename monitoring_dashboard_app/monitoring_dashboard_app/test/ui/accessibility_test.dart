@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'package:monitoring_dashboard_app/ui/widgets/common.dart';
 
+import '../helpers.dart';
 import 'ui_helpers.dart';
 
 void main() {
@@ -40,6 +41,42 @@ void main() {
     }
   }
 
+  testWidgets('long room and device names reflow with large text and reduced motion', (
+    tester,
+  ) async {
+    const room = 'Engineering-LongBuildingName-ExtendedClassroomIdentifier-1234';
+    const device = 'Lecture Hall Projector With A Long Device Name';
+    final semantics = tester.ensureSemantics();
+    await pumpDashboard(
+      tester,
+      size: const Size(320, 640),
+      textScale: 2,
+      preferences: const {'reduce_motion': true},
+      source: FakeSource(
+        clients: [
+          clientJson(
+            room,
+            disconnected: 1,
+            attention: 1,
+            mainSource: 'Wireless Presentation Gateway In The Back Of The Room',
+          ),
+        ],
+        attention: [disconnectedItem(room, device)],
+      ),
+    );
+    await tester.tap(find.text('Attention').last);
+    await settle(tester);
+    final open = find.text('Open $room');
+    await reveal(tester, open);
+    await expectAccessible(tester);
+    await tester.tap(open);
+    await tester.pumpAndSettle();
+    expect(find.widgetWithText(Heading, room), findsOneWidget);
+    await reveal(tester, find.text('Main display source'));
+    await expectAccessible(tester);
+    semantics.dispose();
+  });
+
   // Contrast in the other themes, on every tab and the room page.
   for (final (name, prefs) in const [
     ('dark', {'theme_mode': 'dark'}),
@@ -56,7 +93,7 @@ void main() {
         await expectAccessible(tester);
       }
       await tester.tap(find.text('Open LIB-210'));
-      await settle(tester);
+      await tester.pumpAndSettle();
       await expectAccessible(tester);
       semantics.dispose();
     });
@@ -75,10 +112,15 @@ void main() {
       }
     }
 
+    await check('Home');
+    await tester.tap(find.text('Attention').last);
+    await settle(tester);
     await check('Attention');
     await tester.tap(find.text('Open LIB-210'));
-    await settle(tester);
-    await check('Attention with room');
+    await tester.pumpAndSettle();
+    await check('Room detail');
+    await tester.tap(find.text('Back to Attention'));
+    await tester.pumpAndSettle();
     for (final tab in ['Rooms', 'Live feed', 'Settings']) {
       await tester.tap(find.text(tab).last);
       await settle(tester);

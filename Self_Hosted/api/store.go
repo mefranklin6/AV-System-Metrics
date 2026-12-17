@@ -65,6 +65,11 @@ type clientSummary struct {
 	FirstEvent     *apiTime `json:"first_event"`
 	LastEvent      *apiTime `json:"last_event"`
 	LastHeartbeat  *apiTime `json:"last_heartbeat"`
+	// RecordCount, FirstRecord and LastRecord count the client's ingest
+	// contract v2 records, without manifests.
+	RecordCount int64    `json:"record_count"`
+	FirstRecord *apiTime `json:"first_record"`
+	LastRecord  *apiTime `json:"last_record"`
 }
 
 type event struct {
@@ -139,6 +144,13 @@ type store interface {
 	// RecentEvents returns a room's newest non-heartbeat events since a
 	// time, newest first.
 	RecentEvents(ctx context.Context, client string, since time.Time, limit int) ([]event, error)
+	// Records returns up to q.Limit v2 records plus whether more rows follow.
+	Records(ctx context.Context, q recordQuery) ([]storedRecord, bool, error)
+	// Runs returns up to maxRunRows v2 runs plus whether it was truncated.
+	Runs(ctx context.Context, q runQuery) ([]runView, bool, error)
+	// RecentRecords returns a v2 room's newest records since a time,
+	// newest first, without manifests.
+	RecentRecords(ctx context.Context, client string, since time.Time, limit int) ([]recordView, error)
 }
 
 // ---- PostgreSQL implementation ----
@@ -176,16 +188,28 @@ WHERE action <> 'Heartbeat'`
 	infoPurgeSQL = `SELECT status, retention_days, cutoff, finished_at
 FROM heartbeat_purge_status
 WHERE id = 1`
-	clientsSQL = `SELECT clientname,
-    count(*) FILTER (WHERE action <> 'Heartbeat'),
-    count(*) FILTER (WHERE action = 'Heartbeat'),
-    min(event_timestamp) FILTER (WHERE action <> 'Heartbeat'),
-    max(event_timestamp) FILTER (WHERE action <> 'Heartbeat'),
-    max(event_timestamp) FILTER (WHERE action = 'Heartbeat')
-FROM metric_events
-WHERE event_timestamp >= $1 AND event_timestamp < $2
-GROUP BY clientname
-ORDER BY clientname COLLATE "C"`
+	// v1 events and v2 records (without manifests) per client. A client that
+	// reported with both versions has one row.
+	clientsSQL = `WITH v1 AS (
+    SELECT clientname,
+        count(*) FILTER (WHERE action <> 'Heartbeat') AS events,
+        count(*) FILTER (WHERE action = 'Heartbeat') AS heartbeats,
+        min(event_timestamp) FILTER (WHERE action <> 'Heartbeat') AS first_event,
+        max(event_timestamp) FILTER (WHERE action <> 'Heartbeat') AS last_event,
+        max(event_timestamp) FILTER (WHERE action = 'Heartbeat') AS last_heartbeat
+    FROM metric_events
+    WHERE event_timestamp >= $1 AND event_timestamp < $2
+    GROUP BY clientname
+), v2 AS (
+    SELECT clientname, count(*) AS records, min(at) AS first_record, max(at) AS last_record
+    FROM v2_records
+    WHERE at >= $1 AND at < $2 AND type <> 'manifest'
+    GROUP BY clientname
+)
+SELECT COALESCE(v1.clientname, v2.clientname), COALESCE(v1.events, 0), COALESCE(v1.heartbeats, 0),
+    v1.first_event, v1.last_event, v1.last_heartbeat, COALESCE(v2.records, 0), v2.first_record, v2.last_record
+FROM v1 FULL OUTER JOIN v2 ON v2.clientname = v1.clientname
+ORDER BY COALESCE(v1.clientname, v2.clientname) COLLATE "C"`
 )
 
 func (s *pgStore) Info(ctx context.Context) (dbInfo, error) {
@@ -232,11 +256,13 @@ func (s *pgStore) Clients(ctx context.Context, r timeRange) ([]clientSummary, er
 		defer rows.Close()
 		for rows.Next() {
 			var c clientSummary
-			var first, last, heartbeat sql.NullTime
-			if err := rows.Scan(&c.ClientName, &c.EventCount, &c.HeartbeatCount, &first, &last, &heartbeat); err != nil {
+			var first, last, heartbeat, firstRecord, lastRecord sql.NullTime
+			if err := rows.Scan(&c.ClientName, &c.EventCount, &c.HeartbeatCount, &first, &last, &heartbeat,
+				&c.RecordCount, &firstRecord, &lastRecord); err != nil {
 				return err
 			}
 			c.FirstEvent, c.LastEvent, c.LastHeartbeat = nullableTime(first), nullableTime(last), nullableTime(heartbeat)
+			c.FirstRecord, c.LastRecord = nullableTime(firstRecord), nullableTime(lastRecord)
 			clients = append(clients, c)
 		}
 		return rows.Err()
@@ -374,14 +400,29 @@ func buildHeartbeatsQuery(q heartbeatQuery) (string, []any, error) {
 	if q.Bucket != "hour" && q.Bucket != "day" {
 		return "", nil, fmt.Errorf("unsupported bucket")
 	}
+	// v1 rooms: stored heartbeat rows. v2 rooms: accepted batches from
+	// v2_contact, whose hours overlap the range. Both use the same
+	// parameters.
 	var b sqlBuilder
 	bucket := b.param(q.Bucket)
-	b.where("action = 'Heartbeat'")
-	b.timeRange(q.Range)
-	b.anyOf("clientname", q.Clients)
-	query := `SELECT clientname, date_trunc(` + bucket + `::text, event_timestamp AT TIME ZONE 'UTC') AS bucket_start, count(*)
-FROM metric_events
-` + b.whereSQL() + `
+	from, to := b.param(q.Range.From), b.param(q.Range.To)
+	clients := ""
+	if len(q.Clients) > 0 {
+		clients = " AND clientname = ANY(" + b.param(q.Clients) + "::text[])"
+	}
+	query := `WITH buckets AS (
+    SELECT clientname, date_trunc(` + bucket + `::text, event_timestamp AT TIME ZONE 'UTC') AS bucket_start, count(*) AS n
+    FROM metric_events
+    WHERE action = 'Heartbeat' AND event_timestamp >= ` + from + ` AND event_timestamp < ` + to + clients + `
+    GROUP BY 1, 2
+    UNION ALL
+    SELECT clientname, date_trunc(` + bucket + `::text, hour AT TIME ZONE 'UTC'), sum(batches)
+    FROM v2_contact
+    WHERE hour > ` + from + ` - interval '1 hour' AND hour < ` + to + clients + `
+    GROUP BY 1, 2
+)
+SELECT clientname, bucket_start, sum(n)::bigint
+FROM buckets
 GROUP BY clientname, bucket_start
 ORDER BY clientname COLLATE "C", bucket_start
 LIMIT ` + b.param(maxHeartbeatBuckets+1)
@@ -453,7 +494,17 @@ const selfCheckSQL = `SELECT
     has_column_privilege(current_user, 'public.metric_events', 'sort_key', 'SELECT'),
     has_any_column_privilege(current_user, 'public.client_status', 'INSERT, UPDATE')
         OR has_table_privilege(current_user, 'public.client_status', 'DELETE, TRUNCATE'),
-    has_table_privilege(current_user, 'public.client_status', 'SELECT')
+    has_table_privilege(current_user, 'public.client_status', 'SELECT'),
+    has_any_column_privilege(current_user, 'public.v2_runs', 'INSERT, UPDATE')
+        OR has_table_privilege(current_user, 'public.v2_runs', 'DELETE, TRUNCATE')
+        OR has_any_column_privilege(current_user, 'public.v2_records', 'INSERT, UPDATE')
+        OR has_table_privilege(current_user, 'public.v2_records', 'DELETE, TRUNCATE')
+        OR has_any_column_privilege(current_user, 'public.v2_contact', 'INSERT, UPDATE')
+        OR has_table_privilege(current_user, 'public.v2_contact', 'DELETE, TRUNCATE'),
+    has_column_privilege(current_user, 'public.v2_records', 'source_ip', 'SELECT'),
+    has_table_privilege(current_user, 'public.v2_runs', 'SELECT')
+        AND has_column_privilege(current_user, 'public.v2_records', 'record', 'SELECT')
+        AND has_table_privilege(current_user, 'public.v2_contact', 'SELECT')
 FROM pg_roles r
 WHERE r.rolname = current_user`
 
@@ -479,6 +530,9 @@ type selfCheckResult struct {
 	CanReadSortKey        bool
 	CanWriteClientStatus  bool
 	CanReadClientStatus   bool
+	CanWriteV2            bool
+	CanReadV2SourceIP     bool
+	CanReadV2             bool
 }
 
 // problems lists every reason the session is not safe for a read-only API.
@@ -508,6 +562,9 @@ func (r selfCheckResult) problems() []string {
 	add(r.CanReadSortKey, "role can read metric_events.sort_key")
 	add(r.CanWriteClientStatus, "role can modify client_status")
 	add(!r.CanReadClientStatus, "role cannot read client_status (the live status engine needs it)")
+	add(r.CanWriteV2, "role can modify v2_runs, v2_records or v2_contact")
+	add(r.CanReadV2SourceIP, "role can read v2_records.source_ip")
+	add(!r.CanReadV2, "role cannot read v2_runs, v2_records and v2_contact (v2 rooms need them)")
 	return problems
 }
 
@@ -524,6 +581,7 @@ func runSelfCheck(ctx context.Context, db *sql.DB) (selfCheckResult, error) {
 		&r.CanWritePurgeStatus, &r.CanCreateInPublic, &r.CanCreateInDatabase,
 		&r.CanCreateLargeObjects, &r.CanReadSourceAddress, &r.CanReadSortKey,
 		&r.CanWriteClientStatus, &r.CanReadClientStatus,
+		&r.CanWriteV2, &r.CanReadV2SourceIP, &r.CanReadV2,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return r, errors.New("could not find the current role in pg_roles")

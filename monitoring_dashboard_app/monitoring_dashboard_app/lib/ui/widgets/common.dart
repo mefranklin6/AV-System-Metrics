@@ -7,7 +7,7 @@ class Heading extends StatelessWidget {
 
   final String text;
 
-  /// 1 for the page title, 2 for sections.
+  /// 1 for the page title, 2 for sections, 3 for subsections.
   final int level;
 
   @override
@@ -25,6 +25,24 @@ class Heading extends StatelessWidget {
 
 /// How a state is drawn. The colour only supports the icon and the text.
 enum Tone { good, neutral, attention, alert }
+
+/// A visual cue paired with a label that also works without the icon.
+class IconLabel extends StatelessWidget {
+  const IconLabel(this.icon, this.label, {super.key});
+
+  final IconData icon;
+  final String label;
+
+  @override
+  Widget build(BuildContext context) => Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      Icon(icon, size: 18),
+      const SizedBox(width: 6),
+      Flexible(child: Text(label)),
+    ],
+  );
+}
 
 class StatusChip extends StatelessWidget {
   const StatusChip({super.key, required this.label, required this.icon, required this.tone});
@@ -84,15 +102,27 @@ StatusChip connectionChip(StateValue? v) => switch (v?.state) {
   final s => StatusChip(label: s, icon: Icons.help_outline, tone: Tone.neutral),
 };
 
-StatusChip powerChip(StateValue? v) => switch (v?.state) {
-  null => const StatusChip(label: 'Not reported', icon: Icons.remove, tone: Tone.neutral),
-  'Started' => const StatusChip(label: 'Started', icon: Icons.power_settings_new, tone: Tone.good),
-  'Stopped' => const StatusChip(
-    label: 'Stopped',
+StatusChip powerChip(StateValue? v, {bool system = false}) => switch (v?.state) {
+  null => StatusChip(
+    label: system ? 'System power not reported' : 'Not reported',
+    icon: Icons.remove,
+    tone: Tone.neutral,
+  ),
+  'Started' => StatusChip(
+    label: system ? 'System on' : 'On',
+    icon: Icons.power_settings_new,
+    tone: Tone.good,
+  ),
+  'Stopped' => StatusChip(
+    label: system ? 'System off' : 'Off',
     icon: Icons.power_off_outlined,
     tone: Tone.neutral,
   ),
-  final s => StatusChip(label: s, icon: Icons.help_outline, tone: Tone.neutral),
+  final s => StatusChip(
+    label: system ? 'System power: $s' : s,
+    icon: Icons.help_outline,
+    tone: Tone.neutral,
+  ),
 };
 
 IconData kindIcon(String kind) => switch (kind) {
@@ -140,13 +170,15 @@ class EmptyState extends StatelessWidget {
 
 /// A search field with a visible label.
 class SearchField extends StatelessWidget {
-  const SearchField({super.key, required this.label, required this.onChanged});
+  const SearchField({super.key, required this.label, required this.onChanged, this.controller});
 
   final String label;
   final ValueChanged<String> onChanged;
+  final TextEditingController? controller;
 
   @override
   Widget build(BuildContext context) => TextField(
+    controller: controller,
     decoration: InputDecoration(labelText: label, prefixIcon: const Icon(Icons.search)),
     onChanged: onChanged,
   );

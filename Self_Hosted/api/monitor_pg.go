@@ -60,6 +60,42 @@ FROM metric_events
 WHERE clientname = $1 AND event_timestamp >= $2 AND action <> 'Heartbeat'
 ORDER BY event_timestamp DESC, event_id DESC
 LIMIT $3`
+
+	// Each v2 room's latest run (by contact) inside the lookback.
+	monitorV2RunsSQL = `SELECT DISTINCT ON (clientname) clientname, run, last_seen_at, started_ts, agent, subjects,
+    status, status_at
+FROM v2_runs
+WHERE last_seen_at >= $1 AND clientname <> '` + monitorExcludedClient + `'
+ORDER BY clientname, last_seen_at DESC`
+	monitorV2RunRowsSQL = `SELECT DISTINCT ON (clientname) clientname, run, last_seen_at, started_ts, agent, subjects,
+    status, status_at
+FROM v2_runs
+WHERE clientname = ANY($1::text[])
+ORDER BY clientname, last_seen_at DESC`
+	// The latest power, comms and source state per subject in those runs.
+	monitorV2LatestSQL = `SELECT DISTINCT ON (r.clientname, r.subject, r.key) r.id, r.clientname, r.run, r.at, r.subject,
+    r.key, r.value
+FROM v2_records r
+JOIN (SELECT DISTINCT ON (clientname) clientname, run FROM v2_runs
+      WHERE last_seen_at >= $1 ORDER BY clientname, last_seen_at DESC) latest
+  ON latest.clientname = r.clientname AND latest.run = r.run
+WHERE r.type = 'state' AND r.key IN ('power', 'comms', 'source')
+ORDER BY r.clientname, r.subject, r.key, r.seq DESC`
+	// Connection states inside the repeated-changes window, through the
+	// partial index idx_v2_records_comms_at.
+	monitorV2WindowSQL = `SELECT id, clientname, run, at, subject, key, value
+FROM v2_records
+WHERE type = 'state' AND key = 'comms' AND at >= $1
+ORDER BY at, id
+LIMIT $2`
+	recentRecordsSQL = `SELECT r.id, r.clientname, r.run, r.seq, r.at, r.received_at, r.type, r.subject, r.key, r.value,
+    r.cause, run.subjects -> r.subject ->> 'label',
+    CASE WHEN r.key = 'source' THEN run.subjects -> (r.value #>> '{}') ->> 'label' END
+FROM v2_records r
+JOIN v2_runs run ON run.clientname = r.clientname AND run.run = r.run
+WHERE r.clientname = $1 AND r.at >= $2 AND r.type <> 'manifest'
+ORDER BY r.at DESC, r.id DESC
+LIMIT $3`
 )
 
 // LoadMonitor reads everything the status engine starts from.
@@ -84,6 +120,15 @@ func (s *pgStore) LoadMonitor(ctx context.Context, now time.Time, settings monit
 		if snap.Window, err = queryStateReports(ctx, tx, monitorWindowSQL, now.Add(-settings.flapWindow), maxWindowReports); err != nil {
 			return fmt.Errorf("read recent connection reports: %w", err)
 		}
+		if snap.V2Runs, err = queryV2Runs(ctx, tx, monitorV2RunsSQL, lookback); err != nil {
+			return fmt.Errorf("read v2 runs: %w", err)
+		}
+		if snap.V2Latest, err = queryV2States(ctx, tx, monitorV2LatestSQL, lookback); err != nil {
+			return fmt.Errorf("read latest v2 states: %w", err)
+		}
+		if snap.V2Window, err = queryV2States(ctx, tx, monitorV2WindowSQL, now.Add(-settings.flapWindow), maxWindowReports); err != nil {
+			return fmt.Errorf("read recent v2 connection states: %w", err)
+		}
 		return nil
 	})
 	return snap, err
@@ -98,6 +143,58 @@ func (s *pgStore) StatusRows(ctx context.Context, clients []string) ([]clientSta
 		return err
 	})
 	return rows, err
+}
+
+// V2RunRows reads the latest v2_runs row of each named client.
+func (s *pgStore) V2RunRows(ctx context.Context, clients []string) ([]v2RunRow, error) {
+	var rows []v2RunRow
+	err := s.readOnly(ctx, func(tx *sql.Tx) error {
+		var err error
+		rows, err = queryV2Runs(ctx, tx, monitorV2RunRowsSQL, clients)
+		return err
+	})
+	return rows, err
+}
+
+// RecentRecords returns a v2 room's newest state, event and measure records
+// since a time, with labels from their run's manifest.
+func (s *pgStore) RecentRecords(ctx context.Context, client string, since time.Time, limit int) ([]recordView, error) {
+	records := make([]recordView, 0)
+	err := s.readOnly(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, recentRecordsSQL, client, since, limit)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var rec recordView
+			var at, received time.Time
+			var subject, key, cause, label, valueLabel sql.NullString
+			var value []byte
+			if err := rows.Scan(&rec.ID, &rec.ClientName, &rec.Run, &rec.Seq, &at, &received, &rec.Type, &subject,
+				&key, &value, &cause, &label, &valueLabel); err != nil {
+				return err
+			}
+			rec.At, rec.ReceivedAt = newAPITime(at), newAPITime(received)
+			rec.Subject, rec.Key, rec.Cause = nullString(subject), nullString(key), nullString(cause)
+			rec.Label, rec.ValueLabel = nullString(label), nullString(valueLabel)
+			if len(value) > 0 {
+				if err := json.Unmarshal(value, &rec.Value); err != nil {
+					return err
+				}
+			}
+			records = append(records, rec)
+		}
+		return rows.Err()
+	})
+	return records, err
+}
+
+func nullString(s sql.NullString) *string {
+	if !s.Valid {
+		return nil
+	}
+	return &s.String
 }
 
 // RecentEvents returns a room's newest non-heartbeat events since a time.
@@ -147,6 +244,44 @@ func queryStatusRows(ctx context.Context, tx *sql.Tx, query string, args ...any)
 	return out, rows.Err()
 }
 
+func queryV2Runs(ctx context.Context, tx *sql.Tx, query string, args ...any) ([]v2RunRow, error) {
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []v2RunRow
+	for rows.Next() {
+		var row v2RunRow
+		var started, statusAt sql.NullTime
+		var agent sql.NullString
+		if err := rows.Scan(&row.ClientName, &row.Run, &row.LastSeenAt, &started, &agent, &row.Subjects, &row.Status,
+			&statusAt); err != nil {
+			return nil, err
+		}
+		row.StartedTS, row.Agent, row.StatusAt = started.Time, agent.String, statusAt.Time
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+func queryV2States(ctx context.Context, tx *sql.Tx, query string, args ...any) ([]v2StateRow, error) {
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []v2StateRow
+	for rows.Next() {
+		var row v2StateRow
+		if err := rows.Scan(&row.ID, &row.ClientName, &row.Run, &row.At, &row.Subject, &row.Key, &row.Value); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
 func queryStateReports(ctx context.Context, tx *sql.Tx, query string, args ...any) ([]stateReportRow, error) {
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -173,6 +308,7 @@ var listenerPingInterval = 20 * time.Second
 type monitorSource interface {
 	LoadMonitor(ctx context.Context, now time.Time, settings monitorSettings) (monitorSnapshot, error)
 	StatusRows(ctx context.Context, clients []string) ([]clientStatusRow, error)
+	V2RunRows(ctx context.Context, clients []string) ([]v2RunRow, error)
 }
 
 // notificationConn is a connection listening on the ingest channel.
@@ -310,7 +446,7 @@ func (r *monitorRunner) session(ctx context.Context) error {
 	r.m.load(snap)
 	r.logf("avsm-api: live status: following changes (%d rooms)", r.m.info().Rooms)
 
-	pending := map[string]bool{}
+	pending, pendingV2 := map[string]bool{}, map[string]bool{}
 	fetch := time.NewTicker(statusFetchInterval)
 	defer fetch.Stop()
 	for {
@@ -320,23 +456,26 @@ func (r *monitorRunner) session(ctx context.Context) error {
 		case err := <-waitErr:
 			return fmt.Errorf("lost the change listener: %w", err)
 		case payload := <-notes:
-			r.handle(payload, pending)
+			r.handle(payload, pending, pendingV2)
 		case <-fetch.C:
-			if len(pending) == 0 {
-				continue
+			if len(pending) > 0 {
+				fetchCtx, cancelFetch := context.WithTimeout(ctx, requestTimeout)
+				rows, err := r.source.StatusRows(fetchCtx, takeNames(pending))
+				cancelFetch()
+				if err != nil {
+					return fmt.Errorf("could not read status snapshots: %w", err)
+				}
+				r.m.applyStatusRows(rows)
 			}
-			clients := make([]string, 0, len(pending))
-			for name := range pending {
-				clients = append(clients, name)
+			if len(pendingV2) > 0 {
+				fetchCtx, cancelFetch := context.WithTimeout(ctx, requestTimeout)
+				rows, err := r.source.V2RunRows(fetchCtx, takeNames(pendingV2))
+				cancelFetch()
+				if err != nil {
+					return fmt.Errorf("could not read v2 runs: %w", err)
+				}
+				r.m.applyV2Runs(rows)
 			}
-			clear(pending)
-			fetchCtx, cancelFetch := context.WithTimeout(ctx, requestTimeout)
-			rows, err := r.source.StatusRows(fetchCtx, clients)
-			cancelFetch()
-			if err != nil {
-				return fmt.Errorf("could not read status snapshots: %w", err)
-			}
-			r.m.applyStatusRows(rows)
 		}
 	}
 }
@@ -367,7 +506,17 @@ func (r *monitorRunner) receive(ctx context.Context, conn notificationConn, note
 	}
 }
 
-func (r *monitorRunner) handle(payload string, pending map[string]bool) {
+// takeNames empties a set of client names and returns them.
+func takeNames(set map[string]bool) []string {
+	names := make([]string, 0, len(set))
+	for name := range set {
+		names = append(names, name)
+	}
+	clear(set)
+	return names
+}
+
+func (r *monitorRunner) handle(payload string, pending, pendingV2 map[string]bool) {
 	var kind struct {
 		Type       string `json:"type"`
 		ClientName string `json:"clientname"`
@@ -384,6 +533,16 @@ func (r *monitorRunner) handle(payload string, pending map[string]bool) {
 	case "status":
 		if kind.ClientName != "" && kind.ClientName != monitorExcludedClient {
 			pending[kind.ClientName] = true
+		}
+	case "v2_record":
+		var n v2RecordNotice
+		if err := json.Unmarshal([]byte(payload), &n); err == nil {
+			r.m.applyV2Record(n)
+		}
+	case "v2_batch":
+		var n v2BatchNotice
+		if err := json.Unmarshal([]byte(payload), &n); err == nil && r.m.applyV2Batch(n) {
+			pendingV2[n.ClientName] = true
 		}
 	}
 }

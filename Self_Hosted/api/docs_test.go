@@ -53,7 +53,7 @@ func groupThousands(n int) string {
 
 func TestOpenAPIDocumentsLongQueryResponses(t *testing.T) {
 	spec := strings.ReplaceAll(string(openAPISpec), "\r\n", "\n") // tolerate CRLF checkouts
-	for _, path := range []string{"/api/v1/events", "/api/v1/summary", "/api/v1/heartbeats"} {
+	for _, path := range []string{"/api/v1/events", "/api/v1/summary", "/api/v1/heartbeats", "/api/v1/records", "/api/v1/runs"} {
 		section := openAPIPathSection(t, spec, path)
 		for _, needle := range []string{
 			`$ref: "#/components/parameters/Client"`,

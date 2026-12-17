@@ -142,7 +142,7 @@ Supports**, **Does Not Support** and **Not Applicable**. WCAG 2.2 removed
 | 1.4.3 Contrast (Minimum) | Supports | Theme colour pairs reach 4.5:1 (7:1 in high contrast), checked by `theme_contrast_test.dart`. `textContrastGuideline` passes on every screen in every theme. | Auto |
 | 1.4.4 Resize Text | Supports | Text size from 100% to 200% in Settings, multiplied by the operating system scale. Every screen is tested at 200% in 320 px and 1,280 px wide windows with no overflow. | Auto |
 | 1.4.5 Images of Text | Supports | No images of text. | Code |
-| 1.4.10 Reflow | Supports | On narrow windows the navigation becomes a bottom bar, the room detail opens as its own page and the filters wrap. Every screen is tested at 320 px wide with 200% text. | Auto (320 x 640 at 200%), Manual (browser zoom) |
+| 1.4.10 Reflow | Supports | Room detail opens as its own page at every width. On narrow windows, navigation moves to the bottom and filters stack. Every screen is tested at 320 px wide with 200% text. | Auto (320 x 640 at 200%), Manual (browser zoom) |
 | 1.4.11 Non-text Contrast | Supports | Status chip borders use the text colour. The focus outline is 3 px with at least 3:1 against the surfaces, and the two-tone focus ring has 9:1 between its tones. Field borders use the theme outline colour. | Auto (focus indicator contrast), Code |
 | 1.4.12 Text Spacing | Partially Supports | No text container has a fixed height, so text wraps and grows. Flutter draws its own text, so browser tools and user style sheets that override spacing do not apply to the web build. | Code, Manual |
 | 1.4.13 Content on Hover or Focus | Supports | The only hover content is Material tooltips, which repeat a button's name. Escape dismisses them and they stay while hovered. | Code, Manual |
@@ -225,8 +225,8 @@ N/A, together with the build, platform and assistive technology versions.
      Escape (dialogs, menus, tooltips). Nothing should trap focus.
    - Focus is always visible. Note any control whose focus indicator is hard
      to see, in particular the navigation and the room list.
-   - Open a room from Attention and close it again, on a wide window and on
-     a narrow one.
+   - Open a room from Attention at wide and narrow widths. Check that the
+     room heading receives focus and Back restores focus to the source row.
    - Pause and resume updates.
 2. **Screen readers.**
    - Headings: list the headings (NVDA/JAWS: Insert+F7 or H; VoiceOver: the

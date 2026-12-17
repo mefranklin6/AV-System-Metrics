@@ -5,13 +5,15 @@ import '../../state/live_state.dart';
 import '../../state/settings_state.dart';
 import '../../status/format.dart';
 import '../clock.dart';
+import '../navigation.dart';
 import '../widgets/common.dart';
+import '../widgets/monitoring_list.dart';
 
-/// Every event the server accepts (heartbeats excluded), as it arrives.
 class LiveFeedScreen extends StatefulWidget {
-  const LiveFeedScreen({super.key, required this.onOpenRoom});
+  const LiveFeedScreen({super.key, required this.onOpenRoom, required this.headingFocus});
 
-  final ValueChanged<String> onOpenRoom;
+  final OpenRoom onOpenRoom;
+  final FocusNode headingFocus;
 
   @override
   State<LiveFeedScreen> createState() => _LiveFeedScreenState();
@@ -23,64 +25,68 @@ class _LiveFeedScreenState extends State<LiveFeedScreen> {
   @override
   Widget build(BuildContext context) {
     final live = context.watch<LiveState>();
-    final t = TimeText(
+    final time = TimeText(
       context.watch<NowClock>().now,
       use24Hour: context.select<SettingsState, bool>((s) => s.use24Hour),
     );
-    final q = _query.trim().toLowerCase();
-    final events = q.isEmpty
+    final query = _query.trim().toLowerCase();
+    final events = query.isEmpty
         ? live.feed
-        : live.feed
-              .where(
-                (e) =>
-                    e.clientName.toLowerCase().contains(q) ||
-                    e.metric.toLowerCase().contains(q) ||
-                    e.action.toLowerCase().contains(q),
-              )
-              .toList();
-    final muted = TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant);
+        : live.feed.where((event) {
+            final text = activityText(event);
+            return event.clientName.toLowerCase().contains(query) ||
+                text.name.toLowerCase().contains(query) ||
+                text.what.toLowerCase().contains(query);
+          }).toList();
 
-    return ListView(
-      padding: const EdgeInsets.all(16),
-      children: [
-        const Heading('Live feed'),
-        const SizedBox(height: 4),
-        Text(
-          'Events received since the dashboard connected, newest first (at most 500). '
-          'Heartbeats are not shown.',
-          style: muted,
-        ),
-        const SizedBox(height: 12),
-        SizedBox(
-          width: 320,
-          child: SearchField(
-            label: 'Filter by room, device, or action',
-            onChanged: (v) => setState(() => _query = v),
+    return MonitoringList(
+      title: 'Live feed',
+      headingFocus: widget.headingFocus,
+      controls: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          MonitoringFilters(
+            children: [
+              SearchField(
+                label: 'Filter by room, device, or action',
+                onChanged: (value) => setState(() => _query = value),
+              ),
+            ],
           ),
-        ),
-        const SizedBox(height: 12),
-        if (events.isEmpty)
-          EmptyState(
-            icon: Icons.bolt,
-            text: live.feed.isEmpty ? 'No events yet.' : 'No events match.',
-          )
-        else
-          Card(
-            child: Column(
-              children: [
-                for (final (i, e) in events.indexed) ...[
-                  if (i > 0) const Divider(),
-                  ListTile(
-                    title: Text('${e.clientName}: ${e.metric}'),
-                    subtitle: Text('${e.action} · ${t.clock(e.receivedAt)}'),
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () => widget.onOpenRoom(e.clientName),
-                  ),
-                ],
-              ],
-            ),
+          const SizedBox(height: 8),
+          const Text('Up to 500 events since connecting, newest first. Heartbeats are excluded.'),
+        ],
+      ),
+      count: events.length,
+      rowIndices: {for (final (index, event) in events.indexed) ObjectKey(event): index},
+      rowBuilder: (context, index) {
+        final event = events[index];
+        final text = activityText(event);
+        return RoomLink(
+          key: ObjectKey(event),
+          name: event.clientName,
+          onOpen: widget.onOpenRoom,
+          builder: (focus, open) => Column(
+            children: [
+              const Divider(height: 1),
+              ListTile(
+                focusNode: focus,
+                onTap: open,
+                title: IconLabel(
+                  Icons.schedule,
+                  '${time.clock(event.receivedAt)} · ${event.clientName}',
+                ),
+                subtitle: Text('${text.name} · ${text.what}'),
+                trailing: const Icon(Icons.chevron_right),
+              ),
+            ],
           ),
-      ],
+        );
+      },
+      empty: EmptyState(
+        icon: Icons.bolt,
+        text: live.feed.isEmpty ? 'No events yet.' : 'No events match.',
+      ),
     );
   }
 }

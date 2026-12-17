@@ -17,6 +17,45 @@ void main() {
     expect(formatPeriod(const Duration(hours: -1)), '0 seconds');
   });
 
+  test('activity text states what a room reported', () {
+    LiveRecord record(Map<String, Object?> j) => LiveRecord.fromJson(JsonReader(j));
+    expect(
+      activityText(LiveEvent.fromJson(JsonReader(eventJson('A', 'Projector 1', 'Disconnected')))),
+      (name: 'Projector 1', what: 'Disconnected'),
+    );
+    expect(activityText(record(recordJson('A', 'room', 'power', 'warming'))), (
+      name: 'Room',
+      what: 'power: warming',
+    ));
+    expect(
+      activityText(
+        record(recordJson('A', 'projector-1', 'comms', 'offline', label: 'Projector 1')),
+      ),
+      (name: 'Projector 1', what: 'comms: offline'),
+    );
+    expect(
+      activityText(
+        record(
+          recordJson('A', 'main-display', 'source', 'pc', label: 'Main Display', valueLabel: 'PC'),
+        ),
+      ),
+      (name: 'Main Display', what: 'source: PC'),
+    );
+    expect(activityText(record(recordJson('A', 'mic-1', 'mute', true))).what, 'mute: yes');
+    expect(
+      activityText(record(recordJson('A', 'mic-1', 'level', -18.0, type: 'measure'))).what,
+      'level: -18',
+    );
+    expect(
+      activityText(record(recordJson('A', 'mic-1', 'level', 31.5, type: 'measure'))).what,
+      'level: 31.5',
+    );
+    expect(activityText(record(recordJson('A', 'help', 'pressed', null, type: 'event'))), (
+      name: 'help',
+      what: 'pressed',
+    ));
+  });
+
   test('times are local and relative to now', () {
     final t = TimeText(now);
     expect(t.clock(now.subtract(const Duration(minutes: 30)).toUtc()), '1:30 PM');
@@ -106,6 +145,17 @@ void main() {
       for (final p in ['online', 'offline', 'no_heartbeats']) presenceLabel(p),
       for (final s in ['declared', 'observed', 'assumed']) intervalText(60, s),
       stateText(null, t),
+      ...[
+        for (final r in [
+          recordJson('A', 'room', 'power', 'on'),
+          recordJson('A', 'mic-1', 'mute', false),
+          recordJson('A', 'main-display', 'source', 'pc', valueLabel: 'PC'),
+        ])
+          ...() {
+            final text = activityText(LiveRecord.fromJson(JsonReader(r)));
+            return [text.name, text.what];
+          }(),
+      ],
       stateText(StateValue(state: 'Disconnected', since: now.toUtc(), source: 'snapshot'), t),
       (ChangeSummary()
             ..wentOffline = 2

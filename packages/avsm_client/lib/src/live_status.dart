@@ -64,8 +64,8 @@ class RoomDetail {
   ClientStatus? client;
   final Map<String, DeviceStatus> devices = SplayTreeMap();
 
-  /// Newest first, at most [maxEvents].
-  final List<LiveEvent> events = [];
+  /// Events and records, newest first, at most [maxEvents].
+  final List<Activity> events = [];
   static const int maxEvents = 100;
 
   StreamPosition? _position;
@@ -113,7 +113,7 @@ class LiveStatusSync {
   final Map<String, ClientStatus> _clients = SplayTreeMap();
   final Map<String, AttentionItem> _attention = {};
   final Map<String, RoomDetail> _rooms = {};
-  final List<LiveEvent> _feed = [];
+  final List<Activity> _feed = [];
 
   /// Every room by name, in code point order.
   Map<String, ClientStatus> get clients => UnmodifiableMapView(_clients);
@@ -121,8 +121,9 @@ class LiveStatusSync {
   /// Open attention items by id.
   Map<String, AttentionItem> get attention => UnmodifiableMapView(_attention);
 
-  /// Events received on the stream since it opened, newest first.
-  List<LiveEvent> get feed => UnmodifiableListView(_feed);
+  /// Events and records received on the stream since it opened, newest
+  /// first.
+  List<Activity> get feed => UnmodifiableListView(_feed);
 
   MonitorInfo? get monitor => _monitor;
   MonitorInfo? _monitor;
@@ -270,7 +271,7 @@ class LiveStatusSync {
         ..addEntries(s.devices.map((d) => MapEntry(d.name, d)));
       detail.events
         ..clear()
-        ..addAll(s.recentEvents.take(RoomDetail.maxEvents));
+        ..addAll(s.recentActivity.take(RoomDetail.maxEvents));
       _setMonitor(s.monitor, s.position);
       _catchUp(s.position);
     } on ApiException catch (e) {
@@ -445,8 +446,10 @@ class LiveStatusSync {
             detail.devices[device.name] = device;
           }
         }
-      case 'event':
-        final event = LiveEvent.fromJson(m.data);
+      case 'event' || 'record':
+        final Activity event = m.type == 'event'
+            ? LiveEvent.fromJson(m.data)
+            : LiveRecord.fromJson(m.data);
         final feedAt = _feedAt;
         if (feedAt == null || _newer(feedAt, m.position) || !feedAt.sameInstance(m.position)) {
           _feedAt = m.position;

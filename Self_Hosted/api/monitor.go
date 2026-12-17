@@ -19,7 +19,9 @@ import (
 // metric that reports Connected or Disconnected, or that a heartbeat status
 // snapshot lists. Started and Stopped are read as power only for those
 // metrics and for the system power names of Implementation_Guide.md, because
-// programs also use them for mutes and sources.
+// programs also use them for mutes and sources. A source name with Started
+// (Source - <name> and the other prefixes below) is the source on the room's
+// main display until another source starts, it stops, or system power stops.
 
 const (
 	// monitorExcludedClient is the server's own lifecycle client.
@@ -104,6 +106,52 @@ func isSystemPowerMetric(metric string) bool {
 		strings.HasPrefix(m, "system power - ") || strings.HasPrefix(m, "system - ")
 }
 
+// sourcePrefixes are the source forms of Implementation_Guide.md, the same
+// defaults as the Metrics Visualizer's Source prefixes. Spaces in a prefix
+// are optional in the metric, and case is ignored.
+var sourcePrefixes = [][]string{{"source", "-"}, {"source:"}, {"source", "select:"}, {"input", "-"}, {"input:"}}
+
+// sourceName returns the source a metric names, or false.
+func sourceName(metric string) (string, bool) {
+	for _, parts := range sourcePrefixes {
+		rest := strings.TrimSpace(metric)
+		matched := true
+		for _, part := range parts {
+			if len(rest) < len(part) || !strings.EqualFold(rest[:len(part)], part) {
+				matched = false
+				break
+			}
+			rest = strings.TrimLeft(rest[len(part):], " \t")
+		}
+		if name := strings.Join(strings.Fields(rest), " "); matched && name != "" {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+// sourceState is the source on the room's main display.
+type sourceState struct {
+	name       string    // "" for none or unknown
+	since      time.Time // event time of the report that set name
+	lastReport time.Time
+	origin     string // sourceEvent or sourceSnapshot
+}
+
+// apply records a report of name ("" for none) and reports whether it
+// changed. Older reports never move it backwards.
+func (s *sourceState) apply(name string, at time.Time, origin string) bool {
+	if !s.lastReport.IsZero() && at.Before(s.lastReport) {
+		return false
+	}
+	s.lastReport = at
+	if name == s.name {
+		return false
+	}
+	s.name, s.since, s.origin = name, at, origin
+	return true
+}
+
 // stateValue is the current value of one state (connection, power).
 type stateValue struct {
 	State      string    // "" when unknown
@@ -141,10 +189,13 @@ type deviceState struct {
 	reports        []connectionReport
 	hasConnection  bool // has reported Connected or Disconnected
 	inSnapshot     bool // listed in the latest status snapshot
+	declared       bool // a v2 manifest declares it a device
 	lastPowerEvent time.Time
 }
 
-func (d *deviceState) visible() bool { return d.hasConnection || d.inSnapshot }
+// visible reports whether the device is listed. A v1 name is a device only
+// once it has a connection state; a v2 manifest says so directly.
+func (d *deviceState) visible() bool { return d.hasConnection || d.inSnapshot || d.declared }
 
 // addReport keeps a connection report inside the window, once per event.
 func (d *deviceState) addReport(r connectionReport) {
@@ -198,10 +249,19 @@ type roomState struct {
 	statusAt         time.Time
 	statusEventTime  time.Time
 	systemPower      stateValue
-	devices          map[string]*deviceState
-	offline          bool
-	returns          []time.Time // when the room came back online
-	view             clientView  // last published summary, for change detection
+	// powerChangedAt is the event time of the newest system power change
+	// known to be a change: from an event, or between two known states.
+	powerChangedAt time.Time
+	source         sourceState
+	devices        map[string]*deviceState
+	offline        bool
+	returns        []time.Time // when the room came back online
+	view           clientView  // last published summary, for change detection
+	// contract is the ingest contract version the room last reported with:
+	// 1, 2, or 0 before its first report.
+	contract   int
+	v2Run      string               // the current run of a v2 room
+	v2Subjects map[string]v2Subject // that run's manifest, by subject ID
 }
 
 func newRoomState(name string) *roomState {
@@ -232,6 +292,32 @@ func (r *roomState) interval() (time.Duration, string) {
 
 func (s monitorSettings) offlineAfter(interval time.Duration) time.Duration {
 	return max(offlineIntervalMultiple*interval, s.offlineMin)
+}
+
+// applySystemPower applies a system power report. A snapshot's first
+// report of a state only says the state held by then, so it does not count
+// as a change.
+func (r *roomState) applySystemPower(state string, at time.Time, origin string) {
+	known := r.systemPower.State != ""
+	if r.systemPower.apply(state, at, origin) && (origin == sourceEvent || known) {
+		r.powerChangedAt = at
+	}
+}
+
+// mainSourceView is the source on the main display, or nil when there is
+// none or it is unknown. A source selected before system power last
+// changed belongs to an earlier session (power went off after it, and may
+// have come back on), and so does one selected before power was reported
+// off.
+func (r *roomState) mainSourceView() *stateView {
+	s := r.source
+	if s.name == "" || r.powerChangedAt.After(s.since) {
+		return nil
+	}
+	if r.systemPower.State == actionStopped && r.systemPower.Since.After(s.since) {
+		return nil
+	}
+	return &stateView{State: s.name, Since: newAPITime(s.since), Source: s.origin}
 }
 
 // presence evaluates the room at now.
@@ -294,8 +380,10 @@ type deviceCounts struct {
 // clientView is a room's summary in /api/v1/status/clients.
 type clientView struct {
 	ClientName     string       `json:"clientname"`
+	Contract       int          `json:"contract"`
 	Presence       presenceView `json:"presence"`
 	SystemPower    *stateView   `json:"system_power"`
+	MainSource     *stateView   `json:"main_source"`
 	Devices        deviceCounts `json:"devices"`
 	AttentionCount int          `json:"attention_count"`
 	ClientVersion  *string      `json:"client_version"`
@@ -308,11 +396,12 @@ type clientView struct {
 // are not worth a change message.
 func (v clientView) sameExceptLastSeen(o clientView) bool {
 	p, q := v.Presence, o.Presence
-	return v.ClientName == o.ClientName &&
+	return v.ClientName == o.ClientName && v.Contract == o.Contract &&
 		p.State == q.State && p.HeartbeatIntervalSeconds == q.HeartbeatIntervalSeconds &&
 		p.IntervalSource == q.IntervalSource && p.OfflineAfterSeconds == q.OfflineAfterSeconds &&
 		(p.LastHeartbeatAt == nil) == (q.LastHeartbeatAt == nil) &&
-		sameStateView(v.SystemPower, o.SystemPower) && v.Devices == o.Devices &&
+		sameStateView(v.SystemPower, o.SystemPower) && sameStateView(v.MainSource, o.MainSource) &&
+		v.Devices == o.Devices &&
 		v.AttentionCount == o.AttentionCount && sameString(v.ClientVersion, o.ClientVersion) &&
 		sameTime(v.ProgramStart, o.ProgramStart) && (v.StatusAt == nil) == (o.StatusAt == nil)
 }
@@ -435,6 +524,7 @@ func attentionID(kind, client, device string) string {
 // Change message types, published to the live stream.
 const (
 	changeEvent     = "event"
+	changeRecord    = "record"
 	changeClient    = "client"
 	changeDevice    = "device"
 	changeAttention = "attention"
@@ -522,6 +612,11 @@ type monitorSnapshot struct {
 	Latest []stateReportRow
 	// Connection reports inside the repeated-changes window.
 	Window []stateReportRow
+	// Each v2 room's latest run, the latest power, comms and source state
+	// per subject in that run, and comms states inside the window.
+	V2Runs   []v2RunRow
+	V2Latest []v2StateRow
+	V2Window []v2StateRow
 }
 
 // statusSnapshot is the shape ingest stores in client_status.status.
@@ -530,6 +625,8 @@ type statusSnapshot struct {
 		Connection string `json:"connection"`
 		Power      string `json:"power"`
 	} `json:"devices"`
+	// MainSource comes only from rooms that report with ingest contract v2.
+	MainSource *string `json:"main_source"`
 }
 
 // ---- Engine ----
@@ -596,6 +693,7 @@ func (m *monitor) load(snap monitorSnapshot) {
 		}
 		room.lastSeen = row.LastSeenAt
 		room.lastHeartbeat = row.LastHeartbeatAt
+		room.contract = 1
 		rooms[row.ClientName] = room
 	}
 	for _, report := range snap.Latest {
@@ -613,6 +711,7 @@ func (m *monitor) load(snap monitorSnapshot) {
 			m.applyStatusRow(room, row, nil)
 		}
 	}
+	m.loadV2(rooms, snap, cutoff, now)
 	m.rooms = rooms
 	for id, item := range m.attention {
 		if rooms[item.ClientName] == nil {
@@ -645,14 +744,11 @@ func (m *monitor) applyEvent(n eventNotice) {
 	now := m.now()
 	var changes []monitorChange
 	m.mu.Lock()
-	room := m.rooms[n.ClientName]
-	if room == nil {
-		room = newRoomState(n.ClientName)
-		m.rooms[n.ClientName] = room
-	}
+	room := m.roomLocked(n.ClientName)
 	if received.After(room.lastSeen) {
 		room.lastSeen = received
 	}
+	room.useV1()
 	if n.Action == "Heartbeat" {
 		room.observeHeartbeat(received)
 	} else {
@@ -699,8 +795,16 @@ func (m *monitor) applyReport(room *roomState, metric, action string, at time.Ti
 			return d
 		}
 	case actionStarted, actionStopped:
+		if name, ok := sourceName(metric); ok {
+			if action == actionStarted {
+				room.source.apply(name, at, sourceEvent)
+			} else if strings.EqualFold(name, room.source.name) {
+				room.source.apply("", at, sourceEvent)
+			}
+			return nil
+		}
 		if isSystemPowerMetric(metric) {
-			room.systemPower.apply(action, at, sourceEvent)
+			room.applySystemPower(action, at, sourceEvent)
 			return nil
 		}
 		d := room.device(metric)
@@ -722,11 +826,11 @@ func (m *monitor) applyStatusRows(rows []clientStatusRow) {
 		if row.ClientName == monitorExcludedClient {
 			continue
 		}
-		room := m.rooms[row.ClientName]
-		if room == nil {
-			room = newRoomState(row.ClientName)
-			m.rooms[row.ClientName] = room
+		room := m.roomLocked(row.ClientName)
+		if room.contract == 2 && !row.LastSeenAt.After(room.lastSeen) {
+			continue // the room moved to v2; this row is older
 		}
+		room.useV1()
 		if row.LastSeenAt.After(room.lastSeen) {
 			room.lastSeen = row.LastSeenAt
 		}
@@ -757,11 +861,14 @@ func (m *monitor) applyStatusRow(room *roomState, row clientStatusRow, changes *
 	}
 	at := row.StatusEventTimestamp
 	room.statusEventTime = at
+	if snap.MainSource != nil {
+		room.source.apply(*snap.MainSource, at, sourceSnapshot)
+	}
 	listed := map[string]bool{}
 	for name, entry := range snap.Devices {
 		if isSystemPowerMetric(name) {
 			if entry.Power != "" {
-				room.systemPower.apply(entry.Power, at, sourceSnapshot)
+				room.applySystemPower(entry.Power, at, sourceSnapshot)
 			}
 			continue
 		}
@@ -929,7 +1036,9 @@ func (m *monitor) clientViewLocked(room *roomState, now time.Time) clientView {
 			IntervalSource:           source,
 			OfflineAfterSeconds:      int64(m.settings.offlineAfter(interval) / time.Second),
 		},
+		Contract:    room.contract,
 		SystemPower: newStateView(room.systemPower),
+		MainSource:  room.mainSourceView(),
 	}
 	if !room.lastHeartbeat.IsZero() {
 		t := newAPITime(room.lastHeartbeat)

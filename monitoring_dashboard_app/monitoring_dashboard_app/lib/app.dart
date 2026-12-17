@@ -8,6 +8,8 @@ import 'state/settings_state.dart';
 import 'ui/clock.dart';
 import 'ui/navigation.dart';
 import 'ui/shell.dart';
+import 'ui/screens/room_detail_screen.dart';
+import 'ui/widgets/freshness_bar.dart';
 import 'ui/sign_in_screen.dart';
 import 'ui/theme/app_theme.dart';
 import 'ui/theme/motion.dart';
@@ -40,13 +42,20 @@ class DashboardApp extends StatefulWidget {
 
 class _DashboardAppState extends State<DashboardApp> with WidgetsBindingObserver {
   late final NowClock _clock = widget.clock ?? NowClock();
+  final _backDispatcher = RootBackButtonDispatcher();
+  late final DashboardHistory _history = DashboardHistory();
   bool _platformReducesMotion = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    widget.session.addListener(_resetHistory);
     _platformReducesMotion = _readPlatformReduceMotion();
+  }
+
+  void _resetHistory() {
+    if (widget.session.stage != SessionStage.signedIn) _history.reset();
   }
 
   static bool _readPlatformReduceMotion() =>
@@ -61,12 +70,16 @@ class _DashboardAppState extends State<DashboardApp> with WidgetsBindingObserver
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    widget.session.removeListener(_resetHistory);
+    _history.dispose();
     if (widget.clock == null) _clock.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    _history.builder = (_) =>
+        _Gate(liveFactory: widget.liveFactory, signIn: widget.signIn, history: _history);
     return MultiProvider(
       providers: [
         ChangeNotifierProvider<SettingsState>.value(value: widget.settings),
@@ -76,7 +89,7 @@ class _DashboardAppState extends State<DashboardApp> with WidgetsBindingObserver
       child: Consumer<SettingsState>(
         builder: (context, s, _) {
           final reduceMotion = s.reduceMotion || _platformReducesMotion;
-          return MaterialApp(
+          return MaterialApp.router(
             title: 'AV Monitoring Dashboard',
             debugShowCheckedModeBanner: false,
             themeMode: s.themeMode,
@@ -103,7 +116,9 @@ class _DashboardAppState extends State<DashboardApp> with WidgetsBindingObserver
                 ),
               );
             },
-            home: _Gate(liveFactory: widget.liveFactory, signIn: widget.signIn),
+            routerDelegate: _history,
+            routeInformationParser: const DashboardRouteParser(),
+            backButtonDispatcher: _backDispatcher,
           );
         },
       ),
@@ -114,10 +129,11 @@ class _DashboardAppState extends State<DashboardApp> with WidgetsBindingObserver
 /// Sign-in until there is a session; then the dashboard, with live state
 /// and navigation that last for that session only.
 class _Gate extends StatelessWidget {
-  const _Gate({required this.liveFactory, required this.signIn});
+  const _Gate({required this.liveFactory, required this.signIn, required this.history});
 
   final LiveFactory liveFactory;
   final Widget signIn;
+  final DashboardHistory history;
 
   @override
   Widget build(BuildContext context) {
@@ -128,13 +144,17 @@ class _Gate extends StatelessWidget {
           body: Center(child: CircularProgressIndicator(semanticsLabel: 'Checking your session')),
         );
       case SessionStage.signedOut:
-        return signIn;
+        return Navigator(
+          key: history.signedOutNavigator,
+          pages: [MaterialPage<void>(child: signIn)],
+          onDidRemovePage: (_) {},
+        );
       case SessionStage.signedIn:
         return MultiProvider(
           key: ValueKey(session.generation),
           providers: [
             ChangeNotifierProvider<LiveState>(create: (_) => liveFactory(session.client!)),
-            ChangeNotifierProvider<NavigationState>(create: (_) => NavigationState()),
+            ChangeNotifierProvider<DashboardHistory>.value(value: history),
           ],
           child: const _SessionNavigator(),
         );
@@ -142,8 +162,8 @@ class _Gate extends StatelessWidget {
   }
 }
 
-/// The signed-in pages get their own navigator, so pages opened from the
-/// shell (a room on a phone) see this session's state and close with it.
+/// The route stack lives inside the session providers, so expiry removes
+/// room details and their subscriptions along with the signed-in shell.
 class _SessionNavigator extends StatefulWidget {
   const _SessionNavigator();
 
@@ -152,14 +172,47 @@ class _SessionNavigator extends StatefulWidget {
 }
 
 class _SessionNavigatorState extends State<_SessionNavigator> {
-  final _navigator = GlobalKey<NavigatorState>();
+  late final _live = context.read<LiveState>();
+  String? _openRoom;
 
   @override
-  Widget build(BuildContext context) => NavigatorPopHandler<Object?>(
-    onPopWithResult: (_) => _navigator.currentState?.maybePop(),
-    child: Navigator(
-      key: _navigator,
-      onGenerateRoute: (_) => MaterialPageRoute<void>(builder: (_) => const AppShell()),
-    ),
-  );
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final name = context.watch<DashboardHistory>().room?.name;
+    if (_openRoom == name) return;
+    if (_openRoom case final previous?) _live.closeRoom(previous);
+    _openRoom = name;
+    if (name != null) _live.openRoom(name);
+  }
+
+  @override
+  void dispose() {
+    if (_openRoom case final previous?) _live.closeRoom(previous);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final history = context.watch<DashboardHistory>();
+    final room = history.room;
+    return Navigator(
+      key: history.signedInNavigator,
+      pages: [
+        const MaterialPage<void>(key: ValueKey('dashboard'), child: AppShell()),
+        if (room != null)
+          MaterialPage<void>(
+            key: ValueKey(history.roomKey),
+            child: RoomDetailPage(
+              name: room.name,
+              origin: room.origin,
+              freshness: const FreshnessBar(),
+              onBack: history.backFromRoom,
+            ),
+          ),
+      ],
+      onDidRemovePage: (page) {
+        if (page.key == ValueKey(history.roomKey)) history.closeRoom();
+      },
+    );
+  }
 }

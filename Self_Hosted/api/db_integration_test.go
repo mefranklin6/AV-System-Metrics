@@ -149,7 +149,7 @@ VALUES ($1, $2, $3, $4, $5, gen_random_uuid(), $6, '192.0.2.44')`,
 		if err != nil {
 			t.Fatalf("second provision: %v", err)
 		}
-		if second.roleCreated || second.authRoleCreated || strings.Join(second.indexes, ",") != "idx_metric_events_activity_ts present,idx_metric_events_heartbeat_client_ts present,idx_metric_events_state_client_metric_ts present" {
+		if second.roleCreated || second.authRoleCreated || strings.Join(second.indexes, ",") != "idx_metric_events_activity_ts present,idx_metric_events_heartbeat_client_ts present,idx_metric_events_state_client_metric_ts present,idx_v2_records_at present,idx_v2_records_comms_at present" {
 			t.Fatalf("second run summary = %s (first %s)", second, first)
 		}
 		// Simulate an interrupted CREATE INDEX CONCURRENTLY.
@@ -235,6 +235,12 @@ VALUES ('x', 'x', now(), 'x', 'x', gen_random_uuid(), now(), '127.0.0.1')`,
 			`SELECT source_ip FROM metric_events LIMIT 1`,
 			`SELECT sort_key FROM metric_events LIMIT 1`,
 			`SELECT * FROM metric_events LIMIT 1`,
+			`SELECT source_ip FROM v2_records LIMIT 1`,
+			`SELECT * FROM v2_records LIMIT 1`,
+			`DELETE FROM v2_records`,
+			`UPDATE v2_runs SET agent = 'x'`,
+			`DELETE FROM v2_contact`,
+			`INSERT INTO v2_contact VALUES ('x', now(), 1)`,
 			`CREATE TABLE public.api_should_not_exist (id int)`,
 			`CREATE TEMP TABLE api_should_not_exist (id int)`,
 			`CREATE SCHEMA api_should_not_exist`,
@@ -323,6 +329,10 @@ VALUES ('x', 'x', now(), 'x', 'x', gen_random_uuid(), now(), '127.0.0.1')`,
 
 	t.Run("live status loads, listens, and uses the state index", func(t *testing.T) {
 		liveTestDatabase(ctx, t, admin, reader, readerDSN(t, adminDSN, password), prefix, roomA, roomC, base)
+	})
+
+	t.Run("v2 records, runs and live status", func(t *testing.T) {
+		v2TestDatabase(ctx, t, admin, reader, readerDSN(t, adminDSN, password), prefix)
 	})
 
 	t.Run("HTTP pagination walks every event exactly once", func(t *testing.T) {

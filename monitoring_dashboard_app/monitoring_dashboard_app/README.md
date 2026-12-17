@@ -24,6 +24,7 @@ others) that report to the self-hosted AV System Metrics server.
 
 | Screen | Shows |
 | --- | --- |
+| Home | Room presence, device counts, and open issues by type |
 | Attention | Rooms that stopped reporting, devices that are disconnected, and rooms or devices that changed state repeatedly |
 | Rooms | Every room by building, with its presence, device counts and attention items |
 | Room detail | Each device's connection and power state and how long it has had it, the room's attention items and its recent events |
@@ -60,9 +61,15 @@ Your network must be inside the server's `DASHBOARD_ALLOWED_NET` (or
 
 ## Screens
 
+### Home
+
+Home opens after sign-in. A bar chart shows online and offline rooms and
+rooms with unknown presence. The page also shows reported and disconnected devices and open
+issues by type. Use **View rooms** or **View attention** to investigate.
+
 ### Attention
 
-The home screen. It lists every open attention item:
+Lists every open attention item:
 
 - **Room offline**: the room has not reported for longer than its usual
   interval allows.
@@ -71,14 +78,20 @@ The home screen. It lists every open attention item:
 - **Repeated changes**: a device, or the room itself, changed state many
   times within a short window.
 
-Each item shows the server's summary, then the facts in your local time:
-since when, how many changes, the last report. Filter by kind or building,
-or search by room or device. **Open** *room* shows the room.
+Each row shows the room, device when available, issue type, and timing.
+**Issue details** reveals the server's summary and supporting facts in your
+local time. Filter by issue type or building, or search by room or device.
+**Open** followed by the room name opens the room.
 
 ### Rooms
 
 Rooms are grouped by building. The building is the first part of the room
 name, up to a space, dash, underscore, dot or digit (`SCI-101` is in `SCI`).
+Select a building heading to collapse or expand its rooms, or use **Expand all**
+and **Collapse all** for the current results. Searches and
+status filters open matching groups so the results are easy to find.
+Each room shows system power next to its presence, and the source on its main
+display when the room reports one.
 
 - Show all rooms, only rooms with attention items, or only offline rooms.
 - Order by "needs attention first" or by name.
@@ -86,20 +99,22 @@ name, up to a space, dash, underscore, dot or digit (`SCI-101` is in `SCI`).
 
 ### Room detail
 
-On a wide window the room opens beside the list. On a phone it opens as its
-own page. It starts with a one-sentence summary ("Online. 2 devices, 1
-disconnected. 2 attention items."), then lists:
+Room detail opens as a dedicated page at every window size. **Back to
+Attention**, **Back to Rooms**, or **Back to Live feed** returns to the
+originating list with its filters and scroll position. Browser Back and
+Forward also work within the signed-in session.
 
-1. The room: presence, last report, usual report interval, system power and
-   the client version.
-2. Its attention items.
-3. Its devices, with connection and power state and the time each began.
-4. Its last 100 events.
+The detail starts with the room's presence, last report, system power, main
+display source (when reported), and open issues. Devices follow with connection and power state (On or Off) and the time
+each began, then up to 100 recent events. Expand **Room information** for
+reporting intervals and client metadata.
 
 ### Live feed
 
 Every event the server receives, except heartbeats, as it arrives. Filter by
-room, device or action.
+room, device or action. Rooms that report with ingest contract v2 show each
+record as the name it concerns and what it reported, such as
+`Main Display · source: Lectern PC` or `Projector · comms: offline`.
 
 ## Live updates
 
@@ -107,7 +122,7 @@ The bar at the top of every screen shows whether the data is current:
 
 | Status | Meaning |
 | --- | --- |
-| Live | Connected to the server. "Updated" shows the last time the server confirmed the connection. |
+| Live | Connected to the server. "Last server contact" shows when the server last confirmed the connection. |
 | Connecting… / Reconnecting… | Waiting for the server. The screens keep the last data they received. |
 | Paused | You paused updates. The screens stay as they were until you resume. |
 | Not connected | Your session ended. Sign in again. |

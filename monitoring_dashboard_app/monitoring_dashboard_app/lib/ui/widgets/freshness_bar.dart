@@ -39,7 +39,11 @@ class FreshnessBar extends StatelessWidget {
           children: [
             Semantics(liveRegion: true, container: true, child: chip),
             Text(detail, style: TextStyle(color: cs.onSurfaceVariant)),
-            if (serverNote != null) Text(serverNote, style: TextStyle(color: cs.onSurface)),
+            if (serverNote != null)
+              Semantics(
+                liveRegion: true,
+                child: Text(serverNote, style: TextStyle(color: cs.onSurface)),
+              ),
             live.paused
                 ? FilledButton.tonalIcon(
                     onPressed: live.resume,
@@ -69,7 +73,7 @@ class FreshnessBar extends StatelessWidget {
       );
     }
     final heard = live.lastHeardAt;
-    final updated = heard == null ? '' : 'Updated ${t.clockSeconds(heard)}';
+    final updated = heard == null ? '' : 'Last server contact ${t.clockSeconds(heard)}';
     return switch (live.link) {
       LinkState.live => (
         const StatusChip(label: 'Live', icon: Icons.sensors, tone: Tone.good),
@@ -81,7 +85,9 @@ class FreshnessBar extends StatelessWidget {
       ),
       LinkState.reconnecting => (
         const StatusChip(label: 'Reconnecting…', icon: Icons.sync_disabled, tone: Tone.attention),
-        heard == null ? '' : 'Last update ${t.clockSeconds(heard)}; showing the last known status',
+        heard == null
+            ? ''
+            : 'Last server contact ${t.clockSeconds(heard)}; showing the last known status',
       ),
       LinkState.signedOut || LinkState.stopped => (
         const StatusChip(label: 'Not connected', icon: Icons.cloud_off, tone: Tone.alert),

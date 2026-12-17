@@ -15,8 +15,11 @@ Map<String, Object?> clientJson(
   String presence = 'online',
   int disconnected = 0,
   int attention = 0,
+  String? mainSource,
+  int contract = 1,
 }) => {
   'clientname': name,
+  'contract': contract,
   'presence': {
     'state': presence,
     'last_seen_at': t1,
@@ -26,6 +29,9 @@ Map<String, Object?> clientJson(
     'offline_after_seconds': 180,
   },
   'system_power': {'state': 'Started', 'since': t0, 'source': 'event'},
+  'main_source': mainSource == null
+      ? null
+      : {'state': mainSource, 'since': t1, 'source': 'snapshot'},
   'devices': {'total': 1, 'connected': 1 - disconnected, 'disconnected': disconnected},
   'attention_count': attention,
   'client_version': 'extron-python/2.2.0',
@@ -62,6 +68,32 @@ Map<String, Object?> eventJson(String room, String metric, String action, {int i
   'received_at': t2,
 };
 
+Map<String, Object?> recordJson(
+  String room,
+  String subject,
+  String key,
+  Object? value, {
+  int id = 1,
+  String type = 'state',
+  String? label,
+  String? valueLabel,
+  String at = t1,
+}) => {
+  'id': id,
+  'clientname': room,
+  'run': '6f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f',
+  'seq': id,
+  'at': at,
+  'received_at': t2,
+  'type': type,
+  'subject': subject,
+  'label': label,
+  'key': key,
+  'value': value,
+  'value_label': valueLabel,
+  'cause': null,
+};
+
 Map<String, Object?> clientsResponse(String position, List<Map<String, Object?>> clients) => {
   'server_time': t2,
   'monitor': monitorJson(),
@@ -81,6 +113,7 @@ Map<String, Object?> roomResponse(
   String room, {
   List<Map<String, Object?>> devices = const [],
   List<Map<String, Object?>> events = const [],
+  List<Map<String, Object?>> records = const [],
 }) => {
   'server_time': t2,
   'monitor': monitorJson(),
@@ -89,4 +122,5 @@ Map<String, Object?> roomResponse(
   'devices': devices,
   'attention': <Object?>[],
   'recent_events': events,
+  'recent_records': records,
 };

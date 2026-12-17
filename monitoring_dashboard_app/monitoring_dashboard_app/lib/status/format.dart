@@ -100,6 +100,30 @@ String intervalText(int seconds, String source) {
   };
 }
 
+/// What a room reported, as the name it concerns and what it said: an
+/// event's metric and action, or a record's label (or subject) and its key
+/// and value. A record's cause is left out.
+({String name, String what}) activityText(Activity a) => switch (a) {
+  LiveEvent e => (name: e.metric, what: e.action),
+  LiveRecord r => (
+    name: r.label ?? (r.subject == 'room' ? 'Room' : r.subject ?? r.type),
+    what: _recordWhat(r),
+  ),
+};
+
+String _recordWhat(LiveRecord r) {
+  final key = r.key ?? r.type;
+  final value = r.valueLabel ?? _valueText(r.value);
+  return value == null ? key : '$key: $value';
+}
+
+String? _valueText(Object? v) => switch (v) {
+  null => null,
+  bool b => b ? 'yes' : 'no',
+  double d when d == d.truncateToDouble() && d.abs() < 1e15 => d.toInt().toString(),
+  _ => '$v',
+};
+
 /// "Disconnected since 2:05 PM (12 minutes)", or "Not reported".
 String stateText(StateValue? v, TimeText t) {
   if (v == null) return 'Not reported';

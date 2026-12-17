@@ -59,6 +59,7 @@ func TestBuildSummaryAndHeartbeatQueries(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !strings.Contains(query, "date_trunc($1::text, event_timestamp AT TIME ZONE 'UTC')") || !strings.Contains(query, "action = 'Heartbeat'") ||
+		!strings.Contains(query, "FROM v2_contact") || strings.Count(query, "clientname = ANY($4::text[])") != 2 ||
 		args[0] != "day" || len(args) != 5 || args[4] != maxHeartbeatBuckets+1 || !strings.HasSuffix(query, "LIMIT $5") {
 		t.Fatalf("heartbeat query:\n%s\nargs %v", query, args)
 	}
@@ -77,9 +78,9 @@ func TestPGStoreUsesReadOnlyTransactions(t *testing.T) {
 		case c.query == infoPurgeSQL:
 			return noRows(4)
 		case c.query == clientsSQL:
-			return fakeResult{cols: []string{"a", "b", "c", "d", "e", "f"}, rows: [][]driver.Value{
-				{"BSS_245", int64(3), int64(10), ts1, ts2, ts2},
-				{"HOLT_155", int64(0), int64(5), nil, nil, ts2},
+			return fakeResult{cols: make([]string, 9), rows: [][]driver.Value{
+				{"BSS_245", int64(3), int64(10), ts1, ts2, ts2, int64(0), nil, nil},
+				{"HOLT_155", int64(0), int64(5), nil, nil, ts2, int64(2), ts1, ts2},
 			}}
 		case strings.Contains(c.query, "FROM metric_events") && strings.Contains(c.query, "ORDER BY event_timestamp, event_id"):
 			return fakeResult{cols: make([]string, 7), rows: [][]driver.Value{
@@ -106,7 +107,8 @@ func TestPGStoreUsesReadOnlyTransactions(t *testing.T) {
 		t.Fatalf("Info = %+v, %v", info, err)
 	}
 	clients, err := s.Clients(ctx, rng)
-	if err != nil || len(clients) != 2 || clients[1].FirstEvent != nil || clients[1].LastHeartbeat == nil || clients[0].EventCount != 3 {
+	if err != nil || len(clients) != 2 || clients[1].FirstEvent != nil || clients[1].LastHeartbeat == nil || clients[0].EventCount != 3 ||
+		clients[1].RecordCount != 2 || clients[1].LastRecord == nil || clients[0].FirstRecord != nil {
 		t.Fatalf("Clients = %+v, %v", clients, err)
 	}
 	events, more, err := s.Events(ctx, eventQuery{Range: rng, Limit: 2})
@@ -192,7 +194,7 @@ func TestPGStorePropagatesErrors(t *testing.T) {
 }
 
 func safeSelfCheckRow() []driver.Value {
-	return []driver.Value{"metrics_reader", "on", "on", false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, true}
+	return []driver.Value{"metrics_reader", "on", "on", false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, true, false, false, true}
 }
 
 func TestSelfCheck(t *testing.T) {
@@ -228,13 +230,16 @@ func TestSelfCheck(t *testing.T) {
 		18: "sort_key",
 		19: "modify client_status",
 		20: "cannot read client_status",
+		21: "modify v2_runs, v2_records or v2_contact",
+		22: "v2_records.source_ip",
+		23: "cannot read v2_runs",
 	}
 	for col, want := range unsafe {
 		row := safeSelfCheckRow()
 		switch {
 		case col <= 2:
 			row[col] = "off"
-		case col == 20:
+		case col == 20 || col == 23:
 			row[col] = false
 		default:
 			row[col] = true

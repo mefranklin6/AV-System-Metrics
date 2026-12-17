@@ -60,9 +60,9 @@ API, still cannot change or destroy your data. Each layer works on its own:
 | Named API tokens | Each app gets its own token from `avsm-api token create`, separate from the ingest `BEARER_TOKEN`: a control processor token cannot read data and an API token cannot write data. Tokens are random (`avsm_` plus 43 characters), shown once, and stored only as SHA-256 digests. Revoking one stops that app within 30 seconds (its open live streams within a minute) and leaves the others working. Tokens are never logged. |
 | Dashboard accounts | People sign in with a username and password you create with `avsm-api user add`. Passwords are at least 12 characters and stored only as argon2id hashes. A session is a random cookie (`__Host-avsm_session`: `Secure`, `HttpOnly`, `SameSite=Strict`) stored only as a SHA-256 digest; it ends after `SESSION_IDLE_TIMEOUT` without use, `SESSION_MAX_AGE` after sign-in, at sign-out, or within 30 seconds of the user being disabled (open live streams within a minute). Sign-in accepts only same-origin `POST` requests with a JSON body. |
 | Separate database roles | The API reads events as `metrics_reader`, never as the database owner. Users, sessions, and token digests live in the `avsm_auth` schema, reached through the `avsm_auth` role, which cannot read events. The one-shot `api-db-provision` container creates both roles with `NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`, a connection limit of 10, and no role memberships. Their passwords (`API_DB_PASSWORD`, `API_AUTH_DB_PASSWORD`) are set by PostgreSQL's own `format('%L')` quoting, with statement logging disabled for that transaction. |
-| Column-level grants | `metrics_reader` may `SELECT` only `id, clientname, event_timestamp, metric, action, event_id, received_at` from `metric_events`, plus `heartbeat_purge_status` and `client_status` (each room's last-seen times and latest heartbeat status, without addresses). It cannot read `source_ip` or `sort_key`, and holds no `INSERT`, `UPDATE`, `DELETE`, or `TRUNCATE` privilege. It cannot create tables or schemas, temporary tables, or large objects: provisioning revokes PostgreSQL's default `TEMPORARY` database privilege and `EXECUTE` on `lo_create`, `lo_creat`, `lo_from_bytea`, and `lo_put` from `PUBLIC` (only the database owner, a superuser, keeps them). |
+| Column-level grants | `metrics_reader` may `SELECT` only `id, clientname, event_timestamp, metric, action, event_id, received_at` from `metric_events`, plus `heartbeat_purge_status` and `client_status` (each room's last-seen times and latest heartbeat status, without addresses). For rooms on ingest contract v2 it may read `v2_runs`, `v2_contact` (batches per room per hour) and every column of `v2_records` except `source_ip`. It cannot read `source_ip` or `sort_key`, and holds no `INSERT`, `UPDATE`, `DELETE`, or `TRUNCATE` privilege. It cannot create tables or schemas, temporary tables, or large objects: provisioning revokes PostgreSQL's default `TEMPORARY` database privilege and `EXECUTE` on `lo_create`, `lo_creat`, `lo_from_bytea`, and `lo_put` from `PUBLIC` (only the database owner, a superuser, keeps them). |
 | Read-only by default | The role's sessions default to `default_transaction_read_only = on` with `statement_timeout = 30s`, `idle_in_transaction_session_timeout = 60s`, and `lock_timeout = 5s`. These are defaults a session could change, so the grants above are what actually prevent writes. Every API query also runs in an explicit `READ ONLY` transaction, fully parameterized, with a 20-second request deadline and at most 5 database connections. |
-| Startup self-check | Before listening, the API checks both database sessions. It **refuses to start** if the `metrics_reader` session is not read-only by default, if the role is a superuser or can create roles/databases, bypass row-level security, replicate, or `SET ROLE` to another role, if it holds any table- or column-level `INSERT` or `UPDATE` privilege or `DELETE`/`TRUNCATE` on the tables it reads, if it can create objects in `public`, schemas or temporary tables in the database, or large objects, if it can read `source_ip` or `sort_key`, or if it can change or cannot read `client_status`. It also refuses if the `avsm_auth` role has any of those attributes or any privilege on `metric_events` or `client_status`. There is no override. |
+| Startup self-check | Before listening, the API checks both database sessions. It **refuses to start** if the `metrics_reader` session is not read-only by default, if the role is a superuser or can create roles/databases, bypass row-level security, replicate, or `SET ROLE` to another role, if it holds any table- or column-level `INSERT` or `UPDATE` privilege or `DELETE`/`TRUNCATE` on the tables it reads, if it can create objects in `public`, schemas or temporary tables in the database, or large objects, if it can read `source_ip` or `sort_key`, or if it can change or cannot read `client_status`, `v2_runs`, `v2_records` or `v2_contact`. It also refuses if the `avsm_auth` role has any of those attributes or any privilege on `metric_events`, `client_status`, `v2_runs`, `v2_records` or `v2_contact`. There is no override. |
 | Network allow-lists | `API_ALLOWED_NET` limits which client IP addresses may use API tokens, and `DASHBOARD_ALLOWED_NET` which may open the dashboard or the Visualizer and sign in (CIDR lists; when empty, both follow `API_ALLOWED_NET`). `X-Forwarded-For` is used only from the reverse proxies listed in `TRUSTED_PROXY_NET` (see [Reverse proxy examples](#reverse-proxy-examples)). |
 | Rate limiting | Requests with a valid token or session: about 10 per second (bursts of 40) and at most 3 at a time, per token or user and client address. Requests without valid credentials and sign-in attempts: about 10 per second per client address. Ten failed sign-ins or tokens within 5 minutes block further failing attempts from that address for 15 minutes, and 5 failed sign-ins for one username within 15 minutes block that username for 15 minutes. Valid credentials are never blocked by the address lockout, so wrong tokens sent through a shared reverse proxy cannot lock out everyone else. |
 | Browser hardening | No CORS by default; only exact origins listed in `API_CORS_ORIGINS` are allowed (never `*`), and never for sign-in. Every response the API writes carries `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, and `X-Frame-Options: DENY`. Data endpoints accept only `GET`, `HEAD`, and `OPTIONS`; only the sign-in endpoints accept `POST`. The web apps' files are served with `Cache-Control: no-cache`, an ETag, and a policy that keeps every request on the server: `Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'none'`. |
@@ -739,8 +739,10 @@ session before calling an HTTPS address.
 | `GET /api/v1/events` | token | Raw events, paginated |
 | `GET /api/v1/summary` | token | Counts grouped by room, metric, and action |
 | `GET /api/v1/heartbeats` | token | Heartbeats per room per hour or day (online coverage) |
+| `GET /api/v1/records` | token | Records from rooms on ingest contract v2, paginated |
+| `GET /api/v1/runs` | token | Program runs of rooms on ingest contract v2, with their manifests |
 | `GET /api/v1/status/clients` | token | [Live status](#live-status) of every room |
-| `GET /api/v1/status/clients/{clientname}` | token | One room's devices, attention items, and recent events |
+| `GET /api/v1/status/clients/{clientname}` | token | One room's devices, attention items, and recent events or records |
 | `GET /api/v1/status/attention` | token | Open attention items |
 | `GET /api/v1/stream` | token | [Live stream](#live-stream) of status changes (Server-Sent Events) |
 
@@ -807,12 +809,15 @@ $to   = [uri]::EscapeDataString('2026-11-01T00:00:00-07:00')
 {"from": "2026-10-01T07:00:00.000000Z", "to": "2026-11-01T07:00:00.000000Z",
  "clients": [{"clientname": "BSS_245", "event_count": 1840, "heartbeat_count": 8640,
               "first_event": "2026-10-01T14:01:22.120000Z", "last_event": "2026-10-31T22:15:09.004000Z",
-              "last_heartbeat": "2026-11-01T06:59:40.000000Z"}]}
+              "last_heartbeat": "2026-11-01T06:59:40.000000Z",
+              "record_count": 0, "first_record": null, "last_record": null}]}
 ```
 
-One entry per room with any event in the range, sorted by name (binary order).
-`event_count`, `first_event`, and `last_event` ignore heartbeats; a room that
-only sent heartbeats has `event_count` 0 and `null` event times.
+One entry per room with any event or v2 record in the range, sorted by name
+(binary order). `event_count`, `first_event`, and `last_event` ignore
+heartbeats; a room that only sent heartbeats has `event_count` 0 and `null`
+event times. `record_count`, `first_record`, and `last_record` count the
+state, event and measure records of rooms on ingest contract v2.
 
 ### `GET /api/v1/events`
 
@@ -845,6 +850,74 @@ $page.next_cursor
 
 Events are ordered by `event_timestamp`, then `event_id`. See
 [Pagination](#pagination) to read every page.
+
+### `GET /api/v1/records`
+
+Rooms on ingest contract v2 ([Ingest_Contract_v2.md](../../Ingest_Contract_v2.md))
+send records instead of events. Parameters: `from`, `to`, `client`
+(repeatable), `type` (`manifest`, `state`, `event` or `measure`; repeatable),
+`subject` (repeatable, max 50), `key` (repeatable, max 50), `limit` (1 to
+5000, default 1000), `cursor`.
+
+```bash
+# Every source selection in one room during November
+curl -fsS -G -H "Authorization: Bearer $AVSM_API_TOKEN" "$AVSM_API_URL/api/v1/records" \
+  --data-urlencode 'from=2026-11-01T00:00:00Z' --data-urlencode 'to=2026-12-01T00:00:00Z' \
+  -d client=GCP_101 -d type=state -d key=source -d limit=5000
+```
+
+```powershell
+$q = 'from={0}&to={1}&client=GCP_101&type=state&key=source&limit=5000' -f `
+  [uri]::EscapeDataString('2026-11-01T00:00:00Z'), [uri]::EscapeDataString('2026-12-01T00:00:00Z')
+$page = Invoke-RestMethod "$env:AVSM_API_URL/api/v1/records?$q" -Headers $headers
+$page.records | Select-Object at, label, value_label, cause
+```
+
+```json
+{"from": "2026-11-01T00:00:00.000000Z", "to": "2026-12-01T00:00:00.000000Z",
+ "records": [{"id": 51234, "clientname": "GCP_101", "run": "6f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f", "seq": 418,
+              "at": "2026-11-10T14:02:11.250000Z", "received_at": "2026-11-10T14:02:11.300000Z",
+              "type": "state", "subject": "main-display", "label": "Main Display", "key": "source",
+              "value": "pc", "value_label": "Lectern PC", "cause": "user", "clock_skew_ms": 40,
+              "record": {"seq": 418, "at": "2026-11-10T14:02:11.250Z", "type": "state", "subject": "main-display",
+                         "attr": "source", "value": "pc", "cause": "user"}}],
+ "next_cursor": null}
+```
+
+Records are ordered by `at` (the room's clock), then `id`, and page like
+events (see [Pagination](#pagination)). `key` is a state's attribute, an
+event's name or a measure's name. `label` names the subject, and
+`value_label` the source a `source` state selects, as the run's manifest
+declares them. `record` is the record as the room sent it.
+
+### `GET /api/v1/runs`
+
+Parameters: `from`, `to`, `client` (repeatable).
+
+```bash
+curl -fsS -G -H "Authorization: Bearer $AVSM_API_TOKEN" "$AVSM_API_URL/api/v1/runs" -d client=GCP_101
+```
+
+```powershell
+(Invoke-RestMethod "$env:AVSM_API_URL/api/v1/runs?client=GCP_101" -Headers $headers).runs |
+  Select-Object run, started_at, last_seen_at, agent
+```
+
+```json
+{"from": "2026-10-12T00:00:00.000000Z", "to": "2026-11-11T00:22:09.709041Z", "truncated": false,
+ "runs": [{"clientname": "GCP_101", "run": "6f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f",
+           "first_seen_at": "2026-11-10T07:59:58.910000Z", "last_seen_at": "2026-11-10T23:59:40.002000Z",
+           "started_at": "2026-11-10T07:59:58.100000Z", "agent": "avsm-gcp/0.4.0", "max_seq": 1840,
+           "program": {"name": "Lecture Hall"}, "room": null,
+           "subjects": [{"id": "main-display", "kind": "output", "label": "Main Display", "main": true},
+                        {"id": "pc", "kind": "source", "label": "Lectern PC"}],
+           "status_at": "2026-11-10T23:59:40.002000Z", "clock_skew_ms": 40}]}
+```
+
+A run is one start of a control program. The list has every run active in
+the range, sorted by room and start, with the run's current manifest in
+`subjects`. At most 5,000 runs; `truncated: true` means more exist, so narrow
+the range or the room list.
 
 ### `GET /api/v1/summary`
 
@@ -899,7 +972,9 @@ $hb.series | ForEach-Object { [pscustomobject]@{ room = $_.clientname; days_onli
 
 Buckets are UTC hours or days. Only buckets with at least one heartbeat are
 returned: a missing hour means the processor did not report (offline, powered
-down, or unreachable). `count` is the number of stored heartbeat rows. The
+down, or unreachable). Rooms on ingest contract v2 send no heartbeats: their
+buckets count the batches the server accepted from them in each hour of
+receipt, since every batch is contact from the room. `count` is the number of stored heartbeat rows. The
 ingest service stores at most one per room every `HEARTBEAT_STORE_INTERVAL`
 (5 minutes by default), so use `count` as a sign of presence, not as the
 number of heartbeats the processor sent. Hourly coverage divided by the hours in the range gives
@@ -921,7 +996,9 @@ the following:
 
 1. At startup, it loads each room's last-seen times and latest heartbeat
    status, plus the latest `Connected`/`Disconnected` and `Started`/`Stopped`
-   report of every room and metric from the last `STATUS_LOOKBACK_DAYS`.
+   report of every room and metric from the last `STATUS_LOOKBACK_DAYS`. For
+   rooms on ingest contract v2 it loads the current run's manifest and
+   status, and the latest `power`, `comms` and `source` state of each subject.
 2. It listens for the ingest service's change notifications and applies each
    accepted message within about a second.
 3. Every 5 seconds it checks which rooms have stopped reporting.
@@ -929,7 +1006,11 @@ the following:
    again. Rooms keep their last presence while it reconnects.
 
 The status endpoints answer `503 unavailable` with `Retry-After: 5` until the
-first load finishes. `AVSM-System` is left out.
+first load finishes. `AVSM-System` is left out. Each room's `contract` says
+whether it reported last with contract `1` (events and heartbeats) or `2`
+(runs and records). A room on contract 2 starts from nothing when its program
+starts a new run, and a room that changes contract starts again from the new
+contract's reports.
 
 ### What it reports
 
@@ -938,6 +1019,8 @@ first load finishes. `AVSM-System` is left out.
 | Room presence | `online`, or `offline` when nothing has arrived for three heartbeat intervals (and at least `MONITOR_OFFLINE_MIN`). The interval is the one the room declares in its heartbeat status, else the median of its recent heartbeat gaps, else 5 minutes. A room that has never sent a heartbeat is `no_heartbeats`, never offline. |
 | Devices | Any metric that reports `Connected` or `Disconnected`, or that the room's heartbeat status lists. Connection and power are the latest reports by event time, so a late, buffered event never moves a state backwards. A newer heartbeat status corrects a missed event. |
 | System power | `Started`/`Stopped` on `System Power` or `System`, optionally followed by ` - <reason>` (see [Implementation_Guide.md](../../Implementation_Guide.md)). `Started`/`Stopped` on other metrics count as power only for devices, because programs also use them for mutes and sources. |
+| Main display source (`main_source`) | `Started` on `Source - <name>`, `Source: <name>`, `Source Select: <name>`, `Input - <name>` or `Input: <name>` (the Metrics Visualizer's default source prefixes). It lasts until another source starts, it stops, or system power changes. |
+| Contract 2 rooms | `power` on `room` is system power. A subject with a `comms` state, or declared as a `device` with a `power` state, is a device (`online` is `Connected`, `offline` is `Disconnected`; `on` and `warming` are `Started`, `off` and `cooling` are `Stopped`). The main display source is the label of the source on the main output. Devices are named by their labels, and the room's status counts as a heartbeat. |
 
 ### Attention items
 
@@ -970,7 +1053,8 @@ Invoke-RestMethod "$env:AVSM_API_URL/api/v1/status/clients/$([uri]::EscapeDataSt
 ```
 
 A room's detail lists its devices, its open attention items, and its newest
-100 events from the last 24 hours (heartbeats excluded). URL-encode the room
+100 events from the last 24 hours (heartbeats excluded), or for a contract 2
+room its newest 100 records (`recent_records`, manifests excluded). URL-encode the room
 name; a room that has not reported within `STATUS_LOOKBACK_DAYS` returns
 `404`.
 
@@ -983,8 +1067,9 @@ Each message has an `id`, an `event` type, and one line of JSON `data`:
 | `event` | Sent when |
 | --- | --- |
 | `event` | The server accepts a non-heartbeat event. |
+| `record` | The server accepts a state, event or measure record from a contract 2 room. |
 | `device` | A device's connection or power state changes. |
-| `client` | A room's presence, device counts, system power, or attention count changes. |
+| `client` | A room's presence, device counts, system power, main display source, or attention count changes. |
 | `attention` | An attention item opens, changes, or closes (`op`). |
 | `monitor` | Live status starts reconnecting to the database, or is live again. |
 | `reset` | The stream cannot continue where the app left off. |
@@ -1165,6 +1250,9 @@ Five different limits answer `429 too_many_requests`. Every `429` carries a
    `Stopped`: an input stays on screen until another input starts, the system
    powers off, or the processor reboots (`Initialize`).
 5. **Use `/api/v1/heartbeats` for availability** (rooms offline, online %).
+   It covers rooms on ingest contract v2 too. For their usage, read
+   `/api/v1/records` and `/api/v1/runs` instead of events: states replace
+   `Started`/`Stopped` pairs.
 6. **Use the live status endpoints and the stream for what is happening
    now.** Load a snapshot, then follow `/api/v1/stream` from its
    `stream_position` (see [Live stream](#live-stream)).
@@ -1223,7 +1311,7 @@ print("System power-ons in the last 30 days:", power_ons)
 
 ## Database indexes and maintenance
 
-Provisioning adds three partial indexes, built with
+Provisioning adds five indexes, built with
 `CREATE INDEX CONCURRENTLY` so ingestion keeps running:
 
 - `idx_metric_events_activity_ts` on `(event_timestamp, event_id)` for
@@ -1233,12 +1321,17 @@ Provisioning adds three partial indexes, built with
 - `idx_metric_events_state_client_metric_ts` on
   `(clientname, metric, event_timestamp DESC)` for `Connected`,
   `Disconnected`, `Started`, and `Stopped` rows (the live status load).
+- `idx_v2_records_at` on `v2_records (at, id)` (time-ordered record queries
+  and pagination).
+- `idx_v2_records_comms_at` on `v2_records (at)` for `comms` states (the live
+  status load).
 
 If a build is interrupted (for example by `API_PROVISION_TIMEOUT` or a
 restart), PostgreSQL leaves an invalid index behind; the next provisioning run
 detects it, drops it concurrently, and rebuilds it. The indexes are ordinary
-indexes of `metric_events`, so `maintenance.sh` (`VACUUM FULL`) rebuilds and
-keeps them. They are created by this optional feature only; the ingest schema
+indexes, so `maintenance.sh` (`VACUUM FULL` of `metric_events`) rebuilds and
+keeps the first three. `v2_records` is never purged, so it needs no
+compaction. They are created by this optional feature only; the ingest schema
 does not depend on them, and disabling the API leaves them in place (they only
 cost a little disk space and insert time). To remove them after disabling the
 API for good (ingestion keeps running):
@@ -1247,6 +1340,8 @@ API for good (ingestion keeps running):
 docker compose exec postgres psql -U metrics_user -d metrics -c 'DROP INDEX CONCURRENTLY IF EXISTS idx_metric_events_activity_ts;'
 docker compose exec postgres psql -U metrics_user -d metrics -c 'DROP INDEX CONCURRENTLY IF EXISTS idx_metric_events_heartbeat_client_ts;'
 docker compose exec postgres psql -U metrics_user -d metrics -c 'DROP INDEX CONCURRENTLY IF EXISTS idx_metric_events_state_client_metric_ts;'
+docker compose exec postgres psql -U metrics_user -d metrics -c 'DROP INDEX CONCURRENTLY IF EXISTS idx_v2_records_at;'
+docker compose exec postgres psql -U metrics_user -d metrics -c 'DROP INDEX CONCURRENTLY IF EXISTS idx_v2_records_comms_at;'
 ```
 
 Enabling the API again rebuilds them.

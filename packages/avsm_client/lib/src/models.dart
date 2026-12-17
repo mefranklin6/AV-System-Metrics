@@ -39,6 +39,10 @@ class JsonReader {
 
   int? integerOrNull(String key) => _m[key] == null ? null : integer(key);
 
+  /// The value as JSON gives it: text, a number, true or false, a list, an
+  /// object, or null.
+  Object? value(String key) => _m[key];
+
   bool boolean(String key) {
     final v = _m[key];
     if (v is! bool) throw ApiException.invalid('$path.$key is not true or false');
@@ -96,7 +100,8 @@ class StateValue {
       ? null
       : StateValue(state: j.string('state'), since: j.time('since'), source: j.string('source'));
 
-  /// `Connected`/`Disconnected` or `Started`/`Stopped`.
+  /// `Connected`/`Disconnected`, `Started`/`Stopped`, or a source name for
+  /// [ClientStatus.mainSource].
   final String state;
 
   /// The processor's time of the report that set this state.
@@ -154,8 +159,10 @@ class DeviceCounts {
 class ClientStatus {
   const ClientStatus({
     required this.clientName,
+    this.contract = 1,
     required this.presence,
     required this.systemPower,
+    this.mainSource,
     required this.devices,
     required this.attentionCount,
     required this.clientVersion,
@@ -165,8 +172,10 @@ class ClientStatus {
 
   factory ClientStatus.fromJson(JsonReader j) => ClientStatus(
     clientName: j.string('clientname'),
+    contract: j.integerOrNull('contract') ?? 1,
     presence: Presence.fromJson(j.object('presence')),
     systemPower: StateValue.fromJson(j.objectOrNull('system_power')),
+    mainSource: StateValue.fromJson(j.objectOrNull('main_source')),
     devices: DeviceCounts.fromJson(j.object('devices')),
     attentionCount: j.integer('attention_count'),
     clientVersion: j.stringOrNull('client_version'),
@@ -175,8 +184,18 @@ class ClientStatus {
   );
 
   final String clientName;
+
+  /// The ingest contract the room reported with last: 1 (events and
+  /// heartbeats) or 2 (runs and records). 1 from servers older than this
+  /// field.
+  final int contract;
   final Presence presence;
   final StateValue? systemPower;
+
+  /// The source on the room's main display; its [StateValue.state] is the
+  /// source name. Null when no source is known, and from servers older than
+  /// this field.
+  final StateValue? mainSource;
   final DeviceCounts devices;
   final int attentionCount;
   final String? clientVersion;
@@ -308,8 +327,24 @@ class AttentionItem {
   }
 }
 
+/// Something a room reported: a contract 1 [LiveEvent] or a contract 2
+/// [LiveRecord].
+sealed class Activity {
+  const Activity();
+
+  /// The server's ID, unique per kind; null from older servers.
+  int? get id;
+  String get clientName;
+
+  /// When it happened, by the room's clock.
+  DateTime get at;
+
+  /// When the server received it.
+  DateTime get receivedAt;
+}
+
 /// One stored event (heartbeats are never sent on the live stream).
-class LiveEvent {
+class LiveEvent extends Activity {
   const LiveEvent({
     required this.id,
     required this.clientName,
@@ -330,7 +365,9 @@ class LiveEvent {
     receivedAt: j.time('received_at'),
   );
 
+  @override
   final int? id;
+  @override
   final String clientName;
 
   /// The processor's clock.
@@ -340,7 +377,92 @@ class LiveEvent {
   final String eventId;
 
   /// The server's clock.
+  @override
   final DateTime receivedAt;
+
+  @override
+  DateTime get at => eventTimestamp;
+}
+
+/// Record types of ingest contract v2.
+abstract final class RecordType {
+  static const manifest = 'manifest';
+  static const state = 'state';
+  static const event = 'event';
+  static const measure = 'measure';
+}
+
+/// One contract v2 record: a state, event or measure (manifests are never
+/// sent on the live stream).
+class LiveRecord extends Activity {
+  const LiveRecord({
+    required this.id,
+    required this.clientName,
+    required this.run,
+    required this.seq,
+    required this.at,
+    required this.receivedAt,
+    required this.type,
+    this.subject,
+    this.label,
+    this.key,
+    this.value,
+    this.valueLabel,
+    this.cause,
+  });
+
+  factory LiveRecord.fromJson(JsonReader j) => LiveRecord(
+    id: j.integer('id'),
+    clientName: j.string('clientname'),
+    run: j.string('run'),
+    seq: j.integer('seq'),
+    at: j.time('at'),
+    receivedAt: j.time('received_at'),
+    type: j.string('type'),
+    subject: j.stringOrNull('subject'),
+    label: j.stringOrNull('label'),
+    key: j.stringOrNull('key'),
+    value: j.value('value'),
+    valueLabel: j.stringOrNull('value_label'),
+    cause: j.stringOrNull('cause'),
+  );
+
+  @override
+  final int id;
+  @override
+  final String clientName;
+
+  /// The program run (one start of the room's control program).
+  final String run;
+  final int seq;
+
+  /// The room's clock.
+  @override
+  final DateTime at;
+  @override
+  final DateTime receivedAt;
+
+  /// A [RecordType].
+  final String type;
+
+  /// The subject's ID, such as `projector-1`, or `room`.
+  final String? subject;
+
+  /// The subject's label from the run's manifest; null when not declared.
+  final String? label;
+
+  /// The state's attribute, or the event's or measure's name.
+  final String? key;
+
+  /// Text, a number, true or false, or null.
+  final Object? value;
+
+  /// For a `source` state, the selected source's label.
+  final String? valueLabel;
+  final String? cause;
+
+  /// [label], else [subject], else an empty string.
+  String get name => label ?? subject ?? '';
 }
 
 /// The sign-in session.
@@ -436,6 +558,7 @@ class StatusClient {
     required this.devices,
     required this.attention,
     required this.recentEvents,
+    this.recentRecords = const [],
   });
 
   factory StatusClient.fromJson(JsonReader j) => StatusClient(
@@ -446,6 +569,9 @@ class StatusClient {
     devices: j.list('devices', DeviceStatus.fromJson),
     attention: j.list('attention', AttentionItem.fromJson),
     recentEvents: j.list('recent_events', LiveEvent.fromJson),
+    recentRecords: j.has('recent_records')
+        ? j.list('recent_records', LiveRecord.fromJson)
+        : const [],
   );
 
   final DateTime serverTime;
@@ -455,8 +581,16 @@ class StatusClient {
   final List<DeviceStatus> devices;
   final List<AttentionItem> attention;
 
-  /// Newest first.
+  /// Newest first. Empty for a contract 2 room.
   final List<LiveEvent> recentEvents;
+
+  /// Newest first. Empty for a contract 1 room, and from servers older than
+  /// this field.
+  final List<LiveRecord> recentRecords;
+
+  /// [recentEvents] and [recentRecords] together, newest first.
+  List<Activity> get recentActivity =>
+      <Activity>[...recentEvents, ...recentRecords]..sort((a, b) => b.at.compareTo(a.at));
 }
 
 /// `GET /api/v1/status/attention`.
