@@ -1,20 +1,22 @@
 # Crestron C# Metrics Client
 
-C# client module for sending AV metric events from a Crestron program to AV-System-Metrics.
+C# client module for reporting what happens in a room from a Crestron program to AV-System-Metrics, using [ingest contract v2](/Ingest_Contract_v2.md).
 
-This is an initial Crestron-oriented implementation. It uses `HttpWebRequest`, background sends, timer-based flushing, and no external JSON package.
+This Crestron-oriented implementation uses `HttpWebRequest`, background sends, timer-based flushing, and no external JSON package. It has the same methods and behavior as the [Extron ECS client](/Clients/Extron%20ECS/README.md).
 
 ## IMPORTANT
 **The Crestron module and this readme is AI written. The origional developer of AV-System-Metrics (mefranklin6) does not have access to Crestron equipment and has not taken Crestron training, so this sytem may or may not work**
 
-Testing, feedback, fixes, and improvements by people who know Crestron are encouraged!
+The module has passed its offline checks and has been tested on a workstation against the self-hosted server. Testing, feedback, fixes, and improvements by people who know Crestron are encouraged!
 
 ## Requirements
 
 - `MetricsClient.cs` copied into your Crestron C# project.
-- An AV-System-Metrics ingest endpoint setup using a supported server or serverless configuration, as documented in the [AV-System-Metrics README](../README.md)
+- A self-hosted AV-System-Metrics server, as documented in the [Self-Hosted README](/Self_Hosted/README.md). Contract v2 is sent to `/v2/ingest`.
 - A bearer token that matches the server configuration.
 - A logger callback such as `Action<string, string>`.
+
+Programs that send to the AWS Serverless backend need the v1 module, which is kept at the [`clients-v1-final`](https://github.com/mefranklin6/AV-System-Metrics/tree/clients-v1-final/Clients/Crestron_AI_Generated) tag.
 
 ## Basic Usage
 
@@ -27,11 +29,10 @@ public void InitializeSystem()
 {
     metrics = new Metrics(
         LogMetricClient,
-        "boardroom-cp4",
-        "https://example.lambda-url.us-west-1.on.aws/",
-        "change-me-long-random-token");
-
-    metrics.Trace("System Initialized");
+        "BOARDROOM",
+        "https://metrics.example.edu/v2/ingest",
+        "the-token-from-the-server",
+        new MetricsOptions { ProgramName = "Boardroom" });
 }
 
 private void LogMetricClient(string message, string level)
@@ -40,79 +41,62 @@ private void LogMetricClient(string message, string level)
 }
 ```
 
-Example metric calls:
+Example calls:
 
 ```csharp
-metrics.Heartbeat(); // Call from a recurring timer for uptime monitoring.
-metrics.Trace("Touchpanel Button Press");
-metrics.Start("Display Power");
-metrics.Stop("Display Power");
-metrics.Custom("Muted", "Microphone 1");
+metrics.Power("room", "warming", "user");        // power-on sequence started
+metrics.Power("room", "on");                     // power-on sequence finished
+metrics.Source("Lectern PC", null, "program");   // default source on the main display
+metrics.Power("Display 1", true);
+metrics.Connection("Display 1", true);
+metrics.Mute("Program Audio", true, "user");
+metrics.Press("Help");
 ```
 
-For self-hosted deployments, include `/metrics` in the URI:
-
-```csharp
-metrics = new Metrics(
-    LogMetricClient,
-    "boardroom-cp4",
-    "http://192.0.2.10:8080/metrics",
-    "change-me-long-random-token");
-```
+Names are what people see; the client derives the IDs (`Display 1` becomes `display-1`). See the [Implementation Guide](/Implementation_Guide.md) for what to report.
 
 ## Methods
 
-- `Heartbeat()` - records metric `Ok` with action `Heartbeat`, with a [status snapshot](#heartbeat-status). Call it from a recurring timer to monitor system uptime.
-- `Trace(metricName)` - records a point-in-time event with action `Trace`.
-- `Start(metricName)` - records a time bound metric start with action `Started`.
-- `Stop(metricName)` - records a time bound metric stop with action `Stopped`.
-- `Connected(metricName)` - records that a device's communication is up, with action `Connected`.
-- `Disconnected(metricName)` - records that a device's communication is down, with action `Disconnected`.
-- `Custom(action, metricName)` - records a custom action.
-- `ClearStatus()` - forgets every device's last-known state, for programs that rebuild their device list. Events are not affected.
-- `Flush()` - sends queued metrics immediately. You normally do not need to call this manually because the client automatically flushes on `flushIntervalSeconds` or when the queue reaches `batchSize`.
+Optional arguments are overloads, in the order shown; pass `null` to skip one (`Source("HDMI 1", null, "user")`). Every method returns `true` or `false`: an invalid call logs an error and never throws.
+
+- `Power(name, value, cause, via)` - the room's (`"room"`) or a device's power: `"off"`, `"warming"`, `"on"` or `"cooling"`, or `true`/`false`.
+- `Connection(name, connected)` - whether the program can communicate with a device or panel.
+- `Source(source, output, cause, via)` - the source an output shows; `null` or `"none"` for no source. A `null` output is the main display.
+- `Mute(name, on, cause, via)` and `Level(name, value, db, cause, via)` - an audio channel's mute and level (0 to 100).
+- `Page(page, panel)`, `Occupancy(occupied, sensor)`, `Sharing(source, active)`, `Fault(device, code)`.
+- `Press(control)`, `Hold(control)`, `Release(control)`.
+- `Measure(device, name, value)` - a device reading, such as `"Lamp Hours"`.
+- `State(name, attr, value, cause, via)` and `Event(name, eventName, value)` - anything else, as `x-` extensions.
+- `Declare(name, kind, typeOrRole, main)` - lists a subject before it is used.
+- `Flush()` sends queued records now; `StatusTick()` sends a status now. `Dispose()` stops the timers; later calls return `false`.
+
+`DeliveryStatus` is `"OK"`, `"Retrying"` or `"Dropping"`, and `LastError` holds the last problem. The [Extron client's Methods list](/Clients/Extron%20ECS/README.md#methods) describes each call in more detail.
 
 ## Optional Settings
 
-```csharp
-metrics = new Metrics(
-    LogMetricClient,
-    "boardroom-cp4",
-    "https://example.lambda-url.us-west-1.on.aws/",
-    "change-me-long-random-token",
-    20,
-    10,
-    250,
-    100,
-    300);
-```
-
-The client batches metrics as `{"messages": [...]}`. The current ingest services accept up to 25 messages per request, so `batchSize` must be between 1 and 25. A batch ends early if one more metric would pass the server's 10 KB request limit.
-
-Two properties control the heartbeat status:
+Pass a `MetricsOptions` object; the defaults are shown:
 
 ```csharp
-metrics.SendStatus = true;              // the default
-metrics.HeartbeatIntervalSeconds = 60;  // 10 to 3600, or 0 (the default) to leave it out
+new MetricsOptions
+{
+    ProgramName = "Control program",
+    ProgramVersion = null,
+    ProgramConfig = null,
+    RoomLabel = null,            // the processor name
+    Building = null,
+    NameTypes = null,            // such as "Podium=pc; Ask Desk=help"
+    BatchSize = 25,              // up to 50
+    FlushIntervalSeconds = 5,
+    StatusIntervalSeconds = 60,  // 10 to 3600
+    MaxCacheSize = 500,
+    RequestTimeoutSeconds = 10,
+}
 ```
 
-- `SendStatus` - when `true`, heartbeats carry the [status snapshot](#heartbeat-status).
-- `HeartbeatIntervalSeconds` - how often your program calls `Heartbeat()`. The self-hosted server uses it to decide when a room is offline. With `0`, the server works the interval out from the heartbeats it receives.
-
-## Heartbeat Status
-
-Each heartbeat carries the last-known state of every device, so the self-hosted server's live monitoring stays correct even if a `Connected` or `Disconnected` event was lost. The client builds it from calls your program already makes:
-
-- `Connected()` and `Disconnected()` set a device's connection state.
-- `Start()` and `Stop()` set its power state.
-- A name is listed once it has a connection state, so sources and mutes that only use `Start()` and `Stop()` are left out.
-- `System Power` and `System Power - <reason>` are listed as one `System Power` entry.
-- Traces and custom actions are left out.
-
-It lists up to 64 devices and 4 KB; later devices are left out of the snapshot, with one warning in the log, and their events are still sent. The AWS Serverless backend ignores the snapshot.
-
-For rooms the help desk monitors, call `Heartbeat()` every 60 seconds and set `HeartbeatIntervalSeconds = 60`. The server stores at most one heartbeat event per room every 5 minutes (`HEARTBEAT_STORE_INTERVAL`), so a shorter interval does not grow the database.
+Invalid settings throw `ArgumentException` from the constructor. The [Extron client's Optional Settings](/Clients/Extron%20ECS/README.md#optional-settings) describes each one.
 
 ## Notes
 
-If your Crestron environment has limited HTTPS/TLS support, use the self-hosted endpoint on a trusted network or place the service behind infrastructure that your processor can reach reliably.
+- The status snapshot is sent by itself every `StatusIntervalSeconds`; the program needs no heartbeat timer.
+- Failed sends are retried with backoff, and rate-limited ones after the server's `Retry-After`; the records keep their place ahead of newer ones. A batch the server refuses is dropped and logged. Rejected records and server warnings are logged.
+- If your Crestron environment has limited HTTPS/TLS support, use the self-hosted endpoint on a trusted network or place the service behind infrastructure that your processor can reach reliably.

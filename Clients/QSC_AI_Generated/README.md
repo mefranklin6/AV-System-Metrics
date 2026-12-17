@@ -1,22 +1,24 @@
 # QSC Q-SYS Lua Metrics Client
 
-Q-SYS Lua client module for sending AV metric events from a Q-SYS Core or Q-SYS Designer control script to AV-System-Metrics.
+Q-SYS Lua client module for reporting what happens in a room from a Q-SYS Core or Q-SYS Designer control script to AV-System-Metrics, using [ingest contract v2](/Ingest_Contract_v2.md).
 
-This is an initial Q-SYS-oriented implementation. It uses Q-SYS `HttpClient.Upload`, `Timer.CallAfter`, and `rapidjson` for nonblocking batched HTTP sends.
+This Q-SYS-oriented implementation uses Q-SYS `HttpClient.Upload`, `Timer.CallAfter`, and `rapidjson` for nonblocking batched HTTP sends. It has the same methods and behavior as the [Extron ECS client](/Clients/Extron%20ECS/README.md).
 
 ## IMPORTANT
 
 **The Q-SYS module and this readme are AI-written. The original developer of AV-System-Metrics (mefranklin6) does not have Q-SYS hardware to validate, so this system may or may not work in your environment.**
 
-Testing, feedback, fixes, and improvements by people who know Q-SYS are encouraged.
+The module has passed its offline checks and sent data to the self-hosted server through a stand-in for `HttpClient`. Testing, feedback, fixes, and improvements by people who know Q-SYS are encouraged.
 
 ## Requirements
 
 - `metrics_client.lua` added to your Q-SYS design as a Lua Module named `metrics_client`.
 - A Q-SYS Control Script or Text Controller that can `require("metrics_client")`.
-- An AV-System-Metrics ingest endpoint setup using a supported server or serverless configuration, as documented in the [AV-System-Metrics README](../README.md):
+- A self-hosted AV-System-Metrics server, as documented in the [Self-Hosted README](/Self_Hosted/README.md). Contract v2 is sent to `/v2/ingest`.
 - A bearer token that matches the server configuration.
-- Outbound HTTP or HTTPS access from the Q-SYS Core to the ingest endpoint.
+- Outbound HTTP or HTTPS access from the Q-SYS Core to the server.
+
+Programs that send to the AWS Serverless backend need the v1 module, which is kept at the [`clients-v1-final`](https://github.com/mefranklin6/AV-System-Metrics/tree/clients-v1-final/Clients/QSC_AI_Generated) tag.
 
 ## Basic Usage
 
@@ -27,135 +29,73 @@ metrics = Metrics.new({
     logger = function(message, level)
         print(string.format("%s: %s", string.upper(level or "info"), tostring(message)))
     end,
-    processor_name = "boardroom-qsys-core",
-    uri = "https://example.lambda-url.us-west-1.on.aws/",
-    bearer_token = "change-me-long-random-token"
-})
-
-metrics:trace("System Initialized")
-```
-
-The settings object accepts `processor_name` or `client_name` for the value written to the `clientname` metric field. Positional construction is also supported: `Metrics.new(logger, processor_name, uri, bearer_token)`.
-
-Example metric calls:
-
-```lua
-metrics:heartbeat() -- Call from a recurring timer for uptime monitoring.
-metrics:trace("Touchpanel Button Press")
-metrics:start("Display Power")
-metrics:stop("Display Power")
-metrics:custom("Muted", "Microphone 1")
-```
-
-For self-hosted deployments, include `/metrics` in the URI:
-
-```lua
-metrics = Metrics.new({
-    processor_name = "boardroom-qsys-core",
-    uri = "http://192.0.2.10:8080/metrics",
-    bearer_token = "change-me-long-random-token"
+    processor_name = "BOARDROOM",
+    uri = "https://metrics.example.edu/v2/ingest",
+    bearer_token = "the-token-from-the-server",
+    program_name = "Boardroom",
 })
 ```
+
+Keep a reference to the metrics client for the life of the script. The examples use the global `metrics` variable for that reason.
 
 ## Control Example
 
 ```lua
 Controls.PowerOn.EventHandler = function(control)
     if control.Boolean then
-        metrics:start("System")
+        metrics:power("room", "on", "user")
     end
 end
 
 Controls.SourceHDMI1.EventHandler = function(control)
     if control.Boolean then
-        metrics:trace("Source Select: HDMI 1")
+        metrics:source("HDMI 1", nil, "user")   -- nil output: the main display
     end
 end
 
 Controls.Mic1Mute.EventHandler = function(control)
-    metrics:custom(control.Boolean and "Muted" or "Unmuted", "Microphone 1")
+    metrics:mute("Microphone 1", control.Boolean, "user")
+end
+
+Controls.HelpButton.EventHandler = function()
+    metrics:press("Help")
 end
 ```
 
-Keep a reference to the metrics client for the life of the script. The examples use the global `metrics` variable for that reason.
+Names are what people see; the client derives the IDs (`Microphone 1` becomes `microphone-1`). See the [Implementation Guide](/Implementation_Guide.md) for what to report.
 
 ## Methods
 
-- `heartbeat()` - records metric `Ok` with action `Heartbeat`. Call it from a recurring timer to monitor system uptime.
-- `trace(metric_name)` - records a point-in-time event with action `Trace`.
-- `start(metric_name)` - records a time-bound metric start with action `Started`.
-- `stop(metric_name)` - records a time-bound metric stop with action `Stopped`.
-- `connected(metric_name)` - records that a device's communication is up, with action `Connected`.
-- `disconnected(metric_name)` - records that a device's communication is down, with action `Disconnected`.
-- `custom(action, metric_name)` - records a custom action.
-- `clear_status()` - forgets every device's last-known state, for programs that rebuild their device list. Events are not affected.
-- `flush()` - sends queued metrics immediately. You normally do not need to call this manually because the client automatically flushes on `flush_interval` or when the queue reaches `batch_size`.
+Lua has no keyword arguments, so optional arguments are positional; pass `nil` to skip one. Every method returns `true` or `false`: an invalid call logs an error and never raises. PascalCase aliases (`Power`, `Source`, `Flush`, ...) are also available.
 
-PascalCase aliases are also available for Q-SYS scripts that prefer them: `Heartbeat`, `Trace`, `Start`, `Stop`, `Connected`, `Disconnected`, `Custom`, `ClearStatus`, and `Flush`.
+- `metrics:power(name, value, cause, via)` - the room's (`"room"`) or a device's power: `"off"`, `"warming"`, `"on"` or `"cooling"`.
+- `metrics:connection(name, connected)` - whether the program can communicate with a device or panel.
+- `metrics:source(source, output, cause, via)` - the source an output shows; `nil` or `"none"` for no source. `nil` output is the main display.
+- `metrics:mute(name, on, cause, via)` and `metrics:level(name, value, db, cause, via)` - an audio channel's mute and level (0 to 100).
+- `metrics:page(page, panel)`, `metrics:occupancy(occupied, sensor)`, `metrics:sharing(source, active)`, `metrics:fault(device, code)`.
+- `metrics:press(control)`, `metrics:hold(control)`, `metrics:release(control)`.
+- `metrics:measure(device, name, value)` - a device reading, such as `"Lamp Hours"`.
+- `metrics:state(name, attr, value, cause, via)` and `metrics:event(name, event, value)` - anything else, as `x-` extensions.
+- `metrics:declare(name, kind, type_or_role, main)` - lists a subject before it is used.
+- `metrics:flush()` sends queued records now; `metrics:status_tick()` sends a status now.
+
+`metrics.delivery_status` is `"OK"`, `"Retrying"` or `"Dropping"`, and `metrics.last_error` holds the last problem. The [Extron client's Methods list](/Clients/Extron%20ECS/README.md#methods) describes each call in more detail.
 
 ## Optional Settings
 
-```lua
-metrics = Metrics.new({
-    processor_name = "boardroom-qsys-core",
-    uri = "https://example.lambda-url.us-west-1.on.aws/",
-    bearer_token = "change-me-long-random-token",
-    batch_size = 20,
-    flush_interval = 10,
-    max_cache_size = 250,
-    failure_drop_message_threshold = 100,
-    failure_drop_time_threshold = 300,
-    request_timeout = 10,
-    send_status = true,
-    heartbeat_interval = nil
-})
-```
+Pass these in the table given to `Metrics.new`. Unknown keys, including the v1 settings `heartbeat_interval` and `send_status`, raise an error, so a mistyped setting is noticed.
 
-- `send_status` - when `true`, heartbeats carry the [status snapshot](#heartbeat-status).
-- `heartbeat_interval` - how often your script calls `heartbeat()`, in seconds (10 to 3600). The self-hosted server uses it to decide when a room is offline. `nil` leaves it out, and the server works the interval out from the heartbeats it receives.
-
-These two settings are available only with the settings table, not with positional construction. camelCase names (`sendStatus`, `heartbeatInterval`) are also accepted.
-
-The client batches metrics as `{"messages": [...]}`. The current ingest services accept up to 25 messages per request, so `batch_size` must be between 1 and 25. A batch ends early if one more metric would pass the server's 10 KB request limit.
-
-## Heartbeat Status
-
-Each heartbeat carries the last-known state of every device, so the self-hosted server's live monitoring stays correct even if a `Connected` or `Disconnected` event was lost. The client builds it from calls your script already makes:
-
-- `connected()` and `disconnected()` set a device's connection state.
-- `start()` and `stop()` set its power state.
-- A name is listed once it has a connection state, so sources and mutes that only use `start()` and `stop()` are left out.
-- `System Power` and `System Power - <reason>` are listed as one `System Power` entry.
-- Traces and custom actions are left out.
-
-It lists up to 64 devices and 4 KB; later devices are left out of the snapshot, with one warning in the log, and their events are still sent. The AWS Serverless backend ignores the snapshot.
-
-For rooms the help desk monitors, call `heartbeat()` every 60 seconds and set `heartbeat_interval = 60`:
-
-```lua
-metrics = Metrics.new({
-    processor_name = "boardroom-qsys-core",
-    uri = "http://192.0.2.10:8080/metrics",
-    bearer_token = "change-me-long-random-token",
-    heartbeat_interval = 60
-})
-
-heartbeat_timer = Timer.New()
-heartbeat_timer.EventHandler = function()
-    metrics:heartbeat()
-end
-heartbeat_timer:Start(60)
-```
-
-The server stores at most one heartbeat event per room every 5 minutes (`HEARTBEAT_STORE_INTERVAL`), so a shorter interval does not grow the database.
+- `program_name`, `program_version`, `program_config` - describe the control program in the manifest.
+- `room_label` (the processor name by default) and `building`.
+- `name_types` - types and roles the name does not suggest, as `"Podium=pc; Ask Desk=help"` or a table.
+- `batch_size` (25, up to 50), `flush_interval` (5 seconds), `status_interval` (60 seconds, 10 to 3600), `max_cache_size` (500) and `request_timeout` (10 seconds).
 
 ## Notes
 
-- Timestamps are generated when each metric is queued and are formatted as UTC ISO 8601 strings when `os.date("!...")` is available.
-- Transient failures, HTTP `429`, and HTTP `5xx` responses are retried by requeueing the failed batch ahead of newer metrics.
-- HTTP `4xx` responses other than `429` are treated as configuration or payload errors and are dropped after logging.
-- `warnings` in a server response, such as a status snapshot the server could not use, are logged; the batch still counts as sent.
-- If HTTPS/TLS support or firewall policy prevents the Q-SYS Core from reaching the AWS Lambda URL, use the self-hosted endpoint on a trusted network or place the service behind infrastructure the Core can reach reliably.
+- The status snapshot is sent by itself every `status_interval` seconds; the script needs no heartbeat timer.
+- Timestamps are UTC with milliseconds, from `os.time()` and `Timer.Now()`.
+- The run ID is a UUID v4 built from the start time and `math.random`, because Q-SYS Lua has no secure random source. Runs of one client never share an ID, since a script cannot start twice in the same second.
+- Failed sends are retried with backoff, and rate-limited ones after the server's `Retry-After`; the records keep their place ahead of newer ones. A batch the server refuses is dropped and logged. Rejected records and server warnings are logged.
 
 ## Offline Checks
 

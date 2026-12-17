@@ -2,212 +2,192 @@
 
 Use this guide when writing a client module for another AV control platform, scripting environment, or programming language.
 
-The included [Extron ECS Python client](/Clients/Extron%20ECS/metrics_client.py) is the reference implementation. The server-side contract comes from [AWS_Serverless/lambda_function.py](/AWS_Serverless/lambda_function.py) and [Self_Hosted/main.go](/Self_Hosted/main.go).
+The included [Extron ECS Python client](/Clients/Extron%20ECS/metrics_client.py) is the reference implementation. The contract it implements is [Ingest Contract v2](/Ingest_Contract_v2.md), with its JSON Schema in [Ingest_Contract_v2.schema.json](/Ingest_Contract_v2.schema.json). The server side is [Self_Hosted/ingest_v2.go](/Self_Hosted/ingest_v2.go).
 
-This guide covers sending metrics. For which events a control program should log and how to name them, see the [Implementation Guide](/Implementation_Guide.md). To build an app that reads the stored data back, use the optional, read-only [API server](/Self_Hosted/api/README.md) of the self-hosted system instead; it has its own token and its own documentation.
+This guide covers sending data. For what a control program should report, see the [Implementation Guide](/Implementation_Guide.md). To build an app that reads the stored data back, use the optional, read-only [API server](/Self_Hosted/api/README.md) of the self-hosted system instead; it has its own token and its own documentation.
+
+Contract v2 needs the self-hosted server. The AWS Serverless backend accepts only contract v1 for now. The v1 client modules and the v1 version of this guide are kept at the [`clients-v1-final`](https://github.com/mefranklin6/AV-System-Metrics/tree/clients-v1-final/Clients) tag.
 
 ## Network Contract
 
-All metrics are sent as authenticated JSON over HTTP.
-
-- AWS Serverless: `POST` to the Lambda Function URL, or to the optional API Gateway HTTP API `/metrics` route.
-- Self-hosted: `POST /metrics`.
+- `POST /v2/ingest` on the self-hosted server, for example `https://metrics.example.edu/v2/ingest`.
 - Required header: `Authorization: Bearer <token>`.
 - Required header: `Content-Type: application/json`.
-- Success response: HTTP `201` with `{"ok": true, "count": <number>}`. The self-hosted service may add a `warnings` array (see [Heartbeat Status Snapshot](#heartbeat-status-snapshot)); clients can log it and must not treat it as a failure.
+- One request is one batch from one room and one program run: an envelope with up to 50 records and an optional status snapshot.
+- Success is HTTP `200` with `accepted`, `duplicates`, `rejected` and `warnings`. Some records may be rejected while the rest are stored.
 
-Current service limits:
+Limits:
 
-- Maximum request body size: 10 KB.
-- Maximum messages per request: 25.
-- Maximum length for `clientname`, `metric`, and `action`: 128 characters each.
-- `timestamp` must be an ISO 8601 string. UTC is recommended; the self-hosted service stores it as a PostgreSQL `TIMESTAMPTZ`.
-- Empty message lists are rejected.
+- Request body: 64 KB. End a batch early rather than pass it.
+- Records per batch: 50.
+- Manifest: 32 KB of JSON and 256 subjects.
+- Status snapshot: 8 KB of JSON.
+- IDs: 1 to 64 characters from `a-z`, `0-9`, `_`, `.`, `-`. Labels: 64 printable characters.
 
-## Payload Shapes
+The contract has the full rules for every field, the vocabularies and the response codes.
 
-The ingestion backends accept three JSON layouts. A client module can implement whichever layout fits the platform, but the wrapped list is recommended for batching.
+## Records
 
-Single message:
+A client sends four kinds of records. Each has `seq` (1, 2, 3, ... in each run), `at` (RFC 3339 UTC, for example `2026-12-15T13:58:02.310Z`) and `type`:
 
-```json
-{
-  "clientname": "SCI-101",
-  "timestamp": "2026-06-23T16:20:00Z",
-  "metric": "Display 1 Power",
-  "action": "Started"
-}
-```
+| Type | Example |
+| :--- | :--- |
+| `manifest` | What the room contains: `{"id": "projector-1", "kind": "device", "type": "projector", "label": "Projector 1"}` |
+| `state` | `{"subject": "room", "attr": "power", "value": "warming", "cause": "user"}` |
+| `event` | `{"subject": "help", "event": "pressed"}` |
+| `measure` | `{"subject": "projector-1", "name": "lamp_hours", "value": 1234}` |
 
-List of messages:
-
-```json
-[
-  {
-    "clientname": "SCI-101",
-    "timestamp": "2026-06-23T16:20:00Z",
-    "metric": "System Power",
-    "action": "Started"
-  },
-  {
-    "clientname": "SCI-101",
-    "timestamp": "2026-06-23T16:21:05Z",
-    "metric": "Source Select: HDMI 1",
-    "action": "Trace"
-  }
-]
-```
-
-Wrapped list:
+A request body:
 
 ```json
 {
-  "messages": [
-    {
-      "clientname": "SCI-101",
-      "timestamp": "2026-06-23T16:22:12Z",
-      "metric": "Microphone 1 Mute",
-      "action": "Stopped"
-    }
-  ]
-}
-```
-
-## Required Message Fields
-
-| Field | Type | Required | Limit | Notes |
-| :--- | :--- | :--- | :--- | :--- |
-| `clientname` | string | yes | 128 chars | Unique sender identifier, such as a processor, room, device, or workstation. |
-| `timestamp` | string | yes | ISO 8601 | UTC is recommended. The self-hosted service stores it as `TIMESTAMPTZ`. |
-| `metric` | string | yes | 128 chars | The thing being measured or tracked. |
-| `action` | string | yes | 128 chars | The event or state change. Standard client actions are `Started`, `Stopped`, and `Trace`. |
-
-## Heartbeat Status Snapshot
-
-A `Heartbeat` message may carry an optional `status` object: the client's last-known state of each device. The self-hosted service uses it for live monitoring, so a room's state is correct even if a `Connected` or `Disconnected` event was lost. It is not stored as an event and does not appear in history. It is self-hosted only for now; the AWS Serverless backend ignores it.
-
-```json
-{
-  "clientname": "SCI-101",
-  "timestamp": "2026-12-11T14:05:00Z",
-  "metric": "Ok",
-  "action": "Heartbeat",
+  "v": "2.0",
+  "client": "SCI-101",
+  "run": "3f2b8c1e-5d4a-4e7b-9c61-0a8f2d7e4b19",
+  "sent_at": "2026-12-15T13:58:05.120Z",
+  "agent": "extron-python/3.0.0",
+  "records": [
+    {"seq": 4, "at": "2026-12-15T13:58:02.310Z", "type": "state",
+     "subject": "room", "attr": "power", "value": "warming", "cause": "user", "via": "lectern-panel"}
+  ],
   "status": {
-    "v": 1,
     "interval_s": 60,
-    "client": "extron-python/2.2.0",
-    "program_start": "2026-12-11T08:00:00Z",
-    "devices": {
-      "System Power": {"power": "Started"},
-      "Projector 1": {"connection": "Connected", "power": "Started"}
-    }
+    "dropped": 0,
+    "queued": 0,
+    "states": {"room": {"power": "warming"}}
   }
 }
 ```
-
-| Field | Required | Rules |
-| :--- | :--- | :--- |
-| `v` | yes | Always `1`. |
-| `interval_s` | no | How often the client sends heartbeats, in seconds, from 10 to 3600. Used to decide when a room is offline. |
-| `client` | no | Client module name and version, up to 64 characters. |
-| `program_start` | no | ISO 8601 time the control program started. |
-| `devices` | no | Object keyed by the same `metric` names the client logs, up to 64 entries. Each entry has `connection` (`Connected` or `Disconnected`, from the last `connected()`/`disconnected()` call), `power` (`Started` or `Stopped`, from the last `start()`/`stop()` call), or both. |
-
-- The whole `status` object must be at most 4 KB of JSON. Unknown fields are ignored.
-- `status` is only accepted on `Heartbeat` messages.
-- An invalid `status` never rejects the batch. The message is stored without it and the `201` response lists why:
-
-  ```json
-  {"ok": true, "count": 2, "warnings": [{"index": 1, "warning": "status ignored: status.v must be 1"}]}
-  ```
-
-- Build the snapshot from calls the program already makes, so control programs need no extra code. Do not include traces or custom actions.
-- List a name once it has a connection state. Programs also use `Started` and `Stopped` for sources and mutes, so a name with only a power state is not a device.
-- Report system power (`System Power`, `System`, optionally followed by ` - <reason>`, in any case) as one `System Power` entry holding the latest state.
-- If adding the snapshot would push a request past 10 KB, send the heartbeat in the next request.
 
 ## Client Methods
 
-To match the supported client API, expose these public methods. Use the naming conventions of your target platform if exact names are not practical, but keep a direct mapping to these actions.
-
-- `heartbeat()` - queues a message with `action` set to `Heartbeat` and `metric` set to `Ok` for uptime monitoring. It should take no arguments unless the platform's timer callback contract requires them.
-- `start(metric_name)` - queues a message with `action` set to `Started`.
-- `stop(metric_name)` - queues a message with `action` set to `Stopped`.
-- `trace(metric_name)` - queues a message with `action` set to `Trace`.
-- `connected(metric_name)` - queues a message with `action` set to `Connected`.
-- `disconnected(metric_name)` - queues a message with `action` set to `Disconnected`.
-- `custom(action, metric_name)` - queues a message using the provided action.
-- `clear_status()` - forgets every device's last-known state, for programs that rebuild their device list. It queues nothing.
-- `flush()` - sends queued messages immediately.
-
-Conceptual template:
+Programmers pass names, not IDs. Use the naming conventions of your platform (`PascalCase` for C#, `snake_case` for Python and Lua), but keep a direct mapping to these calls:
 
 ```text
 class Metrics:
     constructor(client_name, endpoint_uri, bearer_token, options)
 
-    heartbeat()
-    start(metric_name)
-    stop(metric_name)
-    trace(metric_name)
-    connected(metric_name)
-    disconnected(metric_name)
-    custom(action, metric_name)
-    clear_status()
+    declare(name, kind, type_or_role?, main?)     # optional; kind: device, output, source, audio, panel, control, sensor
+
+    power(name, value, cause?, via?)              # "room" or a device: off | warming | on | cooling
+    connection(name, connected)                   # true -> comms online, false -> offline
+    source(source_or_none, output?, cause?, via?) # output left out: the main output
+    mute(name, on, cause?, via?)                  # an audio channel, or a device with that name
+    level(name, value, db?, cause?, via?)         # 0 to 100
+    page(page, panel?)                            # panel left out: "Touch Panel"
+    occupancy(occupied, sensor?)                  # sensor left out: the room
+    sharing(source, active)
+    fault(device, code_or_none)
+    state(name, attr, value, cause?, via?)        # x- attributes, for anything else
+
+    press(control)  hold(control)  release(control)
+    event(name, event, value?)                    # x- events
+    measure(device, name, value)
+
     flush()
 ```
 
-The module should also accept these settings during construction or initialization:
+- `cause` is one of `user`, `schedule`, `inactivity`, `remote`, `restore`, `program` and `device`. Leave it out when unknown.
+- `via` names the panel or control a person used. It is sent only with `cause` `user`.
+- Invalid calls log an error and send nothing. They never raise into the control program.
+- There is no `heartbeat()`. The client sends a status snapshot on its own timer, and every accepted batch counts as contact from the room.
 
-- Client name, written to the `clientname` field.
-- Endpoint URI.
-- Bearer token.
-- Optional logger or logging callback.
-- Optional batch size, no more than 25.
-- Optional flush interval.
-- Optional maximum local cache size for retry/backlog protection.
-- Optional switch to leave the status snapshot off heartbeats (on by default).
-- Optional heartbeat interval in seconds, sent as `interval_s` in the snapshot.
+The module should also accept these settings during construction:
+
+- Client name, written to `client`. 1 to 64 characters from `A-Z`, `a-z`, `0-9`, `.`, `_`, `-`; names starting with `AVSM-` are reserved.
+- Endpoint URI and bearer token.
+- Program name, and optionally its version and configuration text, for the manifest.
+- Room label (the client name by default) and building.
+- Name types, as `Name=type` pairs (`Podium=pc; Ask Desk=help`).
+- Batch size (up to 50), flush interval (5 seconds by default), status interval (10 to 3600 seconds, 60 by default) and queue cap.
+- Logger and request timeout.
+
+## Names and IDs
+
+Every name becomes an ID with the contract's rule, so the same name gives the same ID in every room and on every platform:
+
+1. Lower-case the name.
+2. Replace every run of characters other than `a-z` and `0-9` with one `-`.
+3. Remove `-` from both ends and cut the result to 64 characters.
+4. If the result is empty, the name cannot be used. If it is `room`, the name means the room itself.
+
+`Projector 1` becomes `projector-1` and `Lectern PC` becomes `lectern-pc`. If two names give the same ID in one room, the second gets `-2`, the third `-3`, and the client logs it.
+
+A name is declared in the manifest the first time it is used, unless the program declared it already:
+
+- `power`, `connection` and `fault` declare a device; `source` a source (and an output when one is named); `mute` and `level` an audio channel; `press`, `hold` and `release` a control; `page` a panel; `occupancy` a sensor.
+- Names declared before the first send go into the run's first manifest. Later names go into a partial manifest (`"partial": true`) queued just before the name's first record.
+- The first manifest declares an output labelled `Main Display` with `main: true`, unless the program declares another output as main.
+- `mute` and `connection` use a device or panel with that name when one is declared, so a muted microphone or an offline touch panel is reported on the right subject.
+
+## Types and Roles
+
+A new device or source gets a type, and a new control a role, from whole words of its name. The lists are checked in order and the first match wins. A phrase matches whole words, so `Doc Cam` matches `Doc Cam 1` but not `Doctor`. A device or source with no match is `other`; a control with no match has no role. The name types option, or `declare`, overrides the guess.
+
+| Device type | Words |
+| :--- | :--- |
+| `microphone` | mic, mics, microphone, microphones, lavalier, lav |
+| `screen` | screen, projection screen |
+| `shade` | shade, shades, blind, blinds |
+| `lighting` | light, lights, lighting |
+| `projector` | projector, proj |
+| `display` | display, monitor, tv, lcd, led wall, flat panel, video wall |
+| `camera` | camera, cam, ptz |
+| `speaker` | speaker, speakers |
+| `dsp` | dsp, audio processor |
+| `switcher` | switcher, switch, matrix, scaler |
+| `codec` | codec, vtc |
+| `wireless-presentation` | wireless, solstice, airmedia, clickshare, sharelink |
+
+| Source type | Words |
+| :--- | :--- |
+| `doc-cam` | doc cam, doccam, document camera, visualizer |
+| `laptop` | laptop, guest |
+| `pc` | pc, computer, desktop, mac, workstation |
+| `wireless` | wireless, solstice, airmedia, clickshare, sharelink, airplay, miracast |
+| `usb-c` | usb c, usbc |
+| `hdmi` | hdmi |
+| `streaming` | stream, streaming, apple tv, roku, chromecast |
+| `tv` | tv, cable, iptv |
+| `disc` | disc, dvd, blu ray, bluray |
+| `codec` | codec, vtc, zoom, teams |
+| `camera` | camera, cam, ptz |
+
+| Control role | Words |
+| :--- | :--- |
+| `help` | help |
+| `navigation` | nav, navigation, page, menu, tab, back, home |
+| `repeat` | up, down, volume, vol, zoom, pan, tilt, focus, left, right, in, out, slider, sldr, fader |
+
+The role words are the same as the Visualizer's help, navigation and repeatable control patterns, so a control is judged the same way whether it reports a role or not.
 
 ## Expected Client Behavior
 
-A production client module should avoid blocking AV control logic while sending telemetry.
+A production client module must not block AV control logic while it sends data.
 
-- Generate timestamps at the moment the event is recorded.
-- Expose `heartbeat` as a public method that can be scheduled on a recurring timer. For rooms watched in live monitoring, a 60-second heartbeat is recommended; the self-hosted service stores at most one heartbeat row per room every `HEARTBEAT_STORE_INTERVAL` (5 minutes by default), so frequent heartbeats do not grow the database. Accept timer callback arguments only when required by the target platform, as in the Extron `extronlib.system.Timer` callback.
-- Prefer UTC timestamps, such as `2026-06-23T16:20:00Z` or `2026-06-23T16:20:00+00:00`.
-- Queue metrics locally instead of blocking control-system logic on every event.
-- Flush immediately when the queue reaches the configured batch size.
-- Use a timer-based fallback flush so low-volume events are eventually sent.
-- Send batches as `{"messages": [...]}` when batching is supported by the platform.
-- Keep batches at or below 25 messages. The reference client defaults to 20.
-- End a batch early if one more message would pass the 10 KB body limit.
-- Validate successful responses by requiring `ok` to be `true` and `count` to match the number of messages sent.
-- Retry transient failures, including network failures, HTTP `429`, and HTTP `5xx` responses.
-- Treat HTTP `400`, `401`, `403`, `405`, and `413` responses as configuration or payload errors rather than endlessly retrying them.
-- Requeue failed transient batches ahead of newer metrics to preserve order.
-- Log any `warnings` in a `201` response, and treat the batch as sent.
-- Cap the local cache so a long outage cannot exhaust memory.
-- Log send failures clearly enough for field troubleshooting.
+- Create a new run ID when the program starts. A UUID v4 is recommended.
+- Queue records with the time they happened, and number them (`seq`) when they go into a batch. A retried record keeps its `seq` and `at`.
+- Send a batch when it reaches the batch size, after the flush interval, and whenever a status is due. End a batch early rather than pass 64 KB.
+- Send the status snapshot at least every `interval_s` seconds, with no records if nothing else is queued. `states` holds the latest value of every state sent in this run; `dropped` counts records discarded because the queue was full; `queued` counts records waiting.
+- Skip a state that repeats the last value sent for its subject and attribute, so programs can report every poll result.
+- Keep only the newest queued `level` for each subject.
+- Send at most one `measure` per subject and name per hour, unless the value changed.
+- Check the `200` answer: `accepted` + `duplicates` + the number of `rejected` must equal the records sent. Otherwise treat it as a transient failure.
+- Log rejected records and warnings. Never retry a rejected record, and never treat a warning as a failure.
+- Retry network errors and HTTP `5xx` with backoff, and HTTP `429` after its `Retry-After`. Put failed records back ahead of newer ones.
+- Drop the batch and log the problem's `code` and `detail` for HTTP `400`, `401`, `403`, `405`, `413` and `415`.
+- Cap the queue. When it is full, discard the oldest records other than manifests and count them in `status.dropped`.
+- Check names, values and causes before queuing, so programming errors show up in the program's own log.
 
 ## Reference Client Notes
 
-The included Python client records messages with these action mappings:
+The calls of the included Python client send these records:
 
-- `heartbeat()` sends `{"metric": "Ok", "action": "Heartbeat"}`.
-- `start("Display")` sends `{"metric": "Display", "action": "Started"}`.
-- `stop("Display")` sends `{"metric": "Display", "action": "Stopped"}`.
-- `trace("Button Press")` sends `{"metric": "Button Press", "action": "Trace"}`.
-- `connected("Microphone 1")` sends `{"metric": "Microphone 1", "action": "Connected"}`.
-- `disconnected("Microphone 1")` sends `{"metric": "Microphone 1", "action": "Disconnected"}`.
-- `custom("Muted", "Microphone 1")` sends `{"metric": "Microphone 1", "action": "Muted"}`.
-
-The clients do not distinguish between hosting types. Supply the complete ingest URI for the selected deployment.
-
-For self-hosted deployments, point the URI at the `/metrics` endpoint, for example:
-
-```text
-http://<host>:8080/metrics
-```
-
-For AWS Serverless deployments, point the URI at the Lambda Function URL or the optional API Gateway HTTP API `/metrics` invoke URI.
+- `power("room", "warming", cause="user")` sends state `room` `power` `warming`, cause `user`.
+- `power("Projector 1", "on")` declares device `projector-1` (type `projector`) and sends state `projector-1` `power` `on`.
+- `connection("Projector 1", False)` sends state `projector-1` `comms` `offline`.
+- `source("Lectern PC", cause="program")` declares source `lectern-pc` (type `pc`) and sends state `main-display` `source` `lectern-pc`.
+- `mute("Program Audio", True)` and `level("Program Audio", 40, db=-20)` send states `program-audio` `mute` `true` and `level` `40` with `db` `-20`.
+- `press("Help")` declares control `help` (role `help`) and sends event `help` `pressed`.
+- `state("Lift", "Position", "down")` sends state `lift` `x-position` `down`.
+- `measure("Projector 1", "Lamp Hours", 1234)` sends measure `projector-1` `lamp_hours` `1234`.

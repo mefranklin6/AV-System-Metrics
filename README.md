@@ -36,12 +36,18 @@ There are currently two hosting systems that will support any AV controller or d
 
 - [Deprecated self-hosted adapter for the archived Extron REST connector](/Self_Hosted_OLD/README.md)
 
+The client modules and the GCP driver send [ingest contract v2](/Ingest_Contract_v2.md), which the self-hosted system accepts. The AWS implementation accepts contract v1 for now; use the v1 client modules at the [`clients-v1-final`](https://github.com/mefranklin6/AV-System-Metrics/tree/clients-v1-final/Clients) tag with it.
+
 ## Supported Clients
 
 ### Fully tested and validated
 
-- [Extron Control Script Python](/Clients/Extron%20ECS/README.md)
+- [Extron Control Script Python](/Clients/Extron%20ECS/README.md) (the contract v2 module is tested on a workstation against the server; processor testing is in progress)
 - [Generic Python 3](/Clients/Extron%20ECS/README.md) (simply run the ECS module on a workstation)
+
+### In testing
+
+- [Extron Global Configurator Plus driver](/Clients/Extron%20GCP/README.md)
 
 ### AI-written and not yet tested (Testers Needed!)
 
@@ -53,13 +59,9 @@ There are currently two hosting systems that will support any AV controller or d
 
 Don't see your system here? Consider making one with the included [Developer Guide](/Clients/Developer%20Guide/README.md).
 
-### What to log
+### What to report
 
-The [Implementation Guide](/Implementation_Guide.md) describes which events to log and how to name them, on any control platform, so data is comparable across rooms and the Metrics Visualizer can analyze it.
-
-### Future Support
-
-- Extron Global Configurator Plus/Pro if Extron agrees. I want to really fine tune the system before I ask them to port it to a GCP driver.
+The [Implementation Guide](/Implementation_Guide.md) describes what to report and how to name it, on any control platform, so data is comparable across rooms and the Metrics Visualizer can analyze it.
 
 Tried one of the AI-written clients? Please provide feedback on your experience, any issues encountered, and any improvements that could be made. This will help in validating and refining these clients for broader use.
 
@@ -80,7 +82,7 @@ The self-hosted [API server](/Self_Hosted/api/README.md) hosts it, so people ope
 Two optional add-ons help you get answers out of the data. Both are read-only: they never change the metrics database, and they are separate from data collection, so turning them on or off does not change how your control processors send metrics.
 
 - [API server](/Self_Hosted/api/README.md) - a read-only REST API for the self-hosted system, off by default, with its own token and its own read-only database account. Use it to build your own reports and apps.
-- [Metrics Visualizer](/visualizer_app/metrics_visualizer/README.md) - an accessible desktop and web app that shows how rooms and devices are actually used, such as which inputs people pick and which rooms go offline. It reads from the API server or from a CSV export. The API server also hosts its web version, where people sign in with the same accounts as the Monitoring Dashboard.
+- [Metrics Visualizer](/visualizer_app/metrics_visualizer/README.md) - an accessible desktop and web app that shows how rooms and devices are actually used, such as which inputs people pick and which rooms go offline. It reads from the API server or from an export file, including data sent before contract v2. The API server also hosts its web version, where people sign in with the same accounts as the Monitoring Dashboard.
 
 ## Contributions encouraged
 

@@ -27,7 +27,8 @@ PostgreSQL is only available inside the Compose network by default. Set `EXPOSE_
 
 ### Endpoints
 
-- `POST /metrics` - authenticated metric ingest endpoint
+- `POST /v2/ingest` - authenticated ingest endpoint for [ingest contract v2](/Ingest_Contract_v2.md), which the client modules and the GCP driver send
+- `POST /metrics` - authenticated ingest endpoint for contract v1, for control programs not yet moved to v2
 - `GET /health` - unauthenticated database health check
 
 ## Configure
@@ -302,7 +303,7 @@ When `ENABLE_API=true`, Compose adds two services from `docker-compose.api-true.
    - the **HTTPS address of the API**, such as `https://avsm.example.edu:8443`, or of your reverse proxy, such as `https://avsm.example.edu/analytics` (not `https://127.0.0.1:8443`, which only works on the server itself), and
    - **their user account** (step 4), or **their own token** created with `token create`. One account or token per person lets you revoke one person's access without affecting anyone else, and keeps their rate limits separate.
 
-   In the app they open **Data source > Connect to the Analytics API**, enter the address, sign in or enter the token, and choose **Test connection**, then **Load data**. To revoke access later, see the [security notes](#api-server-security-notes). Users who should not have API access can still use a [CSV export](#exporting-a-csv-for-the-metrics-visualizer).
+   In the app they open **Data source > Connect to the Analytics API**, enter the address, sign in or enter the token, and choose **Test connection**, then **Load data**. To revoke access later, see the [security notes](#api-server-security-notes). Users who should not have API access can still use an [export file](#exporting-data-for-the-metrics-visualizer).
 
 The API server also keeps a live status of every room (online or offline, device connections, and attention items) and streams each change to apps as it happens. The [Monitoring Dashboard](/monitoring_dashboard_app/monitoring_dashboard_app/README.md) shows it to the help desk at `https://<server>:8443/`: people sign in with the accounts from step 4. `MONITOR_OFFLINE_MIN`, `MONITOR_FLAP_WINDOW`, `MONITOR_FLAP_MIN_CHANGES`, and `STATUS_LOOKBACK_DAYS` tune its rules; the defaults suit most sites. See [Live status](/Self_Hosted/api/README.md#live-status).
 
@@ -310,15 +311,23 @@ Optional resource and image settings are `API_IMAGE`, `API_PULL_POLICY`, `API_CP
 
 Repository maintainers: the first release of the API server needs a one-time step on GitHub (making the new `avsm-api` container package public) before operators can pull it. See the [rollout checklist](api/ROLLOUT.md).
 
-### Exporting a CSV for the Metrics Visualizer
+### Exporting data for the Metrics Visualizer
 
-The [Metrics Visualizer](/visualizer_app/metrics_visualizer/README.md) can also work from a CSV export, which needs no API server and no change to the server. From the install directory (where `docker-compose.yml` is), export the last 90 days:
+The [Metrics Visualizer](/visualizer_app/metrics_visualizer/README.md) can also work from an export file, which needs no API server and no change to the server. From the install directory (where `docker-compose.yml` is), export the last 90 days:
+
+```sh
+docker compose exec -T postgres psql -U metrics_user -d metrics -At -c "SELECT json_build_object('clientname', clientname, 'event_timestamp', event_timestamp, 'metric', metric, 'action', action, 'event_id', event_id, 'received_at', received_at) FROM metric_events WHERE action <> 'Heartbeat' AND event_timestamp >= now() - interval '90 days' UNION ALL SELECT json_build_object('clientname', clientname, 'hour', hour, 'count', n) FROM (SELECT clientname, date_trunc('hour', event_timestamp, 'UTC') AS hour, count(*) AS n FROM metric_events WHERE action = 'Heartbeat' AND event_timestamp >= now() - interval '90 days' GROUP BY 1, 2) h UNION ALL SELECT json_build_object('clientname', clientname, 'hour', hour, 'count', batches) FROM v2_contact WHERE hour >= now() - interval '90 days' UNION ALL SELECT json_build_object('clientname', clientname, 'run', run, 'first_seen_at', first_seen_at, 'last_seen_at', last_seen_at, 'started_at', started_ts, 'agent', agent, 'subjects', subjects) FROM v2_runs WHERE last_seen_at >= now() - interval '90 days' UNION ALL SELECT json_build_object('clientname', r.clientname, 'run', r.run, 'seq', r.seq, 'at', r.at, 'received_at', r.received_at, 'type', r.type, 'subject', r.subject, 'key', r.key, 'value', r.value, 'cause', r.cause, 'label', u.subjects -> r.subject ->> 'label', 'value_label', CASE WHEN r.key = 'source' THEN u.subjects -> (r.value #>> '{}') ->> 'label' END, 'db', r.record -> 'db') FROM v2_records r JOIN v2_runs u USING (clientname, run) WHERE r.type <> 'manifest' AND r.at >= now() - interval '90 days'" > avsm_export.jsonl
+```
+
+Change `interval '90 days'` (in each of its five places) for another period. The file has the v1 events, the contract v2 runs and records, and each room's contact per hour (v1 heartbeats, which the Visualizer needs for room online percentages, and accepted v2 batches). Heartbeats older than `HEARTBEAT_RETENTION_DAYS` have already been purged. It leaves out `source_ip`. Copy `avsm_export.jsonl` to the workstation (for example with `scp` or WinSCP) and choose **Import an export file** in the app. The file contains every room's usage, so store and share it like any other internal report.
+
+To open v1 events in a spreadsheet, or on a server from before ingest contract v2, export them as CSV instead:
 
 ```sh
 docker compose exec -T postgres psql -U metrics_user -d metrics -c "\copy (SELECT clientname, event_timestamp, metric, action, event_id, received_at FROM metric_events WHERE event_timestamp >= now() - interval '90 days' ORDER BY event_timestamp) TO STDOUT WITH (FORMAT csv, HEADER)" > avsm_export.csv
 ```
 
-Change `interval '90 days'` for another period. The export includes heartbeat rows, which the Visualizer needs for room online percentages; heartbeats older than `HEARTBEAT_RETENTION_DAYS` have already been purged. It leaves out `source_ip`. Copy `avsm_export.csv` to the workstation (for example with `scp` or WinSCP) and choose **Import a CSV export** in the app. The file contains every room's usage, so store and share it like any other internal report. The [Visualizer README](/visualizer_app/metrics_visualizer/README.md#1-csv-export-no-server-changes) has more options.
+The [Visualizer README](/visualizer_app/metrics_visualizer/README.md#1-export-file-no-server-changes) has more options.
 
 ### Disabling
 
@@ -345,22 +354,24 @@ Set `ENABLE_API=false` and run the updater, or `docker compose up -d --remove-or
 curl -i http://<host address>:<port from env file>/health
 ```
 
-### Send a test metric from a workstation
+### Send a test batch from a workstation
 
-Use the same token you put in `.env`:
+Use the same token you put in `.env`. The batch holds one manifest record that says which program sent it; put the current UTC time in both times:
 
 ```sh
-curl -i -X POST http://127.0.0.1:8080/metrics \
+curl -i -X POST http://127.0.0.1:8080/v2/ingest \
   -H 'Authorization: Bearer <change-me-long-random-token>' \
   -H 'Content-Type: application/json' \
-  -d '{"clientname":"workstation","metric":"trace","action":"testing","timestamp":"2026-06-16T21:00:00Z"}'
+  -d '{"v":"2.0","client":"workstation","run":"00000000-0000-4000-8000-000000000001","sent_at":"2026-12-16T21:00:00Z","records":[{"seq":1,"at":"2026-12-16T21:00:00Z","type":"manifest","program":{"name":"curl test"},"room":{"label":"Workstation"},"subjects":[]}]}'
 ```
 
-Successful requests return HTTP `201`:
+Successful requests return HTTP `200`:
 
 ```json
-{"ok":true,"count":1}
+{"accepted":1,"duplicates":0,"ok":true,"rejected":[],"warnings":[]}
 ```
+
+Sending the same batch again counts it as a duplicate. A `clock_skew` warning means `sent_at` is more than 120 seconds from the server's clock.
 
 ## Inspecting the Database
 
