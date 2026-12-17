@@ -1,0 +1,174 @@
+range 2026-09-01T00:00:00.000Z 2026-11-10T00:00:00.000Z
+overview rooms=24 buildings=6 devices=54 events=144685 heartbeats=1028925 sessions=4392 systemHours=7025.541667 daily=4.181870 deviceHours=13528.578424 inputByTime=pc inputBySelections=pc busy=1/9/0.722095 busyDay=2
+issueCounts info=91 warning=5 critical=2
+room AJH_125A building=AJH events=5114 first=2026-09-01T17:22:59.800Z last=2026-11-09T23:51:32.000Z sessions=153 hours=257.128056 util=0.325652 afterHours=13.215000 avg=1.680576 reboots=0 deviceHours=409.464204 devices=Camera 1|Projector 1 topInput=pc/163 issues=0,0,1 online=1.000000 help=0 presses=1492
+room AJH_130 building=AJH events=6109 first=2026-09-01T17:28:46.800Z last=2026-11-09T22:25:16.200Z sessions=183 hours=303.300278 util=0.395541 afterHours=7.040278 avg=1.657379 reboots=0 deviceHours=607.196026 devices=Display 1|Projector 1 topInput=pc/207 issues=1,0,0 online=1.000000 help=1 presses=1746
+room AJH_204 building=AJH events=6349 first=2026-09-01T15:55:27.800Z last=2026-11-09T23:56:26.000Z sessions=216 hours=347.485000 util=0.452182 afterHours=8.800833 avg=1.608727 reboots=0 deviceHours=347.837146 devices=Projector 1 topInput=pc/228 issues=3,0,0 online=1.000000 help=3 presses=2099
+room ARTS_107 building=ARTS events=7304 first=2026-09-01T15:55:23.800Z last=2026-11-09T23:43:18.000Z sessions=210 hours=336.938611 util=0.431976 afterHours=13.388333 avg=1.604470 reboots=10 deviceHours=850.512121 devices=Camera 1|Projector 1|Projector 2 topInput=pc/201 issues=3,0,0 online=1.000000 help=2 presses=2102
+room ARTS_120 building=ARTS events=6676 first=2026-09-01T17:23:01.800Z last=2026-11-09T23:51:26.000Z sessions=232 hours=367.272500 util=0.479905 afterHours=7.823333 avg=1.583071 reboots=0 deviceHours=367.651752 devices=Projector_1 topInput=pc/199 issues=5,0,0 online=1.000000 help=15 presses=2301
+room Arts_215 building=ARTS events=4983 first=2026-09-01T20:28:58.800Z last=2026-11-09T23:23:08.348117Z sessions=147 hours=231.669722 util=0.298301 afterHours=8.242500 avg=1.575985 reboots=0 deviceHours=231.909152 devices=Projector 1 topInput=pc/145 issues=2,0,0 online=1.000000 help=2 presses=1471
+room BSS_108 building=BSS events=4786 first=2026-09-01T15:53:14.800Z last=2026-11-09T20:24:52.000Z sessions=151 hours=243.734444 util=0.319211 afterHours=4.645556 avg=1.614135 reboots=0 deviceHours=528.358079 devices=Camera 1|Camera 2|Projector 1 topInput=pc/159 issues=2,0,0 online=1.000000 help=2 presses=1461
+room BSS_112 building=BSS events=8004 first=2026-09-01T15:53:42.800Z last=2026-11-09T23:21:51.000Z sessions=216 hours=335.345833 util=0.430902 afterHours=12.600556 avg=1.552527 reboots=10 deviceHours=1048.997069 devices=Camera_1|Camera_2|Projector_1|Projector_2 topInput=pc/215 issues=35,0,0 online=1.000000 help=105 presses=2132
+room BSS_238 building=BSS events=5781 first=2026-09-01T17:28:37.800Z last=2026-11-09T23:37:23.000Z sessions=160 hours=247.574167 util=0.312790 afterHours=13.294167 avg=1.547339 reboots=10 deviceHours=796.649996 devices=Camera 1|Camera 2|Projector 1|Projector 2 topInput=pc/139 issues=3,0,0 online=1.000000 help=3 presses=1553
+room BSS_241 building=BSS events=7177 first=2026-09-01T17:24:36.000Z last=2026-11-09T23:55:36.500Z sessions=212 hours=331.650278 util=0.421727 afterHours=15.776667 avg=1.564388 reboots=10 deviceHours=1025.614782 devices=Camera 1|Camera 2|Projector 1|Projector 2 topInput=pc/185 issues=0,0,0 online=1.000000 help=0 presses=2081
+room BSS_245 building=BSS events=8317 first=2026-09-01T15:55:46.800Z last=2026-11-09T23:55:25.000Z sessions=230 hours=354.313611 util=0.458904 afterHours=10.594167 avg=1.540494 reboots=0 deviceHours=1092.634062 devices=Camera 1|Camera 2|Display 1|Projector 1 topInput=pc/248 issues=4,1,0 online=1.000000 help=4 presses=2291
+room HOLT_155 building=HOLT events=6018 first=2026-09-01T17:23:22.800Z last=2026-11-09T23:59:34.000Z sessions=177 hours=279.536944 util=0.349052 afterHours=18.096944 avg=1.579305 reboots=0 deviceHours=712.184662 devices=Camera 1|Display 1|Projector 1 topInput=pc/154 issues=3,2,0 online=1.000000 help=3 presses=1707
+room HOLT_185 building=HOLT events=4689 first=2026-09-01T17:26:12.800Z last=2026-11-09T23:58:02.000Z sessions=146 hours=235.833889 util=0.302483 afterHours=9.274167 avg=1.615301 reboots=0 deviceHours=236.070175 devices=Projector 1 topInput=pc/144 issues=5,1,0 online=0.991667 help=5 presses=1492
+room Holt_171 building=HOLT events=4642 first=2026-09-01T17:28:03.800Z last=2026-11-09T23:52:06.000Z sessions=129 hours=199.450833 util=0.253693 afterHours=9.434722 avg=1.546130 reboots=1 deviceHours=399.816106 devices=Display 1|Projector 1 topInput=pc/148 issues=1,0,0 online=1.000000 help=1 presses=1276
+room Holt_210 building=HOLT events=5773 first=2026-09-01T17:21:25.800Z last=2026-11-09T23:44:54.000Z sessions=175 hours=277.809167 util=0.358052 afterHours=9.628333 avg=1.587481 reboots=0 deviceHours=429.901799 devices=Camera 1|Projector 1 topInput=pc/189 issues=3,0,0 online=1.000000 help=3 presses=1744
+room LIB_014 building=LIB events=6638 first=2026-09-01T15:52:17.800Z last=2026-11-09T23:25:05.000Z sessions=196 hours=320.521111 util=0.414034 afterHours=10.410000 avg=1.635312 reboots=10 deviceHours=641.679165 devices=Display 1|Display 2 topInput=pc/183 issues=1,0,0 online=1.000000 help=1 presses=1915
+room LIB_120 building=LIB events=5357 first=2026-09-01T15:51:06.800Z last=2026-11-09T21:36:24.761506Z sessions=171 hours=274.389722 util=0.351986 afterHours=10.752222 avg=1.604618 reboots=0 deviceHours=291.695109 devices=Projector 1 topInput=pc/164 issues=6,1,0 online=1.000000 help=6 presses=1666
+room LIB_201 building=LIB events=5437 first=2026-09-01T15:57:15.800Z last=2026-11-09T23:44:17.804417Z sessions=169 hours=274.145000 util=0.361930 afterHours=3.059167 avg=1.622160 reboots=0 deviceHours=274.421823 devices=Projector 1 topInput=pc/92 issues=0,0,0 online=1.000000 help=0 presses=1624
+room LIB_202 building=LIB events=5156 first=2026-09-01T15:45:00.000Z last=2026-11-09T22:21:23.272407Z sessions=171 hours=275.414444 util=0.364735 afterHours=2.227778 avg=1.610611 reboots=0 deviceHours=275.693983 devices=Projector 1 topInput=pc/163 issues=4,0,0 online=1.000000 help=4 presses=1724
+room LIB_310 building=LIB events=4621 first=2026-09-01T17:28:50.800Z last=2026-11-09T23:56:57.000Z sessions=158 hours=257.237500 util=0.326891 afterHours=12.395833 avg=1.628085 reboots=0 deviceHours=257.491045 devices=Projector 1 topInput=pc/146 issues=2,0,0 online=1.000000 help=2 presses=1544
+room SCI_101 building=SCI events=5781 first=2026-09-01T17:28:13.800Z last=2026-11-09T23:55:03.000Z sessions=172 hours=263.475833 util=0.340433 afterHours=8.491389 avg=1.531836 reboots=0 deviceHours=569.312607 devices=Camera 1|Camera 2|Projector 1 topInput=pc/164 issues=0,0,0 online=1.000000 help=0 presses=1666
+room SCI_150 building=SCI events=5949 first=2026-09-01T17:21:01.800Z last=2026-11-09T23:48:09.000Z sessions=177 hours=294.405278 util=0.371972 afterHours=15.798333 avg=1.663307 reboots=0 deviceHours=607.447397 devices=Camera 1|Camera 2|Projector 1 topInput=pc/172 issues=1,0,0 online=1.000000 help=0 presses=1710
+room SCI_305 building=SCI events=7872 first=2026-09-01T15:57:56.800Z last=2026-11-09T23:49:16.000Z sessions=232 hours=378.973889 util=0.486322 afterHours=14.718889 avg=1.633508 reboots=0 deviceHours=1187.762518 devices=Camera 1|Camera 2|Display 1|Projector 1 topInput=pc/240 issues=4,0,0 online=1.000000 help=4 presses=2284
+room Sci_220 building=SCI events=6152 first=2026-09-01T15:55:07.800Z last=2026-11-04T20:30:07.500Z sessions=209 hours=337.935556 util=0.433986 afterHours=12.879722 avg=1.616917 reboots=0 deviceHours=338.277646 devices=Projector 1 topInput=pc/218 issues=3,0,1 online=0.829167 help=2 presses=2038
+sessions AJH_125A system=153/257.128056 devices=244/409.464204 inputs=446/257.064613 mutes=596/1833.910115 powerOn=153 automatic=153 orphan=0 duplicate=10
+  detail bb91406acbc497ce
+sessions AJH_130 system=183/303.300278 devices=366/607.196026 inputs=496/303.222718 mutes=696/1746.380336 powerOn=183 automatic=183 orphan=0 duplicate=7
+  detail 5cdcdf3a7d4a0913
+sessions AJH_204 system=216/347.485000 devices=216/347.837146 inputs=605/347.395493 mutes=589/856.193355 powerOn=216 automatic=216 orphan=0 duplicate=12
+  detail bad0ab9e0272782c
+sessions ARTS_107 system=210/336.938611 devices=532/850.512121 inputs=581/336.850318 mutes=786/1864.735772 powerOn=210 automatic=210 orphan=0 duplicate=9
+  detail da084757bdce55a2
+sessions ARTS_120 system=232/367.272500 devices=232/367.651752 inputs=482/363.493333 mutes=674/934.614760 powerOn=232 automatic=0 orphan=0 duplicate=15
+  detail 3295d6e77ea6d55f
+sessions Arts_215 system=147/231.669722 devices=147/231.909152 inputs=429/231.607255 mutes=707/2764.151678 powerOn=147 automatic=147 orphan=0 duplicate=4
+  detail 9d6aeee2d90474f5
+sessions BSS_108 system=151/243.734444 devices=325/528.358079 inputs=419/243.671066 mutes=415/926.644209 powerOn=151 automatic=151 orphan=0 duplicate=13
+  detail d62be5ab2efb1fb7
+sessions BSS_112 system=216/335.345833 devices=674/1048.997069 inputs=431/331.894167 mutes=1046/2887.400260 powerOn=216 automatic=0 orphan=0 duplicate=8
+  detail da987c887197e8c5
+sessions BSS_238 system=160/247.574167 devices=512/796.649996 inputs=438/247.507307 mutes=640/2011.420997 powerOn=160 automatic=160 orphan=0 duplicate=9
+  detail 98c06e71ad723e0d
+sessions BSS_241 system=212/331.650278 devices=662/1025.614782 inputs=600/331.561978 mutes=609/924.428183 powerOn=212 automatic=212 orphan=0 duplicate=15
+  detail c40b9a0d4429c61c
+sessions BSS_245 system=230/354.313611 devices=714/1092.634062 inputs=617/354.218572 mutes=889/1849.646934 powerOn=230 automatic=230 orphan=0 duplicate=12
+  detail 16b74d92b7cf6ffd
+sessions HOLT_155 system=177/279.536944 devices=436/712.184662 inputs=468/281.456534 mutes=663/1918.728670 powerOn=177 automatic=171 orphan=1 duplicate=13
+  detail 16af7008cc7841b
+sessions HOLT_185 system=146/235.833889 devices=146/236.070175 inputs=396/235.773755 mutes=561/1865.893438 powerOn=146 automatic=146 orphan=0 duplicate=13
+  detail a13e18353d64caee
+sessions Holt_171 system=129/199.450833 devices=258/399.816106 inputs=356/198.694939 mutes=627/2718.381787 powerOn=129 automatic=128 orphan=1 duplicate=7
+  detail 43218fcff96c90d1
+sessions Holt_210 system=175/277.809167 devices=270/429.901799 inputs=486/277.736886 mutes=666/1818.562747 powerOn=175 automatic=175 orphan=0 duplicate=8
+  detail c4d2cb4093c56940
+sessions LIB_014 system=196/320.521111 devices=392/641.679165 inputs=557/320.439880 mutes=754/1812.901821 powerOn=196 automatic=196 orphan=0 duplicate=7
+  detail b3af92056532ce12
+sessions LIB_120 system=171/274.389722 devices=171/291.695109 inputs=436/274.318457 mutes=647/1830.052750 powerOn=171 automatic=171 orphan=0 duplicate=7
+  detail b065d34ef10c03fa
+sessions LIB_201 system=169/274.145000 devices=169/274.421823 inputs=515/274.074937 mutes=666/1861.401166 powerOn=169 automatic=169 orphan=0 duplicate=11
+  detail 16091cf2bccf8cdf
+sessions LIB_202 system=171/275.414444 devices=171/275.693983 inputs=480/275.342783 mutes=494/897.679878 powerOn=171 automatic=171 orphan=0 duplicate=12
+  detail b63cc3e4326dae8e
+sessions LIB_310 system=158/257.237500 devices=158/257.491045 inputs=416/257.172345 mutes=448/936.203230 powerOn=158 automatic=158 orphan=0 duplicate=10
+  detail 99c1cc368c1e8219
+sessions SCI_101 system=172/263.475833 devices=370/569.312607 inputs=452/263.403663 mutes=645/1876.735254 powerOn=172 automatic=172 orphan=0 duplicate=14
+  detail 71def57cd289e634
+sessions SCI_150 system=177/294.405278 devices=369/607.447397 inputs=486/294.331047 mutes=683/1887.666484 powerOn=177 automatic=177 orphan=0 duplicate=6
+  detail ed4dea9ebd23c239
+sessions SCI_305 system=232/378.973889 devices=730/1187.762518 inputs=647/378.876103 mutes=668/941.768144 powerOn=232 automatic=232 orphan=0 duplicate=14
+  detail d4f47d284f05df48
+sessions Sci_220 system=209/337.935556 devices=209/338.277646 inputs=542/337.849941 mutes=594/857.155551 powerOn=209 automatic=209 orphan=0 duplicate=17
+  detail 6525e66f8b26d197
+issue helpEvents info BSS_245 null 2026-09-01T16:03:45.000Z 2026-09-01T16:03:45.000Z 1
+issue helpEvents info BSS_238 null 2026-09-01T18:42:12.000Z 2026-09-01T18:42:12.000Z 1
+issue helpEvents info ARTS_120 null 2026-09-01T18:43:42.000Z 2026-09-01T18:45:00.000Z 3
+issue helpEvents info BSS_112 null 2026-09-01T22:40:19.000Z 2026-09-01T22:43:06.000Z 3
+issue helpEvents info HOLT_155 null 2026-09-02T19:27:07.000Z 2026-09-02T19:27:07.000Z 1
+issue helpEvents info BSS_112 null 2026-09-02T20:39:57.000Z 2026-09-02T20:40:48.000Z 3
+issue helpEvents info ARTS_120 null 2026-09-03T01:58:37.000Z 2026-09-03T01:59:24.000Z 3
+issue helpEvents info LIB_120 null 2026-09-03T22:13:04.000Z 2026-09-03T22:13:04.000Z 1
+issue helpEvents info Sci_220 null 2026-09-04T00:34:04.000Z 2026-09-04T00:34:04.000Z 1
+issue helpEvents info HOLT_185 null 2026-09-04T20:45:26.000Z 2026-09-04T20:45:26.000Z 1
+issue helpEvents info BSS_112 null 2026-09-05T01:46:17.000Z 2026-09-05T01:48:36.000Z 3
+issue helpEvents info AJH_130 null 2026-09-07T19:28:32.000Z 2026-09-07T19:28:32.000Z 1
+issue helpEvents info LIB_310 null 2026-09-08T17:42:02.000Z 2026-09-08T17:42:02.000Z 1
+issue helpEvents info LIB_120 null 2026-09-09T00:07:50.000Z 2026-09-09T00:07:50.000Z 1
+issue helpEvents info BSS_112 null 2026-09-09T20:24:38.000Z 2026-09-09T20:27:24.000Z 3
+issue helpEvents info BSS_112 null 2026-09-11T00:11:10.000Z 2026-09-11T00:13:17.000Z 3
+issue helpEvents info BSS_112 null 2026-09-12T02:57:38.000Z 2026-09-12T02:58:29.000Z 3
+issue helpEvents info BSS_112 null 2026-09-14T21:14:26.000Z 2026-09-14T21:16:26.000Z 3
+issue helpEvents info LIB_014 null 2026-09-15T21:08:12.000Z 2026-09-15T21:08:12.000Z 1
+issue helpEvents info ARTS_120 null 2026-09-17T16:19:06.000Z 2026-09-17T16:21:52.000Z 3
+issue helpEvents info BSS_112 null 2026-09-21T22:27:47.000Z 2026-09-21T22:30:14.000Z 3
+issue helpEvents info HOLT_185 null 2026-09-21T22:33:57.000Z 2026-09-21T22:33:57.000Z 1
+issue helpEvents info ARTS_107 null 2026-09-22T00:30:21.000Z 2026-09-22T00:30:21.000Z 1
+issue helpEvents info LIB_202 null 2026-09-22T23:41:08.000Z 2026-09-22T23:41:08.000Z 1
+issue helpEvents info AJH_204 null 2026-09-24T19:56:45.000Z 2026-09-24T19:56:45.000Z 1
+issue helpEvents info ARTS_120 null 2026-09-24T22:16:36.000Z 2026-09-24T22:18:40.000Z 3
+issue helpEvents info BSS_112 null 2026-09-25T18:25:53.000Z 2026-09-25T18:27:25.000Z 3
+issue helpEvents info BSS_112 null 2026-09-25T20:46:07.000Z 2026-09-25T20:49:17.000Z 3
+issue helpEvents info BSS_108 null 2026-09-26T02:41:20.000Z 2026-09-26T02:41:20.000Z 1
+issue helpEvents info LIB_120 null 2026-09-26T18:18:49.000Z 2026-09-26T18:18:49.000Z 1
+issue helpEvents info BSS_112 null 2026-09-28T23:22:26.000Z 2026-09-28T23:23:28.000Z 3
+issue helpEvents info BSS_112 null 2026-09-30T01:08:53.000Z 2026-09-30T01:10:22.000Z 3
+issue helpEvents info LIB_120 null 2026-09-30T16:22:49.000Z 2026-09-30T16:22:49.000Z 1
+issue helpEvents info Holt_210 null 2026-09-30T20:01:45.000Z 2026-09-30T20:01:45.000Z 1
+issue helpEvents info LIB_120 null 2026-10-01T16:29:05.000Z 2026-10-01T16:29:05.000Z 1
+issue helpEvents info Holt_171 null 2026-10-04T01:14:32.000Z 2026-10-04T01:14:32.000Z 1
+issue helpEvents info BSS_112 null 2026-10-05T18:20:44.000Z 2026-10-05T18:23:09.000Z 3
+issue helpEvents info HOLT_155 null 2026-10-05T21:57:58.000Z 2026-10-05T21:57:58.000Z 1
+issue helpEvents info BSS_112 null 2026-10-06T17:34:13.000Z 2026-10-06T17:36:26.000Z 3
+issue helpEvents info SCI_305 null 2026-10-06T17:36:21.000Z 2026-10-06T17:36:21.000Z 1
+issue helpEvents info LIB_202 null 2026-10-07T01:11:47.000Z 2026-10-07T01:11:47.000Z 1
+issue helpEvents info BSS_245 null 2026-10-07T02:45:46.000Z 2026-10-07T02:45:46.000Z 1
+issue helpEvents info BSS_112 null 2026-10-07T02:55:16.000Z 2026-10-07T02:56:12.000Z 3
+issue helpEvents info BSS_112 null 2026-10-07T17:43:35.000Z 2026-10-07T17:46:05.000Z 3
+issue helpEvents info SCI_305 null 2026-10-07T23:31:06.000Z 2026-10-07T23:31:06.000Z 1
+issue helpEvents info Sci_220 null 2026-10-08T01:17:56.000Z 2026-10-08T01:17:56.000Z 1
+issue helpEvents info HOLT_185 null 2026-10-08T03:14:47.000Z 2026-10-08T03:14:47.000Z 1
+issue helpEvents info SCI_305 null 2026-10-09T02:40:06.000Z 2026-10-09T02:40:06.000Z 1
+issue helpEvents info BSS_245 null 2026-10-09T19:37:37.000Z 2026-10-09T19:37:37.000Z 1
+issue helpEvents info AJH_204 null 2026-10-10T01:21:59.000Z 2026-10-10T01:21:59.000Z 1
+issue helpEvents info HOLT_185 null 2026-10-12T16:45:17.000Z 2026-10-12T16:45:17.000Z 1
+issue helpEvents info HOLT_155 null 2026-10-13T22:54:20.000Z 2026-10-13T22:54:20.000Z 1
+issue helpEvents info BSS_112 null 2026-10-13T23:37:17.000Z 2026-10-13T23:39:36.000Z 3
+issue helpEvents info BSS_112 null 2026-10-14T16:52:56.000Z 2026-10-14T16:53:45.000Z 3
+issue helpEvents info LIB_202 null 2026-10-14T18:11:08.000Z 2026-10-14T18:11:08.000Z 1
+issue helpEvents info BSS_112 null 2026-10-14T21:09:04.000Z 2026-10-14T21:10:45.000Z 3
+issue helpEvents info Arts_215 null 2026-10-15T18:24:27.000Z 2026-10-15T18:24:27.000Z 1
+issue helpEvents info BSS_112 null 2026-10-15T23:00:13.000Z 2026-10-15T23:02:06.000Z 3
+issue helpEvents info BSS_112 null 2026-10-16T17:40:54.000Z 2026-10-16T17:43:38.000Z 3
+issue helpEvents info BSS_112 null 2026-10-16T21:04:21.000Z 2026-10-16T21:05:58.000Z 3
+issue helpEvents info LIB_202 null 2026-10-17T01:29:31.000Z 2026-10-17T01:29:31.000Z 1
+issue helpEvents info SCI_305 null 2026-10-19T16:00:36.000Z 2026-10-19T16:00:36.000Z 1
+issue helpEvents info HOLT_185 null 2026-10-19T17:01:18.000Z 2026-10-19T17:01:18.000Z 1
+issue helpEvents info BSS_245 null 2026-10-19T19:38:55.000Z 2026-10-19T19:38:55.000Z 1
+issue helpEvents info BSS_112 null 2026-10-20T00:13:09.000Z 2026-10-20T00:15:37.000Z 3
+issue helpEvents info BSS_112 null 2026-10-20T22:54:13.000Z 2026-10-20T22:56:00.000Z 3
+issue helpEvents info ARTS_107 null 2026-10-21T00:06:14.000Z 2026-10-21T00:06:14.000Z 1
+issue helpEvents info LIB_120 null 2026-10-21T19:22:17.000Z 2026-10-21T19:22:17.000Z 1
+issue helpEvents info Holt_210 null 2026-10-21T19:28:37.000Z 2026-10-21T19:28:37.000Z 1
+issue helpEvents info LIB_310 null 2026-10-21T19:39:15.000Z 2026-10-21T19:39:15.000Z 1
+issue helpEvents info BSS_112 null 2026-10-22T02:54:06.000Z 2026-10-22T02:55:47.000Z 3
+issue helpEvents info BSS_112 null 2026-10-26T22:03:01.000Z 2026-10-26T22:04:07.000Z 3
+issue helpEvents info BSS_238 null 2026-10-27T19:58:20.000Z 2026-10-27T19:58:20.000Z 1
+issue helpEvents info BSS_108 null 2026-10-27T22:35:41.000Z 2026-10-27T22:35:41.000Z 1
+issue helpEvents info BSS_112 null 2026-10-28T18:54:20.000Z 2026-10-28T18:55:48.000Z 3
+issue helpEvents info BSS_238 null 2026-10-28T19:53:30.000Z 2026-10-28T19:53:30.000Z 1
+issue helpEvents info BSS_112 null 2026-10-28T20:32:18.000Z 2026-10-28T20:33:03.000Z 3
+issue repeatedPresses warning BSS_245 Video Mute 2026-10-29T17:41:02.000Z 2026-10-29T17:41:08.300Z 8
+issue helpEvents info BSS_112 null 2026-10-29T18:39:04.000Z 2026-10-29T18:41:13.000Z 3
+issue heartbeatGap warning HOLT_185 null 2026-10-30T15:00:00.000Z 2026-10-30T21:00:00.000Z 6
+issue rapidPowerCycling warning HOLT_155 null 2026-10-30T21:56:28.000Z 2026-10-30T22:03:04.000Z 3
+issue helpEvents info ARTS_120 null 2026-11-02T16:03:52.000Z 2026-11-02T16:06:49.000Z 3
+issue longDeviceSession warning LIB_120 Projector 1 2026-11-02T23:25:05.869920Z 2026-11-03T17:37:03.000Z 18
+issue helpEvents info BSS_112 null 2026-11-03T00:02:07.000Z 2026-11-03T00:03:56.000Z 3
+issue helpEvents info BSS_112 null 2026-11-03T21:44:33.000Z 2026-11-03T21:46:41.000Z 3
+issue helpEvents info BSS_112 null 2026-11-04T00:23:11.000Z 2026-11-04T00:25:46.000Z 3
+issue connectionFlapping critical AJH_125A Projector 1 2026-11-04T20:20:00.000Z 2026-11-04T20:29:45.000Z 12
+issue longDeviceSession info Sci_220 Projector 1 2026-11-04T20:21:28.719792Z 2026-11-05T12:21:28.719792Z 16
+issue heartbeatGap critical Sci_220 null 2026-11-04T21:00:00.000Z 2026-11-10T00:00:00.000Z 123
+issue helpEvents info BSS_112 null 2026-11-05T03:19:07.000Z 2026-11-05T03:21:10.000Z 3
+issue rapidSourceChanges info SCI_150 null 2026-11-05T17:33:00.000Z 2026-11-05T17:34:10.000Z 6
+issue helpEvents info AJH_204 null 2026-11-05T19:01:04.000Z 2026-11-05T19:01:04.000Z 1
+issue rapidPowerCycling warning HOLT_155 null 2026-11-06T18:02:11.000Z 2026-11-06T18:08:23.000Z 4
+issue helpEvents info Holt_210 null 2026-11-06T19:48:29.000Z 2026-11-06T19:48:29.000Z 1
+issue rapidNavigation info ARTS_107 null 2026-11-06T22:07:00.000Z 2026-11-06T22:07:20.900Z 12
+issue helpEvents info Arts_215 null 2026-11-06T22:54:27.000Z 2026-11-06T22:54:27.000Z 1
+issue helpEvents info BSS_112 null 2026-11-07T01:10:08.000Z 2026-11-07T01:11:46.000Z 3
+issue helpEvents info BSS_112 null 2026-11-09T16:23:58.000Z 2026-11-09T16:25:48.000Z 3
+quality excluded=12 admin=0 unclassified=0 orphan=2 duplicate=253 unterminated=1017

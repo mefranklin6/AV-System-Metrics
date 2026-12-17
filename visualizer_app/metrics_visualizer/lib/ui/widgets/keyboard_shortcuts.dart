@@ -54,7 +54,7 @@ Map<ShortcutActivator, Intent> buildAppShortcuts() {
 List<(String keys, String action)> describeAppShortcuts() {
   final analysis = AppDestination.values.where((d) => d.isAnalysis).toList();
   return [
-    ('Ctrl+O', 'Open a CSV export'),
+    ('Ctrl+O', 'Open an export file'),
     ('Ctrl+D', 'Data source page'),
     ('Ctrl+,', 'Settings'),
     for (var i = 0; i < analysis.length && i < 8; i++) ('Ctrl+${i + 1}', analysis[i].label),

@@ -199,6 +199,9 @@ void main() {
       expect(clients.map((c) => c.clientName), ['BSS_245', 'HOLT_155']);
       expect(clients.first.heartbeatCount, 400);
       expect(clients.last.firstEvent, isNull);
+      // Servers older than contract v2 leave the record fields out.
+      expect(clients.first.recordCount, 0);
+      expect(clients.first.lastRecord, isNull);
     });
 
     test('health is unauthenticated and maps 503 to false', () async {
@@ -422,12 +425,118 @@ void main() {
           }));
       expect(await api.estimateEventCount(from: from, to: to), 15);
       expect(await api.estimateEventCount(from: from, to: to, clients: {'A_2'}), 5);
+      final v2 = clientWith((req) async => jsonResponse({
+            'clients': [
+              {'clientname': 'A_1', 'event_count': 10, 'heartbeat_count': 1, 'record_count': 0},
+              {
+                'clientname': 'GCP_1',
+                'event_count': 0,
+                'heartbeat_count': 0,
+                'record_count': 7,
+                'first_record': '2026-11-02T00:00:00.000000Z',
+                'last_record': '2026-11-03T00:00:00.000000Z'
+              },
+            ]
+          }));
+      expect(await v2.estimateEventCount(from: from, to: to), 17);
+      expect((await v2.clients(from: from, to: to)).last.lastRecord, DateTime.utc(2026, 11, 3));
     });
 
     test('invalid ranges are rejected before any request', () async {
       final api = clientWith((req) async => fail('no request expected'));
       expect(() => api.fetchAllEvents(from: to, to: from), throwsArgumentError);
       expect(() => api.fetchAllEvents(from: DateTime.utc(2024), to: DateTime.utc(2026)), throwsArgumentError);
+    });
+  });
+
+  group('contract v2', () {
+    Map<String, Object?> record(int i, {String type = 'state', Object? value = 'pc'}) => {
+          'id': i,
+          'clientname': 'GCP_101',
+          'run': '6f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f',
+          'seq': i,
+          'at': '2026-11-10T10:${i.toString().padLeft(2, '0')}:00.000000Z',
+          'received_at': '2026-11-10T10:${i.toString().padLeft(2, '0')}:01.000000Z',
+          'type': type,
+          'subject': 'main-display',
+          'label': 'Main Display',
+          'key': 'source',
+          'value': value,
+          'value_label': value == 'pc' ? 'Lectern PC' : null,
+          'cause': 'user',
+          'clock_skew_ms': 12,
+          'record': {'seq': i},
+        };
+
+    test('records follow next_cursor and send the type filter', () async {
+      final requests = <Uri>[];
+      final api = clientWith((req) async {
+        requests.add(req.url);
+        return switch (req.url.queryParameters['cursor']) {
+          null => jsonResponse({'records': [record(1), record(2, value: 31.5, type: 'measure')], 'next_cursor': 'c1'}),
+          _ => jsonResponse({'records': [record(3, value: null, type: 'event')], 'next_cursor': null}),
+        };
+      });
+      final progress = <ApiProgress>[];
+      final records = await api.fetchAllRecords(
+          from: from, to: to, clients: {'GCP_101'}, types: {'state', 'event', 'measure'}, onProgress: progress.add);
+      expect(requests.first.path, '/api/v1/records');
+      expect(requests.first.queryParametersAll['type'], ['event', 'measure', 'state']);
+      expect(requests.first.queryParametersAll['client'], ['GCP_101']);
+      expect(requests[1].queryParameters['cursor'], 'c1');
+      expect(records, hasLength(3));
+      expect(records.first.valueLabel, 'Lectern PC');
+      expect(records.first.at, DateTime.utc(2026, 11, 10, 10, 1));
+      expect(records[1].value, 31.5);
+      expect(records.last.value, isNull);
+      expect(progress.last.message, contains('records'));
+      expect(progress.last.fraction, 1.0);
+    });
+
+    test('records and events share the download limit', () async {
+      final api = AnalyticsApiClient(
+        baseUrl: Uri.parse('https://avsm.example.edu'),
+        token: token,
+        maxEvents: 3,
+        httpClient: MockClient((req) async => jsonResponse({'records': [record(1), record(2)], 'next_cursor': null})),
+      );
+      await expectLater(api.fetchAllRecords(from: from, to: to, alreadyLoaded: 2), throwsA(isA<ApiException>()));
+    });
+
+    test('runs are parsed with their subjects; a truncated list is an error', () async {
+      final runs = clientWith((req) async {
+        expect(req.url.path, '/api/v1/runs');
+        return jsonResponse({
+          'truncated': false,
+          'runs': [
+            {
+              'clientname': 'GCP_101',
+              'run': '6f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f',
+              'first_seen_at': '2026-11-10T08:00:00.000000Z',
+              'last_seen_at': '2026-11-10T18:00:00.000000Z',
+              'started_at': null,
+              'agent': 'avsm-gcp/0.4.0',
+              'max_seq': 4,
+              'program': null,
+              'room': null,
+              'subjects': [
+                {'id': 'main-display', 'kind': 'output', 'label': 'Main Display', 'main': true},
+                {'id': 'projector', 'kind': 'device', 'label': 'Projector', 'type': 'projector'},
+              ],
+              'status_at': null,
+              'clock_skew_ms': null,
+            }
+          ]
+        });
+      });
+      final list = await runs.fetchRuns(from: from, to: to);
+      expect(list.single.agent, 'avsm-gcp/0.4.0');
+      expect(list.single.startedAt, isNull);
+      expect(list.single.subjects.first.main, isTrue);
+      expect(list.single.subjects.last.extra, {'type': 'projector'});
+
+      final truncated = clientWith((req) async => jsonResponse({'truncated': true, 'runs': []}));
+      await expectLater(truncated.fetchRuns(from: from, to: to), throwsA(isA<ApiException>()));
     });
   });
 
@@ -590,7 +699,7 @@ void main() {
     });
   });
 
-  test('loadDataset combines info, events and heartbeats', () async {
+  test('loadDataset combines info, events, records, runs and heartbeats', () async {
     final api = clientWith((req) async {
       switch (req.url.pathSegments.last) {
         case 'info':
@@ -602,6 +711,30 @@ void main() {
           });
         case 'events':
           return jsonResponse({'events': [event(1), event(2)], 'next_cursor': null});
+        case 'records':
+          expect(req.url.queryParametersAll['type'], ['event', 'measure', 'state']);
+          return jsonResponse({
+            'records': [
+              {
+                'id': 1, 'clientname': 'GCP_101', 'run': 'r1', 'seq': 1,
+                'at': '2026-11-10T10:05:00.000000Z', 'received_at': '2026-11-10T10:05:01.000000Z',
+                'type': 'state', 'subject': 'room', 'label': null, 'key': 'power', 'value': true,
+                'value_label': null, 'cause': 'user', 'clock_skew_ms': 0, 'record': {'seq': 1},
+              }
+            ],
+            'next_cursor': null
+          });
+        case 'runs':
+          return jsonResponse({
+            'truncated': false,
+            'runs': [
+              {
+                'clientname': 'GCP_101', 'run': 'r1',
+                'first_seen_at': '2026-11-10T10:00:00.000000Z', 'last_seen_at': '2026-11-10T11:00:00.000000Z',
+                'started_at': null, 'agent': null, 'subjects': [],
+              }
+            ]
+          });
         case 'heartbeats':
           return jsonResponse({
             'truncated': false,
@@ -622,12 +755,41 @@ void main() {
     expect(ds.origin, DatasetOrigin.api);
     expect(ds.description, 'avsm.example.edu');
     expect(ds.events, hasLength(2));
+    expect(ds.records.single.key, 'power');
+    expect(ds.runs.single.run, 'r1');
+    expect(ds.activityCount, 3);
     expect(ds.heartbeats.single.count, 59);
     expect(ds.heartbeatRetentionDays, 21);
     expect(ds.rangeStart, from);
     expect(ds.rangeEnd, to);
-    expect(ds.clientNames, ['BSS_245', 'HOLT_155']);
+    expect(ds.clientNames, ['BSS_245', 'GCP_101', 'HOLT_155']);
     expect(progress.last.fraction, closeTo(1.0, 1e-9));
+    for (var k = 1; k < progress.length; k++) {
+      expect(progress[k].fraction!, greaterThanOrEqualTo(progress[k - 1].fraction!));
+    }
+  });
+
+  test('loadDataset loads a server without contract v2 endpoints', () async {
+    final api = clientWith((req) async {
+      switch (req.url.pathSegments.last) {
+        case 'info':
+          return jsonResponse({
+            'api_version': '1',
+            'server_time': '2026-11-11T00:00:00.000000Z',
+            'activity_range': {'first_event': null, 'last_event': null},
+            'heartbeat_purge': {'enabled_status': null, 'retention_days': 21, 'cutoff': null, 'finished_at': null},
+          });
+        case 'events':
+          return jsonResponse({'events': [event(1)], 'next_cursor': null});
+        case 'heartbeats':
+          return jsonResponse({'truncated': false, 'series': []});
+      }
+      return http.Response('', 404);
+    });
+    final ds = await api.loadDataset(from: from, to: to);
+    expect(ds.events, hasLength(1));
+    expect(ds.records, isEmpty);
+    expect(ds.runs, isEmpty);
   });
 
   group('error mapping', () {

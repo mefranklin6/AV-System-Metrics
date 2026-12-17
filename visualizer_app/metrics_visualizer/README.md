@@ -68,6 +68,15 @@ To check an implementation:
 - **Data quality** on the Overview lists the most common metric and action
   pairs that matched no rule, with a link to Event recognition.
 
+Rooms on [ingest contract v2](../../Ingest_Contract_v2.md) report what
+each record means (room power, the source on the main output, a device's
+power and connection, a control press with its role), so the Visualizer
+reads their records directly and Event recognition does not apply to them.
+Only the parts of a v2 room that v1 has no meaning for still use the
+settings: the device type when the manifest gives none, and the navigation,
+repeatable control and help patterns for controls without a role. One
+dataset can mix rooms on both contracts.
+
 The app never assumes what a control does. A control whose name contains
 "help" is reported as a help-labelled event, with when and how often it was
 used, and nothing more. Patterns on the Issues page describe what the data
@@ -196,37 +205,53 @@ three data sources. After a dataset loads, the app opens the **Overview**.
 All three sources produce the same dataset, so every screen works the same
 way whichever one you use. The app never connects to PostgreSQL directly.
 
-### 1. CSV export (no server changes)
+### 1. Export file (no server changes)
 
 On the AV System Metrics server, in the stack directory (where
 `docker-compose.yml` is), export the last 90 days:
 
 ```bash
-docker compose exec -T postgres psql -U metrics_user -d metrics -c "\copy (SELECT clientname, event_timestamp, metric, action, event_id, received_at FROM metric_events WHERE event_timestamp >= now() - interval '90 days' ORDER BY event_timestamp) TO STDOUT WITH (FORMAT csv, HEADER)" > avsm_export.csv
+docker compose exec -T postgres psql -U metrics_user -d metrics -At -c "SELECT json_build_object('clientname', clientname, 'event_timestamp', event_timestamp, 'metric', metric, 'action', action, 'event_id', event_id, 'received_at', received_at) FROM metric_events WHERE action <> 'Heartbeat' AND event_timestamp >= now() - interval '90 days' UNION ALL SELECT json_build_object('clientname', clientname, 'hour', hour, 'count', n) FROM (SELECT clientname, date_trunc('hour', event_timestamp, 'UTC') AS hour, count(*) AS n FROM metric_events WHERE action = 'Heartbeat' AND event_timestamp >= now() - interval '90 days' GROUP BY 1, 2) h UNION ALL SELECT json_build_object('clientname', clientname, 'hour', hour, 'count', batches) FROM v2_contact WHERE hour >= now() - interval '90 days' UNION ALL SELECT json_build_object('clientname', clientname, 'run', run, 'first_seen_at', first_seen_at, 'last_seen_at', last_seen_at, 'started_at', started_ts, 'agent', agent, 'subjects', subjects) FROM v2_runs WHERE last_seen_at >= now() - interval '90 days' UNION ALL SELECT json_build_object('clientname', r.clientname, 'run', r.run, 'seq', r.seq, 'at', r.at, 'received_at', r.received_at, 'type', r.type, 'subject', r.subject, 'key', r.key, 'value', r.value, 'cause', r.cause, 'label', u.subjects -> r.subject ->> 'label', 'value_label', CASE WHEN r.key = 'source' THEN u.subjects -> (r.value #>> '{}') ->> 'label' END, 'db', r.record -> 'db') FROM v2_records r JOIN v2_runs u USING (clientname, run) WHERE r.type <> 'manifest' AND r.at >= now() - interval '90 days'" > avsm_export.jsonl
 ```
 
-Copy `avsm_export.csv` to your computer (for example with `scp` or WinSCP),
-then choose **Import a CSV export** (or press Ctrl+O). The Data source page
+Copy `avsm_export.jsonl` to your computer (for example with `scp` or WinSCP),
+then choose **Import an export file** (or press Ctrl+O). The Data source page
 shows this command with a copy button.
+
+The file has one JSON object per line: the events of rooms on ingest
+contract v1, the program runs and records of rooms on contract v2, and how
+often each room made contact in each hour.
 
 Notes:
 
-- **Change the period** by editing `interval '90 days'`. For a whole term,
-  use `interval '120 days'`. For everything, remove the `WHERE` clause.
-- **Heartbeats.** The export includes the heartbeat rows (`Ok` /
-  `Heartbeat`). They are most of the table and the app needs them for the
-  online percentages and heartbeat gaps on the Connectivity page. The
-  server deletes heartbeats older than `HEARTBEAT_RETENTION_DAYS` (30 days by
-  default), so in a 90-day export only the most recent 30 days have uptime
-  data. The Connectivity page explains this next to the figures. To keep the
-  file small you can leave heartbeats out
-  (`AND action <> 'Heartbeat'`), but then uptime figures are not available.
+- **Change the period** by editing `interval '90 days'` in each of its five
+  places. For a whole term, use `interval '120 days'`.
+- **Online hours.** For contract v1 rooms the export counts heartbeats per
+  hour. The server deletes heartbeats older than `HEARTBEAT_RETENTION_DAYS`
+  (30 days by default), so in a 90-day export only the most recent 30 days
+  have uptime data. The Connectivity page explains this next to the figures.
+  Contract v2 rooms have no heartbeats; the server counts their accepted
+  batches per hour instead and keeps those counts.
 - The export leaves out `source_ip` and `sort_key`, which the app does not
   need.
+- UTF-8 and UTF-16 files (for example from Windows PowerShell redirection)
+  are both read. Lines the app cannot read are skipped and counted.
+
+Servers from before ingest contract v2 have no v2 tables, so the command
+above fails there. Export their v1 events as CSV instead, which a
+spreadsheet also opens:
+
+```bash
+docker compose exec -T postgres psql -U metrics_user -d metrics -c "\copy (SELECT clientname, event_timestamp, metric, action, event_id, received_at FROM metric_events WHERE event_timestamp >= now() - interval '90 days' ORDER BY event_timestamp) TO STDOUT WITH (FORMAT csv, HEADER)" > avsm_export.csv
+```
+
+- The CSV includes the heartbeat rows (`Ok` / `Heartbeat`). They are most
+  of the table and the app needs them for the online percentages and
+  heartbeat gaps on the Connectivity page. To keep the file small you can
+  leave them out (`AND action <> 'Heartbeat'`), but then uptime figures are
+  not available. For everything, remove the `WHERE` clause.
 - The importer also accepts `;`, tab or `|` delimiters, psql's aligned text
-  output (pasted from a terminal), UTF-8 or UTF-16 files (for example from
-  Windows PowerShell redirection) and any line endings. Rows it cannot read
-  are skipped and counted.
+  output (pasted from a terminal) and any line endings.
 - Large files are parsed in a background isolate so the window stays
   responsive. The test suite imports 200,000 rows and analyses 1,000,000
   events.
@@ -302,7 +327,7 @@ and **Copy as CSV** buttons and a one-sentence summary of the main finding.
 | **Settings** | Theme (system, light or dark), high contrast, colour-blind-safe chart palettes, chart patterns, text size (100% to 200%), reduce motion, local time or UTC, excluded clients, **Event recognition**, issue detection thresholds, rated life per device type and the keyboard shortcuts. Event recognition exposes every name list and pattern the app uses to recognize events (see [How it reads your events](#how-it-reads-your-events)), each with a description, its default and a reset button, plus **Device type overrides** (for example `SCI-101/Projector 1` is a `DISPLAY`; room and device names are not case-sensitive). Links on other pages ("Open Event recognition settings", "Set device types in Settings", "Detection thresholds") scroll to and focus the matching section. If "Long device session after" is at or above "Longest believable session", a note explains that devices whose off event was lost will not be reported. Changes apply immediately and are saved on this computer. |
 | **About** | Version, the Implementation Guide's address, accessibility statement and data and privacy notes. |
 
-Keyboard shortcuts (Cmd instead of Ctrl on macOS): Ctrl+O opens a CSV file,
+Keyboard shortcuts (Cmd instead of Ctrl on macOS): Ctrl+O opens an export file,
 Ctrl+1 to Ctrl+8 open the analysis pages, Ctrl+D opens Data source, Ctrl+,
 opens Settings and F6 skips to the main content.
 
@@ -457,7 +482,7 @@ cd visualizer_app/metrics_visualizer
 flutter analyze                       # must report "No issues found!"
 flutter test                          # all unit and widget tests
 flutter test test/analytics           # analytics engine (pure Dart)
-flutter test test/data                # CSV import, API client, demo data
+flutter test test/data                # file import, API client, demo data
 flutter test test/ui                  # screens, accessibility guidelines
 flutter test test/ui/screens_b/issues_screen_test.dart   # one file
 flutter test --plain-name "copies the filtered issues as CSV"   # one test
@@ -470,6 +495,14 @@ each screen at 100% and 200% text size in narrow (400 px) and wide windows.
 A wording test (`test/ui/wording_test.dart`) scans the UI source for terms
 that assume a particular control program, a support process or what users
 were thinking, so such wording cannot creep back in.
+A golden test (`test/analytics/golden_test.dart`) compares every figure for
+the demo campus with `test/fixtures/golden_demo.txt`, so a change to the
+engine cannot move a number unnoticed. When a change is meant to move one,
+regenerate the file with `AVSM_UPDATE_GOLDEN=1 flutter test
+test/analytics/golden_test.dart` and explain the difference in the pull
+request. `test/analytics/v2_timeline_test.dart` checks that the
+Implementation Guide's example session gives the same figures from v1
+events and from contract v2 records.
 These automated checks do not replace manual testing with assistive
 technology. See [ACCESSIBILITY.md](ACCESSIBILITY.md#manual-test-procedure).
 
@@ -488,7 +521,7 @@ Project layout:
 | Path | Contents |
 | --- | --- |
 | `lib/analytics/` | Pure-Dart analytics engine and its [README](lib/analytics/README.md). |
-| `lib/data/` | Data model, CSV importer, Analytics API client (on the shared [`avsm_client`](../../packages/avsm_client/) package), demo data, token storage. |
+| `lib/data/` | Data model (v1 events, v2 records and runs), CSV and JSON Lines importers, Analytics API client (on the shared [`avsm_client`](../../packages/avsm_client/) package), demo data, token storage. |
 | `lib/state/` | Settings, loaded data and filters, navigation (`provider` ChangeNotifiers). |
 | `lib/ui/theme/` | Themes, chart palettes and patterns, contrast helpers, motion timing. |
 | `lib/ui/widgets/` | Shared accessible widgets: chart card with table view, KPI tile, headings, focus ring overlay, dropdown menu, legend, filter bar, form fields, status widgets. |

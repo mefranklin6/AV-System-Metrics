@@ -500,7 +500,7 @@ class _ShellAppBar extends StatelessWidget implements PreferredSizeWidget {
       ),
       actions: [
         IconButton(
-          tooltip: 'Open a CSV export (Ctrl+O)',
+          tooltip: 'Open an export file (Ctrl+O)',
           onPressed: app.isLoading ? null : onOpenCsv,
           icon: const Icon(Icons.folder_open_outlined),
         ),

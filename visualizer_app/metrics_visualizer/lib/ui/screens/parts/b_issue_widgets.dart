@@ -181,12 +181,12 @@ class _IssueDetail extends StatelessWidget {
           SortableTable(
             label: 'Evidence for ${i.title}',
             pageSize: 20,
-            columns: const [ChartColumn('Time'), ChartColumn('Metric'), ChartColumn('Action')],
+            columns: const [ChartColumn('Time'), ChartColumn('Name'), ChartColumn('Detail')],
             rows: [
-              for (final e in i.evidence) [instantWithSeconds(fmt, e.timestamp), e.metric, e.action],
+              for (final e in i.evidence) [instantWithSeconds(fmt, e.timestamp), e.name, e.detail],
             ],
             sortKeys: [
-              for (final e in i.evidence) [e.timestamp, e.metric, e.action],
+              for (final e in i.evidence) [e.timestamp, e.name, e.detail],
             ],
           ),
         ],

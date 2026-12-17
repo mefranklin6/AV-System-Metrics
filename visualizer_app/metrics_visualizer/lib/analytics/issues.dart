@@ -118,7 +118,7 @@ class Issue {
   final String suggestedAction;
 
   /// Up to [maxEvidence] supporting events, time-ordered.
-  final List<MetricEvent> evidence;
+  final List<TimelineEvent> evidence;
 
   Duration get duration => end.difference(start);
 }

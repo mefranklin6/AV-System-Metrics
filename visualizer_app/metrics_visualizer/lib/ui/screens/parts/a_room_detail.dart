@@ -237,7 +237,7 @@ class _EventTimelineState extends State<EventTimeline> {
   String? _cachedRoom;
   ClassifierConfig? _cachedConfig;
   MetricClassifier? _classifier;
-  List<(MetricEvent, ClassifiedMetric)> _events = const [];
+  List<(TimelineEvent, ClassifiedMetric)> _events = const [];
 
   @override
   void dispose() {
@@ -255,15 +255,12 @@ class _EventTimelineState extends State<EventTimeline> {
     _cachedConfig = config;
     _classifier = MetricClassifier(config);
     final classifier = _classifier!;
-    final list = <(MetricEvent, ClassifiedMetric)>[];
+    final list = <(TimelineEvent, ClassifiedMetric)>[];
     if (ds != null) {
-      // Dataset events are time-ascending; walk backwards for newest first.
-      for (var i = ds.events.length - 1; i >= 0; i--) {
-        final e = ds.events[i];
-        if (e.clientName != widget.room) continue;
-        final c = classifier.classify(e.metric, e.action);
-        if (c.category == EventCategory.heartbeat) continue;
-        list.add((e, c));
+      // The timeline is time-ascending; walk backwards for newest first.
+      final timeline = roomTimeline(ds, widget.room, classifier.config);
+      for (var i = timeline.length - 1; i >= 0; i--) {
+        list.add((timeline[i].event, timeline[i].meaning));
       }
     }
     _events = list;
@@ -385,7 +382,7 @@ class _EventTimelineState extends State<EventTimeline> {
 class _EventRow extends StatelessWidget {
   const _EventRow({required this.event, required this.meaning});
 
-  final MetricEvent event;
+  final TimelineEvent event;
   final ClassifiedMetric meaning;
 
   EventCategory get category => meaning.category;
@@ -414,7 +411,7 @@ class _EventRow extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    '${event.metric} · ${event.action}',
+                    '${event.name} · ${event.detail}',
                     style: theme.textTheme.bodyMedium?.copyWith(color: cs.onSurface, fontWeight: FontWeight.w600),
                   ),
                   Text(

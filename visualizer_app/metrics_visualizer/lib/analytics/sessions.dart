@@ -131,10 +131,10 @@ class SystemSession extends Session {
   final String? offReasonText;
 
   /// Event that opened the session, when known.
-  final MetricEvent? startEvent;
+  final TimelineEvent? startEvent;
 
   /// Event that closed the session, when known.
-  final MetricEvent? endEvent;
+  final TimelineEvent? endEvent;
 
   @override
   bool get unterminated => offReason == OffReason.capped;
@@ -164,8 +164,8 @@ class DeviceSession extends Session {
   final String deviceType;
 
   final SessionEnd endKind;
-  final MetricEvent? startEvent;
-  final MetricEvent? endEvent;
+  final TimelineEvent? startEvent;
+  final TimelineEvent? endEvent;
 
   /// Stable key for the physical device: `room/deviceId`.
   String get deviceKey => '$room/$deviceId';
@@ -243,7 +243,7 @@ class RoomSessions {
     required this.reboots,
     required this.orphanStops,
     required this.duplicateStarts,
-    this.automaticInputStarts = const <MetricEvent>{},
+    this.automaticInputStarts = const <TimelineEvent>{},
   });
 
   final String room;
@@ -263,7 +263,7 @@ class RoomSessions {
   /// Events that opened a system session, in time order. Used for
   /// power-cycle detection. A `Started` while the system was already on is
   /// not included (it is counted in [duplicateStarts]).
-  final List<MetricEvent> powerOnEvents;
+  final List<TimelineEvent> powerOnEvents;
 
   /// Number of program start events (processor boots or program loads).
   final int reboots;
@@ -279,18 +279,18 @@ class RoomSessions {
   /// within [SessionBuilder.startupSelectionWindow] of power-on, or before
   /// the startup-complete trace). They are counted as the automatic default
   /// source: they count for time on screen but not as selections.
-  final Set<MetricEvent> automaticInputStarts;
+  final Set<TimelineEvent> automaticInputStarts;
 
   /// Whether [event] (a source selection) was an automatic default source
   /// rather than a selection.
-  bool isAutomaticSelection(MetricEvent event) =>
+  bool isAutomaticSelection(TimelineEvent event) =>
       automaticInputStarts.contains(event);
 }
 
 class _Open {
   _Open(this.start, this.event);
   final DateTime start;
-  final MetricEvent? event;
+  final TimelineEvent? event;
   String deviceType = '';
   PowerSource? source;
   String? reason;
@@ -375,7 +375,7 @@ class SessionBuilder {
   final List<DeviceSession> _devices = [];
   final List<InputSession> _inputs = [];
   final List<MuteSession> _mutes = [];
-  final List<MetricEvent> _powerOn = [];
+  final List<TimelineEvent> _powerOn = [];
   int _reboots = 0;
   int _orphanStops = 0;
   int _duplicateStarts = 0;
@@ -388,14 +388,14 @@ class SessionBuilder {
   String? _inputKey;
   final Map<String, _Open> _mute = {};
   final Set<String> _seenMute = {};
-  final Set<MetricEvent> _automatic = Set.identity();
+  final Set<TimelineEvent> _automatic = Set.identity();
 
   /// Power-on time while waiting for the startup's default source.
   DateTime? _startupAt;
 
   /// First input after power-on that came later than
   /// [startupSelectionWindow]; automatic if the startup trace follows.
-  MetricEvent? _startupCandidate;
+  TimelineEvent? _startupCandidate;
   DateTime? _candidatePowerOn;
   DateTime? _lastInit;
   DateTime? _lastSysOff;
@@ -524,6 +524,13 @@ class SessionBuilder {
 
   /// Called for every source selection.
   void _checkStartupSelection(ClassifiedEvent ce) {
+    // A v2 selection says whether the program or a person made it.
+    final reported = ce.meaning.automatic;
+    if (reported != null) {
+      if (reported) _automatic.add(ce.event);
+      if (_startupAt != null) _endStartup();
+      return;
+    }
     final on = _startupAt;
     if (on == null) return;
     _startupAt = null; // only the first input after power-on can qualify
@@ -742,7 +749,7 @@ class SessionBuilder {
   void _closeSystem(
     DateTime end,
     OffReason reason,
-    MetricEvent? endEvent, [
+    TimelineEvent? endEvent, [
     String? reasonText,
   ]) {
     final o = _sys!;
@@ -766,7 +773,7 @@ class SessionBuilder {
     String id,
     DateTime end,
     SessionEnd kind,
-    MetricEvent? endEvent,
+    TimelineEvent? endEvent,
   ) {
     final o = _dev.remove(id)!;
     _devices.add(

@@ -1,5 +1,6 @@
 // Imports `metric_events` exports (CSV, TSV or psql aligned text) into a
-// [Dataset].
+// [Dataset]. JSON Lines exports ([recommendedExportCommand]) are handed to
+// `jsonl_importer.dart`.
 //
 // Pure Dart (no Flutter imports) so parsing can run inside an isolate. Use
 // [importCsvInBackground] from UI code; it hands the work to a background
@@ -15,6 +16,7 @@ import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show compute;
 
+import 'jsonl_importer.dart';
 import 'models.dart';
 import 'timestamp_parser.dart';
 
@@ -31,9 +33,16 @@ class CsvImportException implements Exception {
       suggestion == null ? message : '$message $suggestion';
 }
 
-/// The psql command users can run on the server to produce a compatible
-/// export of the last 90 days. Shown in the data source screen and docs.
+/// The psql command users can run on a self-hosted server to export the
+/// last 90 days as JSON Lines: v1 events, hourly online counts (v1
+/// heartbeats and contract v2 contact), and contract v2 runs and records.
+/// Shown in the data source screen and docs. It leaves out `source_ip`.
 const String recommendedExportCommand =
+    r'''docker compose exec -T postgres psql -U metrics_user -d metrics -At -c "SELECT json_build_object('clientname', clientname, 'event_timestamp', event_timestamp, 'metric', metric, 'action', action, 'event_id', event_id, 'received_at', received_at) FROM metric_events WHERE action <> 'Heartbeat' AND event_timestamp >= now() - interval '90 days' UNION ALL SELECT json_build_object('clientname', clientname, 'hour', hour, 'count', n) FROM (SELECT clientname, date_trunc('hour', event_timestamp, 'UTC') AS hour, count(*) AS n FROM metric_events WHERE action = 'Heartbeat' AND event_timestamp >= now() - interval '90 days' GROUP BY 1, 2) h UNION ALL SELECT json_build_object('clientname', clientname, 'hour', hour, 'count', batches) FROM v2_contact WHERE hour >= now() - interval '90 days' UNION ALL SELECT json_build_object('clientname', clientname, 'run', run, 'first_seen_at', first_seen_at, 'last_seen_at', last_seen_at, 'started_at', started_ts, 'agent', agent, 'subjects', subjects) FROM v2_runs WHERE last_seen_at >= now() - interval '90 days' UNION ALL SELECT json_build_object('clientname', r.clientname, 'run', r.run, 'seq', r.seq, 'at', r.at, 'received_at', r.received_at, 'type', r.type, 'subject', r.subject, 'key', r.key, 'value', r.value, 'cause', r.cause, 'label', u.subjects -> r.subject ->> 'label', 'value_label', CASE WHEN r.key = 'source' THEN u.subjects -> (r.value #>> '{}') ->> 'label' END, 'db', r.record -> 'db') FROM v2_records r JOIN v2_runs u USING (clientname, run) WHERE r.type <> 'manifest' AND r.at >= now() - interval '90 days'" > avsm_export.jsonl''';
+
+/// The CSV export of v1 events only (`metric_events`), for servers from
+/// before ingest contract v2 and for opening in a spreadsheet.
+const String csvExportCommand =
     r'''docker compose exec -T postgres psql -U metrics_user -d metrics -c "\copy (SELECT clientname, event_timestamp, metric, action, event_id, received_at FROM metric_events WHERE event_timestamp >= now() - interval '90 days' ORDER BY event_timestamp) TO STDOUT WITH (FORMAT csv, HEADER)" > avsm_export.csv''';
 
 /// Columns the importer understands, with accepted header spellings
@@ -77,9 +86,12 @@ String decodeTextBytes(Uint8List bytes) {
 Dataset importCsvBytes(Uint8List bytes, {required String sourceName}) =>
     importCsvString(decodeTextBytes(bytes), sourceName: sourceName);
 
-/// Parses export text. See [importCsvBytes].
+/// Parses export text: CSV, TSV, psql table output or JSON Lines. See
+/// [importCsvBytes].
 Dataset importCsvString(String text, {required String sourceName}) =>
-    _Importer(text, sourceName).run();
+    looksLikeJsonLines(text)
+        ? importJsonLinesString(text, sourceName: sourceName)
+        : _Importer(text, sourceName).run();
 
 /// Runs [importCsvBytes] off the UI thread.
 Future<Dataset> importCsvInBackground(Uint8List bytes,
@@ -131,7 +143,7 @@ class _Importer {
   Dataset run() {
     if (text.trim().isEmpty) {
       throw const CsvImportException('The file is empty.',
-          suggestion: 'Export the metric_events table again and choose the new file.');
+          suggestion: 'Export the data again and choose the new file.');
     }
     final header = _nextLogicalLine();
     if (header == null) {

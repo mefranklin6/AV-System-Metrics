@@ -2,7 +2,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:metrics_visualizer/data/api_client.dart';
-import 'package:metrics_visualizer/data/csv_importer.dart' show recommendedExportCommand;
+import 'package:metrics_visualizer/data/csv_importer.dart' show csvExportCommand, recommendedExportCommand;
 
 /// Checks platform files that tests cannot exercise at run time, so a
 /// supported platform does not silently lose a data source.
@@ -90,6 +90,7 @@ void main() {
   test('the operator and Visualizer READMEs show the same export command as the app', () {
     for (final path in ['README.md', '../../Self_Hosted/README.md']) {
       expect(File(path).readAsStringSync(), contains(recommendedExportCommand), reason: path);
+      expect(File(path).readAsStringSync(), contains(csvExportCommand), reason: path);
     }
   });
 }

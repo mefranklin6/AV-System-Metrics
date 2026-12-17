@@ -63,7 +63,7 @@ class AnalysisPage extends StatelessWidget {
           icon: Icons.upload_file_outlined,
           title: 'No data loaded',
           headingLevel: HeadingLevel.page,
-          message: 'Import a CSV export, connect to the Analytics API or explore the demo campus to see $title.',
+          message: 'Import an export file, connect to the Analytics API or explore the demo campus to see $title.',
           action: FilledButton.icon(
             onPressed: () => context.read<NavigationState>().goTo(AppDestination.dataSource),
             icon: const Icon(Icons.storage_outlined),

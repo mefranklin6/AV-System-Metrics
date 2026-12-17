@@ -11,7 +11,7 @@ String datasetSummary(AppState app, Fmt fmt) {
   final ds = app.dataset;
   return ds == null
       ? 'No data loaded'
-      : '${ds.description} · ${fmt.count(ds.events.length)} events · ${fmt.count(app.rooms.length)} rooms';
+      : '${ds.description} · ${fmt.count(ds.activityCount)} events · ${fmt.count(app.rooms.length)} rooms';
 }
 
 /// Tells analysis pages where the shell wants the filters. When [inline] is

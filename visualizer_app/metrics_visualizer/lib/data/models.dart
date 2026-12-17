@@ -2,14 +2,36 @@
 // demo data) and by the analytics engine. Keep this file free of Flutter
 // imports so it can be used inside isolates and pure-Dart tests.
 
+import 'v2_models.dart';
+
+export 'v2_models.dart';
+
 /// The action string the clients use for uptime pings.
 const String heartbeatAction = 'Heartbeat';
+
+/// Something a room reported, as the analytics timeline and the UI see it:
+/// a v1 [MetricEvent], a v2 [V2Record], or the start of a v2 program run
+/// ([V2RunStart]).
+abstract interface class TimelineEvent {
+  /// The room, such as `BSS_245`.
+  String get clientName;
+
+  /// When it happened on the control processor, UTC.
+  DateTime get timestamp;
+
+  /// What it concerns, as reported: a v1 metric, or a v2 subject's label.
+  String get name;
+
+  /// What happened, as reported: a v1 action, or a v2 attribute or event
+  /// with its value.
+  String get detail;
+}
 
 /// One non-heartbeat row from `metric_events`.
 ///
 /// Heartbeats are never stored as [MetricEvent]s; they are aggregated into
 /// [HeartbeatBucket]s because they make up the large majority of rows.
-class MetricEvent implements Comparable<MetricEvent> {
+class MetricEvent implements Comparable<MetricEvent>, TimelineEvent {
   const MetricEvent({
     required this.clientName,
     required this.timestamp,
@@ -20,9 +42,11 @@ class MetricEvent implements Comparable<MetricEvent> {
   });
 
   /// The sender, normally a room such as `BSS_245`.
+  @override
   final String clientName;
 
   /// When the event happened on the control processor, always UTC.
+  @override
   final DateTime timestamp;
 
   /// What was measured, such as `Projector 1`, `Source - HDMI 1` or `Volume Up Pressed`.
@@ -38,6 +62,12 @@ class MetricEvent implements Comparable<MetricEvent> {
   final DateTime? receivedAt;
 
   @override
+  String get name => metric;
+
+  @override
+  String get detail => action;
+
+  @override
   int compareTo(MetricEvent other) {
     final byTime = timestamp.compareTo(other.timestamp);
     if (byTime != 0) return byTime;
@@ -49,7 +79,9 @@ class MetricEvent implements Comparable<MetricEvent> {
       'MetricEvent($clientName, ${timestamp.toIso8601String()}, $metric, $action)';
 }
 
-/// Number of heartbeats a client sent during one UTC hour.
+/// Number of heartbeats a client sent during one UTC hour. For a room on
+/// ingest contract v2, the number of batches the server accepted from it in
+/// that hour.
 class HeartbeatBucket {
   const HeartbeatBucket({
     required this.clientName,
@@ -73,6 +105,8 @@ class Dataset {
   Dataset({
     required List<MetricEvent> events,
     required List<HeartbeatBucket> heartbeats,
+    List<V2Record> records = const [],
+    List<V2Run> runs = const [],
     required this.rangeStart,
     required this.rangeEnd,
     required this.origin,
@@ -82,6 +116,8 @@ class Dataset {
     List<String> warnings = const [],
   })  : events = List.unmodifiable(List.of(events)..sort()),
         heartbeats = List.unmodifiable(heartbeats),
+        records = List.unmodifiable(List.of(records)..sort()),
+        runs = List.unmodifiable(runs),
         warnings = List.unmodifiable(warnings);
 
   /// Non-heartbeat events sorted by timestamp ascending.
@@ -89,6 +125,15 @@ class Dataset {
 
   /// Hourly heartbeat counts. Empty when the source had no heartbeats.
   final List<HeartbeatBucket> heartbeats;
+
+  /// Records from rooms on ingest contract v2, sorted by time ascending.
+  final List<V2Record> records;
+
+  /// The program runs those records belong to, with their manifests.
+  final List<V2Run> runs;
+
+  /// v1 events plus v2 records.
+  int get activityCount => events.length + records.length;
 
   /// Inclusive start of the period this dataset covers (UTC).
   final DateTime rangeStart;
@@ -116,10 +161,11 @@ class Dataset {
   late final List<String> clientNames = {
     for (final e in events) e.clientName,
     for (final h in heartbeats) h.clientName,
+    for (final r in records) r.clientName,
   }.toList()
     ..sort();
 
-  bool get isEmpty => events.isEmpty && heartbeats.isEmpty;
+  bool get isEmpty => events.isEmpty && heartbeats.isEmpty && records.isEmpty;
 
   /// Returns a dataset restricted to [clients] (null = all) and to the
   /// half-open window [from, to) (null = keep the current bound).
@@ -141,6 +187,19 @@ class Dataset {
               !h.hourStart.isBefore(start.subtract(const Duration(hours: 1))) &&
               h.hourStart.isBefore(end))
             h,
+      ],
+      records: [
+        for (final r in records)
+          if (keepClient(r.clientName) &&
+              !r.at.isBefore(start) &&
+              r.at.isBefore(end))
+            r,
+      ],
+      // A run's manifest names its subjects for the whole run, so every run
+      // of a kept room stays.
+      runs: [
+        for (final r in runs)
+          if (keepClient(r.clientName)) r,
       ],
       rangeStart: start,
       rangeEnd: end,

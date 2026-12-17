@@ -61,7 +61,13 @@ String _tally(Map<String, int> counts, {int max = 6, bool quote = true}) {
   return more > 0 ? '${shown.join(', ')} and $more more' : shown.join(', ');
 }
 
-List<MetricEvent> _evidence(List<MetricEvent> all) => List.unmodifiable(
+/// `Connected` or `Disconnected` for a connection event of either contract.
+String _connectionState(TimelineEvent e) => switch (e) {
+  V2Record(value: final v) => v == 'online' ? 'Connected' : 'Disconnected',
+  _ => e.detail,
+};
+
+List<TimelineEvent> _evidence(List<TimelineEvent> all) => List.unmodifiable(
   all.length > Issue.maxEvidence ? all.sublist(0, Issue.maxEvidence) : all,
 );
 
@@ -85,7 +91,7 @@ class _Detector {
     required String title,
     required String explanation,
     required String action,
-    List<MetricEvent> evidence = const [],
+    List<TimelineEvent> evidence = const [],
   }) {
     issues.add(
       Issue(
@@ -109,10 +115,10 @@ class _Detector {
 
   /// Runs [findBursts] over [events] and calls [onBurst] for each burst.
   void _bursts(
-    List<MetricEvent> events,
+    List<TimelineEvent> events,
     Duration window,
     int minCount,
-    void Function(List<MetricEvent> burst) onBurst,
+    void Function(List<TimelineEvent> burst) onBurst,
   ) {
     if (events.length < minCount) return;
     final times = [for (final e in events) e.timestamp.microsecondsSinceEpoch];
@@ -210,12 +216,12 @@ class _Detector {
     }
 
     // ---- repeated presses, rapid navigation (Pressed only)
-    final pressesByControl = <String, List<MetricEvent>>{};
+    final pressesByControl = <String, List<TimelineEvent>>{};
     final repeatable = <String, bool>{};
     final navPresses = <ClassifiedEvent>[];
     final selections = <ClassifiedEvent>[];
     final help = <ClassifiedEvent>[];
-    final connByTarget = <String, List<MetricEvent>>{};
+    final connByTarget = <String, List<TimelineEvent>>{};
     final connState = <String, bool>{};
     for (final ce in events) {
       final m = ce.meaning;
@@ -394,7 +400,7 @@ class _Detector {
                 '${_times(n)} within ${formatDuration(span)} (threshold: '
                 '${t.connectionFlapCount} within '
                 '${formatDuration(t.connectionFlapWindow)}). The last state '
-                'logged in this period was ${burst.last.action}.',
+                'logged in this period was ${_connectionState(burst.last)}.',
             action:
                 'Compare with the device\'s own logs and, if available, the '
                 'network switch logs for this period. Check the room '
@@ -478,7 +484,7 @@ class _Detector {
         }).length;
         final counts = <String, int>{};
         for (final ce in burst) {
-          final key = '${_q(ce.event.metric.trim())} ${ce.event.action.trim()}';
+          final key = '${_q(ce.event.name.trim())} ${ce.event.detail.trim()}';
           counts[key] = (counts[key] ?? 0) + 1;
         }
         final span = burst.last.time.difference(burst.first.time);
@@ -512,14 +518,14 @@ class _Detector {
 
   /// [burst] plus related events within the burst's time span (so evidence
   /// shows what happened between power-ons), capped by [Issue.maxEvidence].
-  List<MetricEvent> _withNearby(
+  List<TimelineEvent> _withNearby(
     List<ClassifiedEvent> events,
-    List<MetricEvent> burst,
+    List<TimelineEvent> burst,
     bool Function(ClassifiedMetric) keep,
   ) {
     final start = burst.first.timestamp, end = burst.last.timestamp;
-    final ids = Set<MetricEvent>.identity()..addAll(burst);
-    final out = <MetricEvent>[];
+    final ids = Set<TimelineEvent>.identity()..addAll(burst);
+    final out = <TimelineEvent>[];
     for (var i = _firstAtOrAfter(events, start); i < events.length; i++) {
       final ce = events[i];
       if (ce.time.isAfter(end)) break;

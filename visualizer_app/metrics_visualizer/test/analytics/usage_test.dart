@@ -110,7 +110,7 @@ void main() {
       expect(r.inputs.totalSelections, 1);
       final sessions = r.sessions['SSC_150']!;
       expect(sessions.automaticInputStarts, hasLength(1));
-      expect(sessions.automaticInputStarts.single.metric, 'pc');
+      expect(sessions.automaticInputStarts.single.name, 'pc');
     });
 
     test('a slow startup selection counts as automatic only with the trace',

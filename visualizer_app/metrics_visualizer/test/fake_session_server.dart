@@ -71,6 +71,8 @@ MockClient fakeSessionServer({List<http.Request>? requests, bool Function()? exp
           ],
           'next_cursor': null,
         }),
+      'records' => json({'records': [], 'next_cursor': null}),
+      'runs' => json({'truncated': false, 'runs': []}),
       _ => json({'truncated': false, 'series': []}),
     };
   });

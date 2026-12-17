@@ -44,6 +44,8 @@ MockClient fakeServer({int status = 200, int eventCount = 3, List<Uri>? requests
             ]
           },
         'events' => {'events': [], 'next_cursor': null},
+        'records' => {'records': [], 'next_cursor': null},
+        'runs' => {'truncated': false, 'runs': []},
         _ => {'truncated': false, 'series': []},
       };
       return http.Response(jsonEncode(body), 200, headers: {'content-type': 'application/json'});
@@ -52,8 +54,9 @@ MockClient fakeServer({int status = 200, int eventCount = 3, List<Uri>? requests
 void main() {
   testWidgets('shows export instructions with a copyable command', (tester) async {
     final t = await pumpApp(tester, size: tallSize);
-    expect(find.text('Import a CSV export'), findsOneWidget);
+    expect(find.text('Import an export file'), findsOneWidget);
     expect(find.text(recommendedExportCommand), findsOneWidget);
+    expect(find.text(csvExportCommand), findsOneWidget);
     String? copied;
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
       if (call.method == 'Clipboard.setData') copied = (call.arguments as Map)['text'] as String;
@@ -65,7 +68,7 @@ void main() {
     expect(copied, recommendedExportCommand);
     expect(find.text('Export command copied.'), findsOneWidget);
 
-    await tester.tap(button('Choose CSV file… (Ctrl+O)'));
+    await tester.tap(button('Choose export file… (Ctrl+O)'));
     await pumpFrames(tester, 2);
     expect(t.filePicks, 1);
   });

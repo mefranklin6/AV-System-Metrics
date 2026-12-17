@@ -98,14 +98,16 @@ class _CurrentDataCard extends StatelessWidget {
     final cs = theme.colorScheme;
     final heartbeatCount = dataset.heartbeats.fold<int>(0, (a, b) => a + b.count);
     final origin = switch (dataset.origin) {
-      DatasetOrigin.csv => 'CSV file',
+      DatasetOrigin.csv => 'Export file',
       DatasetOrigin.api => 'Analytics API',
       DatasetOrigin.demo => 'Demo data',
     };
     final facts = <(String, String)>[
       ('Source', '$origin: ${dataset.description}'),
       ('Events', fmt.count(dataset.events.length)),
-      ('Heartbeats', fmt.count(heartbeatCount)),
+      if (dataset.records.isNotEmpty) ('Contract v2 records', fmt.count(dataset.records.length)),
+      // Contract v2 rooms report contact as accepted batches per hour.
+      (dataset.runs.isEmpty ? 'Heartbeats' : 'Heartbeats and v2 batches', fmt.count(heartbeatCount)),
       ('Rooms', fmt.count(app.rooms.length)),
       ('Period', '${fmt.date(dataset.rangeStart)} – ${fmt.date(dataset.rangeEnd.subtract(const Duration(microseconds: 1)))}'),
       if (dataset.skippedRows > 0) ('Skipped rows', fmt.count(dataset.skippedRows)),
@@ -261,22 +263,30 @@ class _CsvCard extends StatelessWidget {
     final body = theme.textTheme.bodyMedium?.copyWith(color: cs.onSurface);
     return _SourceCard(
       icon: Icons.upload_file_outlined,
-      title: 'Import a CSV export',
+      title: 'Import an export file',
       children: [
         Text('1. On the AV System Metrics server, in the stack directory, run:', style: body),
         const SizedBox(height: 8),
         const CodeBlock(code: recommendedExportCommand, label: 'Export command'),
         const SizedBox(height: 8),
         Text(
-          'Change 90 days to the period you need. The export includes heartbeats (most of the rows); '
-          'the app summarises them per hour to show when each room was online. On Windows PowerShell 5, '
-          'files redirected with > are UTF-16, which the app also reads.',
+          'Change 90 days (in each of its five places) to the period you need. The export has the events of '
+          'rooms on both ingest contracts, and how often each room made contact per hour, which shows when it '
+          'was online. On Windows PowerShell 5, files redirected with > are UTF-16, which the app also reads.',
           style: theme.textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant),
         ),
         const SizedBox(height: 12),
-        Text('2. Copy avsm_export.csv to this computer, for example with scp or WinSCP.', style: body),
+        Text('2. Copy avsm_export.jsonl to this computer, for example with scp or WinSCP.', style: body),
         const SizedBox(height: 12),
         Text('3. Choose the file below.', style: body),
+        const SizedBox(height: 8),
+        Text(
+          'Servers from before ingest contract v2 have only v1 events. Export those as CSV, which a spreadsheet '
+          'also opens:',
+          style: theme.textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+        ),
+        const SizedBox(height: 8),
+        const CodeBlock(code: csvExportCommand, label: 'CSV export command'),
         const SizedBox(height: 8),
         Text(
           'Also accepted: CSV from pgAdmin or DBeaver, and psql table output saved as .txt. '
@@ -289,7 +299,7 @@ class _CsvCard extends StatelessWidget {
           child: FilledButton.icon(
             onPressed: app.isLoading ? null : app.pickAndLoadCsv,
             icon: const Icon(Icons.folder_open_outlined),
-            label: const Text('Choose CSV file… (Ctrl+O)'),
+            label: const Text('Choose export file… (Ctrl+O)'),
           ),
         ),
       ],
@@ -335,7 +345,7 @@ class CodeBlock extends StatelessWidget {
             ),
           ),
           IconButton(
-            tooltip: 'Copy ${label.toLowerCase()}',
+            tooltip: 'Copy ${label[0].toLowerCase()}${label.substring(1)}',
             icon: const Icon(Icons.copy_outlined),
             onPressed: () async {
               await Clipboard.setData(ClipboardData(text: code));

@@ -1,8 +1,8 @@
 // Settings > Event recognition (every ClassifierConfig field), the Data
 // quality list of unmatched events, the room timeline's recognized
 // categories and the "other" power-off reasons, as described in
-// Implementation_Guide.md ("Matching an existing program" and "Checking
-// your implementation").
+// Implementation_Guide.md ("v1 history" and "Checking your
+// implementation").
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';

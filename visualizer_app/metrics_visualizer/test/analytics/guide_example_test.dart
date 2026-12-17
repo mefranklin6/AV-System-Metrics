@@ -1,5 +1,6 @@
-// The "Example: one room, one session" table from Implementation_Guide.md,
-// with the numbers the guide says the Visualizer reports for it.
+// The session of "Example: one room, one session" in Implementation_Guide.md,
+// in its v1 form, with the numbers the guide says the Visualizer reports.
+// v2_timeline_test.dart sends the same session as v2 records.
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:metrics_visualizer/analytics/analytics.dart';
@@ -51,7 +52,7 @@ void main() {
 
   test('automatic default source, then one selection on screen 1 h 12 m', () {
     final sessions = r.sessions[room]!;
-    expect(sessions.automaticInputStarts.single.metric, 'Source - Lectern PC');
+    expect(sessions.automaticInputStarts.single.name, 'Source - Lectern PC');
     final inputs = sessions.inputs;
     expect([for (final i in inputs) i.inputLabel], ['Lectern PC', 'HDMI 1']);
     expect(roundedMinutes(inputs.last.duration), 72);

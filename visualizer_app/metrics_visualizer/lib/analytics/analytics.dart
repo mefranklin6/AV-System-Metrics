@@ -21,6 +21,7 @@ import 'src/forecast_engine.dart';
 import 'src/issue_engine.dart';
 import 'src/usage_engine.dart';
 import 'time_bucketing.dart';
+import 'v2_timeline.dart';
 
 export '../data/models.dart';
 export 'classifier.dart';
@@ -35,6 +36,52 @@ export 'series.dart';
 export 'sessions.dart';
 export 'time_bucketing.dart';
 export 'usage.dart';
+
+/// One room's timeline, oldest first: its v1 events as the Event
+/// recognition settings read them, and its v2 records by their meaning.
+/// Heartbeat-like events are left out. For the room detail screen.
+List<ClassifiedEvent> roomTimeline(Dataset dataset, String room, ClassifierConfig config) {
+  final classifier = MetricClassifier(config);
+  final v1 = <ClassifiedEvent>[
+    for (final e in dataset.events)
+      if (e.clientName == room)
+        if (classifier.classify(e.metric, e.action) case final m when m.category != EventCategory.heartbeat)
+          ClassifiedEvent(e, m),
+  ];
+  final records = [for (final r in dataset.records) if (r.clientName == room) r];
+  if (records.isEmpty) return v1;
+  final v2 = classifyV2Room(records, [for (final r in dataset.runs) if (r.clientName == room) r], classifier);
+  return v1.isEmpty ? v2 : _mergeByTime(v1, v2);
+}
+
+Map<String, List<ClassifiedEvent>> _v2Timelines(Dataset dataset, MetricClassifier classifier) {
+  if (dataset.records.isEmpty) return const {};
+  final records = <String, List<V2Record>>{};
+  for (final r in dataset.records) {
+    records.putIfAbsent(r.clientName, () => []).add(r);
+  }
+  final runs = <String, List<V2Run>>{};
+  for (final r in dataset.runs) {
+    runs.putIfAbsent(r.clientName, () => []).add(r);
+  }
+  return {
+    for (final e in records.entries) e.key: classifyV2Room(e.value, runs[e.key] ?? const [], classifier),
+  };
+}
+
+/// Merges two time-ordered lists; on equal times [a] comes first.
+List<ClassifiedEvent> _mergeByTime(List<ClassifiedEvent> a, List<ClassifiedEvent> b) {
+  final out = <ClassifiedEvent>[];
+  var i = 0, j = 0;
+  while (i < a.length || j < b.length) {
+    if (j >= b.length || i < a.length && !b[j].time.isBefore(a[i].time)) {
+      out.add(a[i++]);
+    } else {
+      out.add(b[j++]);
+    }
+  }
+  return out;
+}
 
 /// Analyses [dataset] with [config] and returns every dashboard figure.
 ///
@@ -57,9 +104,10 @@ AnalysisResult analyze(
   // ---- effective range: the declared range widened to include all data.
   var startUs = dataset.rangeStart.toUtc().microsecondsSinceEpoch;
   var endUs = dataset.rangeEnd.toUtc().microsecondsSinceEpoch;
-  if (dataset.events.isNotEmpty) {
-    final first = dataset.events.first.timestamp.microsecondsSinceEpoch;
-    final last = dataset.events.last.timestamp.microsecondsSinceEpoch + 1;
+  for (final list in <List<TimelineEvent>>[dataset.events, dataset.records]) {
+    if (list.isEmpty) continue;
+    final first = list.first.timestamp.microsecondsSinceEpoch;
+    final last = list.last.timestamp.microsecondsSinceEpoch + 1;
     if (first < startUs) startUs = first;
     if (last > endUs) endUs = last;
   }
@@ -101,6 +149,25 @@ AnalysisResult analyze(
       byAction[e.action] = (byAction[e.action] ?? 0) + 1;
     }
     lastList!.add(ClassifiedEvent(e, m));
+  }
+
+  // ---- v2 records: mapped by meaning, then merged into the room's
+  // timeline in time order (a room that moved from v1 to v2 has both).
+  for (final entry in _v2Timelines(dataset, classifier).entries) {
+    final room = entry.key;
+    final lower = room.toLowerCase();
+    if (excluded.contains(lower)) {
+      excludedEvents += entry.value.length;
+      continue;
+    }
+    if (MetricClassifier.isAdminClient(room)) {
+      adminEvents += entry.value.length;
+      continue;
+    }
+    // Run starts are timeline markers, not records.
+    eventCount += entry.value.where((ce) => ce.event is! V2RunStart).length;
+    final v1 = eventsByRoom[room];
+    eventsByRoom[room] = v1 == null || v1.isEmpty ? entry.value : _mergeByTime(v1, entry.value);
   }
 
   final heartbeatsByRoom = <String, List<HeartbeatBucket>>{};

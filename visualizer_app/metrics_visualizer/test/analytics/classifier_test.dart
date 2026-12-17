@@ -103,8 +103,8 @@ void main() {
     });
   });
 
-  // Every row of the "Event conventions" table in Implementation_Guide.md,
-  // recommended and also-recognized forms.
+  // Every row of the "v1 history" table in Implementation_Guide.md, with
+  // the other forms it lists.
   group('Implementation guide: event conventions', () {
     final c = MetricClassifier();
     ClassifiedMetric k(String metric, String action) =>

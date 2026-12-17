@@ -115,7 +115,7 @@ void main() {
     expect(find.text('What the data shows'), findsOneWidget);
     expect(find.text(mash.explanation), findsOneWidget);
     expect(find.text(mash.suggestedAction), findsOneWidget);
-    expect(find.text(mash.evidence.first.metric), findsWidgets);
+    expect(find.text(mash.evidence.first.name), findsWidgets);
 
     await scrollTo(tester, find.text('Open room ${mash.room}'));
     await tester.tap(find.text('Open room ${mash.room}'));

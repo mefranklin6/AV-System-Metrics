@@ -103,9 +103,9 @@ Future<Dataset> _defaultDemoRunner() => compute(
 
 Future<PickedFile?> _defaultFilePicker() async {
   final file = await FilePicker.pickFile(
-    dialogTitle: 'Choose a metric_events export',
+    dialogTitle: 'Choose an AV System Metrics export',
     type: FileType.custom,
-    allowedExtensions: const ['csv', 'txt', 'tsv'],
+    allowedExtensions: const ['jsonl', 'csv', 'txt', 'tsv'],
   );
   if (file == null) return null;
   return PickedFile(file.name, await file.readAsBytes());
@@ -684,7 +684,7 @@ class AppState extends ChangeNotifier {
         ? ' ${_count.format(ds.skippedRows)} rows could not be read and were skipped.'
         : '';
     final warnings = ds.warnings.isEmpty ? '' : ' ${ds.warnings.join(' ')}';
-    _announce('Loaded ${_count.format(ds.events.length)} events from '
+    _announce('Loaded ${_count.format(ds.activityCount)} events from '
         '${_count.format(_rooms.length)} rooms.$skipped$warnings');
     _scheduleAnalysis();
   }
@@ -848,7 +848,7 @@ class AppState extends ChangeNotifier {
       _filtered = outcome.filtered;
       _analysis = outcome.result;
       notifyListeners();
-      final n = outcome.filtered.events.length;
+      final n = outcome.filtered.activityCount;
       _announce('Analysis updated: ${_count.format(n)} events in the selected range.');
     } else {
       _setError(failure!);

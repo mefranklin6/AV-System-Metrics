@@ -148,7 +148,60 @@ class ClassifiedMetric {
     this.muteName,
     this.connected,
     this.connectionTarget,
+    this.automatic,
   });
+
+  /// A meaning read directly from a contract v2 record rather than from v1
+  /// metric and action text (see `v2_timeline.dart`).
+  const ClassifiedMetric.v2({
+    required EventCategory category,
+    EventPhase phase = EventPhase.none,
+    String? deviceId,
+    String? deviceType,
+    int? deviceNumber,
+    String? inputKey,
+    String? inputLabel,
+    PowerSource? powerSource,
+    String? powerReason,
+    LifecycleKind? lifecycle,
+    String? controlName,
+    UiEventKind? uiEvent,
+    bool isNavigation = false,
+    bool isSlider = false,
+    bool isRepeatable = false,
+    int? volumeLevel,
+    double? volumeDb,
+    String? volumeName,
+    String? shareStation,
+    String? muteName,
+    bool? connected,
+    String? connectionTarget,
+    bool? automatic,
+  }) : this._(
+         category: category,
+         phase: phase,
+         deviceId: deviceId,
+         deviceType: deviceType,
+         deviceNumber: deviceNumber,
+         inputKey: inputKey,
+         inputLabel: inputLabel,
+         powerSource: powerSource,
+         powerReason: powerReason,
+         lifecycle: lifecycle,
+         controlName: controlName,
+         uiEvent: uiEvent,
+         isNavigation: isNavigation,
+         isSlider: isSlider,
+         isRepeatable: isRepeatable,
+         volumeLevel: volumeLevel,
+         volumeDb: volumeDb,
+         volumeName: volumeName,
+         shareStation: shareStation,
+         muteName: muteName,
+         connected: connected,
+         connectionTarget: connectionTarget,
+         automatic: automatic,
+       );
 
   /// Shared instance for unrecognised events.
   static const ClassifiedMetric unknown = ClassifiedMetric._(
@@ -243,6 +296,11 @@ class ClassifiedMetric {
   /// Metric of a connection event (what connected), such as `Projector 1`.
   final String? connectionTarget;
 
+  /// For a source selection whose cause the room reported (contract v2):
+  /// `true` when the program chose it, `false` when a person did. Null for
+  /// v1 events, whose automatic selections are inferred from timing.
+  final bool? automatic;
+
   /// Shorthand for [phase] == [EventPhase.started].
   bool get isStart => phase == EventPhase.started;
 
@@ -268,7 +326,7 @@ class ClassifiedMetric {
 class ClassifiedEvent {
   const ClassifiedEvent(this.event, this.meaning);
 
-  final MetricEvent event;
+  final TimelineEvent event;
   final ClassifiedMetric meaning;
 
   DateTime get time => event.timestamp;

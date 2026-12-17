@@ -1,7 +1,8 @@
 # Analytics engine
 
-`lib/analytics/` turns raw `metric_events` rows into the numbers that the
-Metrics Visualizer shows. This document is for two kinds of reader:
+`lib/analytics/` turns the events of ingest contract v1 (`metric_events`
+rows) and the records of contract v2 into the numbers that the Metrics
+Visualizer shows. This document is for two kinds of reader:
 
 - **UI developers**: what to call and what each result contains.
 - **Administrators and reviewers**: how each number is calculated, and what
@@ -126,7 +127,7 @@ Settings to match a program that uses other names.
 | Source (source on the main display) | `Source - <name>` `Started` | `Source: <name>`, `Source Select: <name>`, `Input - <name>`, `Input: <name>`, with `Started` or `Trace`; a bare name from the source names list (`hdmi`, `doc_cam`, ...). `Stopped` ends the source's time on screen. | `sourcePrefixes`, `inputNames` |
 | Device power | `<Device> <n>` `Started` / `Stopped` (`Projector 1`) | `<Device>_<n>`, `<Device> <n> Power`, `<Device> Power` | `devicePattern`, `deviceTypeOverrides` |
 | Device communication | any metric with `Connected` / `Disconnected` | | |
-| Program start | `Program Start` `Started` | `Initialize`, `Program Started`, `Processor Boot`, with `Started` or `Trace` | `programStartNames` |
+| Program start | `Program Start` `Trace` | `Initialize`, `Program Started`, `Processor Boot`, with `Trace` or `Started` | `programStartNames` |
 | Startup / shutdown complete (optional) | `System Startup Complete` / `System Shutdown Complete` `Trace` | `System Startup Sequence Complete` / `System Shutdown Sequence Complete` | `startupCompleteNames`, `shutdownCompleteNames` |
 | Control | `<Control> Pressed` `Trace` | `<Control> Released`, `Tapped`, `Held`, `Repeated` | `navigationButtonPattern`, `repeatableControlPattern` |
 | Help-labelled | any event whose metric contains the word `help`, whatever the action | | `helpPattern` |
@@ -152,6 +153,31 @@ into spaces, upper-cased: `Projector 1` and `Projector_1` are `PROJECTOR`,
 `Laser Projector 2` is `LASER PROJECTOR`. A source's key is its name in
 lower case, so `Source - Document Camera` and the bare name `doc_cam` (shown
 as `Document Camera`) are the same source.
+
+### 2.1.1 Rooms on ingest contract v2
+
+Rooms on [ingest contract v2](../../../../Ingest_Contract_v2.md) send
+records that say what they mean, so the engine reads them directly
+(`v2_timeline.dart`) and the name rules above do not apply. Both contracts
+produce the same timeline entries (`ClassifiedEvent`: a `TimelineEvent`
+with its meaning), so every figure below is calculated the same way for
+both, and one dataset can mix them. The rules follow "What the data means"
+in the contract:
+
+| Record | Read as |
+| --- | --- |
+| A new program run | Program start, at the run's start time when the server knows it. The new run starts with no states, as after a v1 program start. A record of an earlier run that arrives after a later run started is ignored. |
+| `room` `power` | A change to `warming` or `on` from `off`, `cooling` or nothing is a system power-on; a change from `warming` or `on` to `cooling` or `off` is a power-off. Its `cause` (`user`, `schedule`, `inactivity`, `remote`, `restore`) is the power reason. `warming` then `on` is startup complete; `cooling` then `off` is shutdown complete. A repeated state is not a new start. |
+| A device's `power` | Starts and ends the device's use, by the same rule. The device type is the manifest's `type` (`projector` is `PROJECTOR`); without one, the device pattern reads it from the label, and failing that the label without its number is the type. |
+| `comms` | A connection change (`online` / `offline`). |
+| `source` on the main output | A source selection; `none` ends the source on screen. A `cause` of `user` or `remote` is a person's choice; any other cause (such as `program` for a default source at power-on) is an automatic selection, which is not counted as a selection but whose time on screen is. Sources on other outputs are not analysed, because v1 data has only the main display. |
+| `mute`, `level`, `sharing` | Mutes, volume levels (with the level's `db`) and shares (`true` only). |
+| A control's `pressed`, `held`, `released` | A use of the control. Its `role` decides help, navigation and repeatable; a control without a role is read with the help, navigation and repeatable patterns above, as a v1 control trace with its label. |
+
+`page`, `occupancy` and `fault` states, measures and `x-` extensions are
+kept in the dataset but not analysed. Records with no meaning in the table
+are not timeline entries, so they are neither counted as events nor listed
+under data quality.
 
 Rooms are client names such as `SCI-101` or `BSS_245`. The building is the
 leading letters of the client name in upper case (`buildingPattern`), so
@@ -302,6 +328,10 @@ outside the analysed range are ignored.
   once and again 10 s later) is not counted. A **burst of changes** is
   `connectionFlapCount` (4) or more changes for the same device within
   `connectionFlapWindow` (15 min).
+- **Contact.** v1 rooms send heartbeats. v2 rooms have none: the server
+  counts the batches it accepted from each room per hour, and the engine
+  treats those counts as heartbeats. The server keeps them, but online
+  figures for v2 rooms use the same coverage period as v1 rooms.
 - **Heartbeat coverage** is the period that heartbeat data actually covers.
   It runs from the first to the last heartbeat hour in the data, limited
   to the analysed range and to the server's retention period when that is

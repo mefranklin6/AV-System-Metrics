@@ -142,6 +142,9 @@ class ApiClientSummary {
     this.firstEvent,
     this.lastEvent,
     this.lastHeartbeat,
+    this.recordCount = 0,
+    this.firstRecord,
+    this.lastRecord,
   });
 
   final String clientName;
@@ -150,6 +153,12 @@ class ApiClientSummary {
   final DateTime? firstEvent;
   final DateTime? lastEvent;
   final DateTime? lastHeartbeat;
+
+  /// State, event and measure records from a room on ingest contract v2;
+  /// 0 from servers older than contract v2.
+  final int recordCount;
+  final DateTime? firstRecord;
+  final DateTime? lastRecord;
 }
 
 /// Typed access to the Analytics API.
@@ -321,14 +330,17 @@ class AnalyticsApiClient {
             firstEvent: _timeOrNull(c, 'first_event'),
             lastEvent: _timeOrNull(c, 'last_event'),
             lastHeartbeat: _timeOrNull(c, 'last_heartbeat'),
+            recordCount: c['record_count'] == null ? 0 : _int(c, 'record_count'),
+            firstRecord: _timeOrNull(c, 'first_record'),
+            lastRecord: _timeOrNull(c, 'last_record'),
           );
         }()
     ];
   }
 
-  /// Number of non-heartbeat events the server holds for [clients] (null or
-  /// empty = all) in [from, to), from `GET /api/v1/clients`. Lets the UI
-  /// warn before a very large download.
+  /// Number of non-heartbeat events and v2 records the server holds for
+  /// [clients] (null or empty = all) in [from, to), from
+  /// `GET /api/v1/clients`. Lets the UI warn before a very large download.
   Future<int> estimateEventCount({
     required DateTime from,
     required DateTime to,
@@ -341,7 +353,7 @@ class AnalyticsApiClient {
       if (clients == null ||
           clients.isEmpty ||
           clients.contains(c.clientName)) {
-        total += c.eventCount;
+        total += c.eventCount + c.recordCount;
       }
     }
     return total;
@@ -361,41 +373,18 @@ class AnalyticsApiClient {
     ApiProgressCallback? onProgress,
     CancellationToken? cancel,
   }) async {
-    _checkRange(from, to, maxQuerySpan);
-    final size = pageSize.clamp(1, maxPageSize);
-    final groups = _clientGroups(clients);
     final events = <MetricEvent>[];
-    final spanMicros = to.difference(from).inMicroseconds;
-    groupLoop:
-    for (var g = 0; g < groups.length; g++) {
-      String? cursor;
-      final seenCursors = <String>{};
-      do {
-        cancel?.throwIfCancelled();
-        final Map<String, Object?> j;
-        try {
-          j = await _getJson(['api', 'v1', 'events'], {
-            'from': formatRfc3339Utc(from),
-            'to': formatRfc3339Utc(to),
-            'limit': '$size',
-            if (groups[g].isNotEmpty) 'client': groups[g],
-            'cursor': ?cursor,
-          }, cancel: cancel);
-        } on ApiException catch (e) {
-          // The address was too long for the server or a proxy: retry the
-          // group in two halves (only before any of its pages was kept).
-          if (_isTooLong(e) && cursor == null && groups[g].length > 1) {
-            final half = groups[g].length ~/ 2;
-            groups.replaceRange(g, g + 1, [
-              groups[g].sublist(0, half),
-              groups[g].sublist(half),
-            ]);
-            g--; // run the first half next
-            continue groupLoop;
-          }
-          rethrow;
-        }
-        final page = _list(j, 'events');
+    await _fetchPaged(
+      path: 'events',
+      from: from,
+      to: to,
+      clients: clients,
+      pageSize: pageSize,
+      noun: 'events',
+      count: () => events.length,
+      onProgress: onProgress,
+      cancel: cancel,
+      readPage: (page) {
         DateTime? last;
         for (final raw in page) {
           final e = _map(raw);
@@ -412,7 +401,182 @@ class AnalyticsApiClient {
             receivedAt: _timeOrNull(e, 'received_at'),
           ));
         }
-        if (events.length > maxEvents) throw _tooManyEvents();
+        return last;
+      },
+    );
+    return events;
+  }
+
+  /// Downloads every record from rooms on ingest contract v2 in [from, to)
+  /// (`GET /api/v1/records`), paged and split like [fetchAllEvents].
+  /// [types] (null = all) filters by record type. Events and records share
+  /// the [maxEvents] limit.
+  Future<List<V2Record>> fetchAllRecords({
+    required DateTime from,
+    required DateTime to,
+    Set<String>? clients,
+    Set<String>? types,
+    int pageSize = maxPageSize,
+    int alreadyLoaded = 0,
+    ApiProgressCallback? onProgress,
+    CancellationToken? cancel,
+  }) async {
+    final records = <V2Record>[];
+    await _fetchPaged(
+      path: 'records',
+      from: from,
+      to: to,
+      clients: clients,
+      extra: {if (types != null && types.isNotEmpty) 'type': (types.toList()..sort())},
+      pageSize: pageSize,
+      noun: 'records',
+      count: () => alreadyLoaded + records.length,
+      onProgress: onProgress,
+      cancel: cancel,
+      readPage: (page) {
+        DateTime? last;
+        for (final raw in page) {
+          final r = _map(raw);
+          final at = _time(r, 'at');
+          last = at;
+          records.add(V2Record(
+            clientName: _string(r, 'clientname'),
+            run: _string(r, 'run'),
+            seq: _int(r, 'seq'),
+            at: at,
+            type: _string(r, 'type'),
+            subject: _stringOrNull(r, 'subject'),
+            label: _stringOrNull(r, 'label'),
+            key: _stringOrNull(r, 'key'),
+            value: r['value'],
+            valueLabel: _stringOrNull(r, 'value_label'),
+            cause: _stringOrNull(r, 'cause'),
+            db: switch (r['record']) {
+              {'db': final num db} => db.toDouble(),
+              _ => null,
+            },
+            receivedAt: _timeOrNull(r, 'received_at'),
+          ));
+        }
+        return last;
+      },
+    );
+    return records;
+  }
+
+  /// `GET /api/v1/runs`: the program runs of rooms on ingest contract v2
+  /// active in [from, to), with their manifests. The client list is split
+  /// like [fetchAllEvents]; a truncated answer is an error, never partial
+  /// data.
+  Future<List<V2Run>> fetchRuns({
+    required DateTime from,
+    required DateTime to,
+    Set<String>? clients,
+    CancellationToken? cancel,
+  }) async {
+    _checkRange(from, to, maxQuerySpan);
+    final runs = <V2Run>[];
+    for (final group in _clientGroups(clients)) {
+      cancel?.throwIfCancelled();
+      final j = await _getJson(['api', 'v1', 'runs'], {
+        'from': formatRfc3339Utc(from),
+        'to': formatRfc3339Utc(to),
+        if (group.isNotEmpty) 'client': group,
+      }, cancel: cancel);
+      if (j['truncated'] is! bool) throw _invalid('missing "truncated"');
+      if (j['truncated'] == true) {
+        throw ApiException(
+          ApiErrorKind.badRequest,
+          'This period has more program runs than the server returns at once.',
+          suggestion: 'Choose a shorter date range or fewer rooms.',
+        );
+      }
+      for (final raw in _list(j, 'runs')) {
+        final r = _map(raw);
+        final subjects = r['subjects'];
+        if (subjects is! List) throw _invalid('missing "subjects" list');
+        runs.add(V2Run(
+          clientName: _string(r, 'clientname'),
+          run: _string(r, 'run'),
+          firstSeenAt: _time(r, 'first_seen_at'),
+          lastSeenAt: _time(r, 'last_seen_at'),
+          startedAt: _timeOrNull(r, 'started_at'),
+          agent: _stringOrNull(r, 'agent'),
+          subjects: [
+            for (final s in subjects)
+              () {
+                final m = _map(s);
+                return V2Subject(
+                  id: _string(m, 'id'),
+                  kind: _string(m, 'kind'),
+                  label: _string(m, 'label'),
+                  main: m['main'] == true,
+                  extra: {
+                    for (final e in m.entries)
+                      if (!const {'id', 'kind', 'label', 'main'}.contains(e.key)) e.key: e.value,
+                  },
+                );
+              }()
+          ],
+        ));
+      }
+    }
+    return runs;
+  }
+
+  /// Follows `next_cursor` through every page of [path] for each group of
+  /// [clients]. [readPage] keeps a page's rows and returns the time of its
+  /// last one, for progress.
+  Future<void> _fetchPaged({
+    required String path,
+    required DateTime from,
+    required DateTime to,
+    required Set<String>? clients,
+    Map<String, Object> extra = const {},
+    required int pageSize,
+    required String noun,
+    required int Function() count,
+    required DateTime? Function(List<Object?> page) readPage,
+    ApiProgressCallback? onProgress,
+    CancellationToken? cancel,
+  }) async {
+    _checkRange(from, to, maxQuerySpan);
+    final size = pageSize.clamp(1, maxPageSize);
+    final groups = _clientGroups(clients);
+    final spanMicros = to.difference(from).inMicroseconds;
+    groupLoop:
+    for (var g = 0; g < groups.length; g++) {
+      String? cursor;
+      final seenCursors = <String>{};
+      do {
+        cancel?.throwIfCancelled();
+        final Map<String, Object?> j;
+        try {
+          j = await _getJson(['api', 'v1', path], {
+            'from': formatRfc3339Utc(from),
+            'to': formatRfc3339Utc(to),
+            'limit': '$size',
+            if (groups[g].isNotEmpty) 'client': groups[g],
+            ...extra,
+            'cursor': ?cursor,
+          }, cancel: cancel);
+        } on ApiException catch (e) {
+          // The address was too long for the server or a proxy: retry the
+          // group in two halves (only before any of its pages was kept).
+          if (_isTooLong(e) && cursor == null && groups[g].length > 1) {
+            final half = groups[g].length ~/ 2;
+            groups.replaceRange(g, g + 1, [
+              groups[g].sublist(0, half),
+              groups[g].sublist(half),
+            ]);
+            g--; // run the first half next
+            continue groupLoop;
+          }
+          rethrow;
+        }
+        final page = _list(j, path);
+        final last = readPage(page);
+        if (count() > maxEvents) throw _tooManyEvents();
         final next = j['next_cursor'];
         if (next != null && next is! String) {
           throw _invalid('next_cursor is not a string');
@@ -431,14 +595,13 @@ class AnalyticsApiClient {
                   .clamp(0.0, 1.0);
           final done = cursor == null ? 1.0 : within;
           onProgress(ApiProgress(
-            message: 'Downloading events (${events.length} so far)',
+            message: 'Downloading $noun (${count()} so far)',
             fraction: (g + done) / groups.length,
-            eventsLoaded: events.length,
+            eventsLoaded: count(),
           ));
         }
       } while (cursor != null);
     }
-    return events;
   }
 
   /// Downloads hourly heartbeat counts for [from, to), splitting the range
@@ -619,35 +782,56 @@ class AnalyticsApiClient {
     onProgress?.call(const ApiProgress(
         message: 'Contacting the Analytics API', fraction: 0));
     final serverInfo = await info(cancel: cancel);
+    // Maps one step's progress into its share of the whole load. [loaded]
+    // replaces the step's own count when the step does not download events.
+    ApiProgressCallback? part(double start, double size, [int? loaded]) =>
+        onProgress == null
+            ? null
+            : (p) => onProgress(ApiProgress(
+                  message: p.message,
+                  fraction: start + (p.fraction ?? 0) * size,
+                  eventsLoaded: loaded ?? p.eventsLoaded,
+                ));
     final events = await fetchAllEvents(
       from: from,
       to: to,
       clients: clients,
       cancel: cancel,
-      onProgress: onProgress == null
-          ? null
-          : (p) => onProgress(ApiProgress(
-                message: p.message,
-                fraction: (p.fraction ?? 0) * 0.8,
-                eventsLoaded: p.eventsLoaded,
-              )),
+      onProgress: part(0, 0.6),
     );
+    // Rooms on ingest contract v2. A server from before contract v2 has no
+    // /records or /runs and answers 404: it has no v2 data to load.
+    var records = const <V2Record>[];
+    var runs = const <V2Run>[];
+    try {
+      records = await fetchAllRecords(
+        from: from,
+        to: to,
+        clients: clients,
+        types: const {'state', 'event', 'measure'},
+        alreadyLoaded: events.length,
+        cancel: cancel,
+        onProgress: part(0.6, 0.15),
+      );
+      onProgress?.call(ApiProgress(
+          message: 'Loading program runs', fraction: 0.75, eventsLoaded: events.length + records.length));
+      runs = await fetchRuns(from: from, to: to, clients: clients, cancel: cancel);
+    } on ApiException catch (e) {
+      if (e.kind != ApiErrorKind.notFound) rethrow;
+    }
+    final loaded = events.length + records.length;
     final heartbeats = await fetchHourlyHeartbeats(
       from: from,
       to: to,
       clients: clients,
       cancel: cancel,
-      onProgress: onProgress == null
-          ? null
-          : (p) => onProgress(ApiProgress(
-                message: p.message,
-                fraction: 0.8 + (p.fraction ?? 0) * 0.2,
-                eventsLoaded: events.length,
-              )),
+      onProgress: part(0.8, 0.2, loaded),
     );
     cancel?.throwIfCancelled();
     return Dataset(
       events: events,
+      records: records,
+      runs: runs,
       heartbeats: heartbeats,
       rangeStart: from.toUtc(),
       rangeEnd: to.toUtc(),
@@ -900,6 +1084,13 @@ class AnalyticsApiClient {
   static String _string(Map<String, Object?> j, String key) {
     final v = j[key];
     if (v is! String) throw _invalid('missing "$key"');
+    return v;
+  }
+
+  static String? _stringOrNull(Map<String, Object?> j, String key) {
+    final v = j[key];
+    if (v == null) return null;
+    if (v is! String) throw _invalid('"$key" is not text');
     return v;
   }
 
