@@ -104,8 +104,9 @@ func (s *server) setCertSource(certs *certSource) {
 	}
 }
 
-// setWebApp serves the web app builds: the dashboard at / and the
-// visualizer at /visualizer/ (nil serves none).
+// setWebApp serves the web app builds: the dashboard at / (main.go drops it
+// unless ENABLE_DASHBOARD=true) and the visualizer at /visualizer/ (nil
+// serves none).
 func (s *server) setWebApp(web *webApp) { s.web = web }
 
 // ServeHTTP enforces, in order: the allow-list for the client address and

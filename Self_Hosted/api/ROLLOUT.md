@@ -70,7 +70,8 @@ API off (`ENABLE_API=false`, the default), an update changes the following:
 5. **Generate secrets**: `API_DB_PASSWORD` and `API_AUTH_DB_PASSWORD`
    (`openssl rand -hex 24` each, different from each other).
 6. **Enable the API** in `.env` (`ENABLE_API=true`, both database
-   passwords, `TLS_MODE` and `TLS_HOSTNAMES`, and the allow-lists
+   passwords, `TLS_MODE` and `TLS_HOSTNAMES`, `ENABLE_DASHBOARD=true` for
+   the Monitoring Dashboard, and the allow-lists
    `API_ALLOWED_NET` and `DASHBOARD_ALLOWED_NET`), then apply it
    with the updater or
    `docker compose up -d --remove-orphans`. See
@@ -91,8 +92,9 @@ API off (`ENABLE_API=false`, the default), an update changes the following:
    `docker compose exec avsm-api /app/avsm-api token create --name "<name>"`.
    Give each person the server's HTTPS address and their own password or
    token, through a channel suitable for passwords.
-10. **Open the apps**: the Monitoring Dashboard is at
-    `https://<server>:8443/` and the Metrics Visualizer at
+10. **Open the apps**: the Monitoring Dashboard (with
+    `ENABLE_DASHBOARD=true`) is at `https://<server>:8443/` and the
+    Metrics Visualizer at
     `https://<server>:8443/visualizer/`; both sign in with the user
     accounts. In the Visualizer's desktop app, choose **Data source >
     Connect to the Analytics API**, enter the address, sign in or enter a

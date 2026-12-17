@@ -756,6 +756,11 @@ validate_api_settings() {
   done
   [[ "$auth_password" != "$reader_password" ]] || die "API_AUTH_DB_PASSWORD must be different from API_DB_PASSWORD"
 
+  case "$(env_value "$env_file" ENABLE_DASHBOARD)" in
+    ''|true|false) ;;
+    *) die "ENABLE_DASHBOARD must be either true or false" ;;
+  esac
+
   validate_duration_setting "$env_file" SESSION_IDLE_TIMEOUT 12h 300 2592000 5m 30d
   local idle_seconds="$DURATION_SECONDS"
   validate_duration_setting "$env_file" SESSION_MAX_AGE 7d 3600 7776000 1h 90d

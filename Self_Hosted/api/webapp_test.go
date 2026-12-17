@@ -173,6 +173,42 @@ func TestWebAppVisualizerOnly(t *testing.T) {
 	expectError(t, do(t, s, http.MethodGet, "/"), http.StatusNotFound, codeNotFound)
 }
 
+func TestWebAppWithoutDashboard(t *testing.T) {
+	web, err := loadWebApp(testWebBuild())
+	if web == nil || err != nil {
+		t.Fatalf("loadWebApp = %v, %v", web, err)
+	}
+	s := newTestServer(testConfig(), &fakeStore{})
+	s.setWebApp(web.withoutDashboard())
+	for _, path := range []string{"/visualizer/", "/visualizer/index.html", "/visualizer/main.dart.js"} {
+		if rec := do(t, s, http.MethodGet, path); rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200", path, rec.Code)
+		}
+	}
+	if rec := do(t, s, http.MethodGet, "/visualizer"); rec.Code != http.StatusMovedPermanently {
+		t.Fatalf("GET /visualizer = %d, want 301", rec.Code)
+	}
+	for _, path := range []string{"/", "/index.html", "/main.dart.js", "/canvaskit/canvaskit.wasm", "/assets/FontManifest.json"} {
+		expectError(t, do(t, s, http.MethodGet, path), http.StatusNotFound, codeNotFound)
+	}
+	if rec := do(t, s, http.MethodGet, "/api/v1/info", withToken(testToken)); rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/info = %d, want 200", rec.Code)
+	}
+}
+
+func TestWebAppWithoutDashboardLeavesNothing(t *testing.T) {
+	web, err := loadWebApp(fstest.MapFS{"index.html": {Data: []byte("<!DOCTYPE html>")}})
+	if web == nil || err != nil {
+		t.Fatalf("loadWebApp = %v, %v", web, err)
+	}
+	if kept := web.withoutDashboard(); kept != nil {
+		t.Fatalf("withoutDashboard of a dashboard-only build = %+v, want nil", kept)
+	}
+	if (*webApp)(nil).withoutDashboard() != nil {
+		t.Fatal("withoutDashboard of nil is not nil")
+	}
+}
+
 func TestWebAppAbsent(t *testing.T) {
 	web, err := loadWebApp(fstest.MapFS{".last_build_id": {Data: []byte("x")}})
 	if web != nil || err != nil {

@@ -51,6 +51,9 @@ type config struct {
 	tlsCertFile    string
 	tlsKeyFile     string
 	monitor        monitorSettings
+	// dashboard serves the Monitoring Dashboard's build at /. Off unless
+	// ENABLE_DASHBOARD=true; the visualizer and the API do not depend on it.
+	dashboard bool
 }
 
 func (c config) tlsEnabled() bool { return c.tlsMode != tlsModeOff }
@@ -83,6 +86,9 @@ func loadConfig() (config, error) {
 		return cfg, err
 	}
 	if cfg.corsOrigins, err = parseCORSOrigins(os.Getenv("API_CORS_ORIGINS")); err != nil {
+		return cfg, err
+	}
+	if cfg.dashboard, err = parseFlagSetting("ENABLE_DASHBOARD"); err != nil {
 		return cfg, err
 	}
 
@@ -142,6 +148,18 @@ func loadMonitorSettings() (monitorSettings, error) {
 	}
 	s.lookback = time.Duration(days) * day
 	return s, nil
+}
+
+// parseFlagSetting reads true or false; empty is false. update.sh repeats
+// this check.
+func parseFlagSetting(name string) (bool, error) {
+	switch strings.TrimSpace(os.Getenv(name)) {
+	case "", "false":
+		return false, nil
+	case "true":
+		return true, nil
+	}
+	return false, fmt.Errorf("%s must be either true or false", name)
 }
 
 // parseIntSetting reads a whole number within [min, max].

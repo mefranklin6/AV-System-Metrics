@@ -21,7 +21,7 @@ Docker Compose Stack stands up:
 - `metrics-ingest` - the Go HTTP ingest service, published at `ghcr.io/mefranklin6/av-system-metrics/metrics-ingest`
 - `postgres` - PostgreSQL Alpine from DockerHub
 - `postgres_data` - named Docker volume for database persistence
-- `avsm-api` - optional, off by default: a read-only reporting API for the Metrics Visualizer and your own apps, which also hosts the Monitoring Dashboard and the web build of the Metrics Visualizer. See [API server (optional)](#api-server-optional).
+- `avsm-api` - optional, off by default: a read-only reporting API for the Metrics Visualizer and your own apps, which also hosts the web build of the Metrics Visualizer and, when `ENABLE_DASHBOARD=true`, the Monitoring Dashboard. See [API server (optional)](#api-server-optional).
 
 PostgreSQL is only available inside the Compose network by default. Set `EXPOSE_DATABASE=true` in `.env` when you need to publish it for pgAdmin or similar database tools.
 
@@ -259,6 +259,7 @@ When `ENABLE_API=true`, Compose adds two services from `docker-compose.api-true.
    API_AUTH_DB_PASSWORD=<second password>
    API_HOST=0.0.0.0
    API_PORT=8443
+   ENABLE_DASHBOARD=false
    API_ALLOWED_NET=
    DASHBOARD_ALLOWED_NET=
    API_CORS_ORIGINS=
@@ -267,6 +268,7 @@ When `ENABLE_API=true`, Compose adds two services from `docker-compose.api-true.
    ```
 
    - `API_DB_PASSWORD` and `API_AUTH_DB_PASSWORD` - required; 16 to 128 characters using only `A-Z a-z 0-9 . _ ~ -`, different from each other and from `POSTGRES_PASSWORD`.
+   - `ENABLE_DASHBOARD` - `true` serves the Monitoring Dashboard at `https://<server>:8443/`. Leave it `false` if you use only the API and the Metrics Visualizer.
    - `API_HOST` - `0.0.0.0` lets workstations connect; keep `127.0.0.1` when a reverse proxy on this server publishes the API.
    - `TLS_MODE` - `self-signed` (the default) generates a test certificate and a certificate authority to install on each device; `provided` uses your campus CA's certificate from `tls/tls.crt` and `tls/tls.key`; `off` serves plain HTTP for a reverse proxy. See [Certificates](/Self_Hosted/api/README.md#certificates).
    - `TLS_HOSTNAMES` - the host names and IP addresses people use to reach the server, separated by commas. Required for `self-signed`.
@@ -306,7 +308,7 @@ When `ENABLE_API=true`, Compose adds two services from `docker-compose.api-true.
 
    In the app they open **Data source > Connect to the Analytics API**, enter the address, sign in or enter the token, and choose **Test connection**, then **Load data**. To revoke access later, see the [security notes](#api-server-security-notes). Users who should not have API access can still use an [export file](#exporting-data-for-the-metrics-visualizer).
 
-The API server also keeps a live status of every room (online or offline, device connections, and attention items) and streams each change to apps as it happens. The [Monitoring Dashboard](/monitoring_dashboard_app/monitoring_dashboard_app/README.md) shows it to the help desk at `https://<server>:8443/`: people sign in with the accounts from step 4. `MONITOR_OFFLINE_MIN`, `MONITOR_FLAP_WINDOW`, `MONITOR_FLAP_MIN_CHANGES`, and `STATUS_LOOKBACK_DAYS` tune its rules; the defaults suit most sites. See [Live status](/Self_Hosted/api/README.md#live-status).
+The API server also keeps a live status of every room (online or offline, device connections, and attention items) and streams each change to apps as it happens. With `ENABLE_DASHBOARD=true`, the [Monitoring Dashboard](/monitoring_dashboard_app/monitoring_dashboard_app/README.md) shows it to the help desk at `https://<server>:8443/`: people sign in with the accounts from step 4. `MONITOR_OFFLINE_MIN`, `MONITOR_FLAP_WINDOW`, `MONITOR_FLAP_MIN_CHANGES`, and `STATUS_LOOKBACK_DAYS` tune its rules; the defaults suit most sites. See [Live status](/Self_Hosted/api/README.md#live-status).
 
 Optional resource and image settings are `API_IMAGE`, `API_PULL_POLICY`, `API_CPUS`, `API_MEMORY_LIMIT`, and `API_PIDS_LIMIT`. `API_PROVISION_TIMEOUT` (default `15m`, in whole hours, minutes, or seconds) bounds the provisioning job; the API starts only after provisioning finishes, and the updater waits that long plus three minutes. Raise it for a very large `metric_events` table.
 

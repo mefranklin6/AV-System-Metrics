@@ -86,6 +86,8 @@ services:
       MONITOR_FLAP_MIN_CHANGES: "${MONITOR_FLAP_MIN_CHANGES:-4}"
       STATUS_LOOKBACK_DAYS: "${STATUS_LOOKBACK_DAYS:-30}"
       API_CORS_ORIGINS: "${API_CORS_ORIGINS:-}"
+      # true serves the Monitoring Dashboard at /; the API runs either way.
+      ENABLE_DASHBOARD: "${ENABLE_DASHBOARD:-false}"
     ports:
       - "${API_HOST:-127.0.0.1}:${API_PORT:-8443}:8443"
     volumes:

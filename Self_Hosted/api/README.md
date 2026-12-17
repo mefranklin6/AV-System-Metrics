@@ -12,10 +12,10 @@ the room and device usage events stored by the self-hosted ingest service.
 - It keeps a **live status** of every room: which rooms are reporting, which
   devices are connected, and what may need someone's attention, updated
   within about a second of a processor's report arriving.
-- It hosts the **[Monitoring Dashboard](../../monitoring_dashboard_app/monitoring_dashboard_app/README.md)**,
-  the help desk's live view of every room, at `https://<server>:8443/`, and
-  the web build of the **[Metrics Visualizer](../../visualizer_app/metrics_visualizer/README.md)**
-  at `https://<server>:8443/visualizer/`.
+- It hosts the web build of the **[Metrics Visualizer](../../visualizer_app/metrics_visualizer/README.md)**
+  at `https://<server>:8443/visualizer/` and, when `ENABLE_DASHBOARD=true`,
+  the **[Monitoring Dashboard](../../monitoring_dashboard_app/monitoring_dashboard_app/README.md)**,
+  the help desk's live view of every room, at `https://<server>:8443/`.
 - It is a separate program (`avsm-api`) in its own container image
   (`ghcr.io/mefranklin6/av-system-metrics/avsm-api`) with its own database
   accounts.
@@ -119,6 +119,7 @@ already running.
    API_AUTH_DB_PASSWORD=<second password>
    API_HOST=0.0.0.0        # 127.0.0.1 for a reverse proxy on the same host
    API_PORT=8443
+   ENABLE_DASHBOARD=false  # true serves the Monitoring Dashboard at /
    API_ALLOWED_NET=        # e.g. 10.50.0.0/16 (see below)
    DASHBOARD_ALLOWED_NET=  # e.g. 10.60.0.0/16; empty uses API_ALLOWED_NET
    API_CORS_ORIGINS=       # only for web apps hosted on another site
@@ -181,9 +182,10 @@ already running.
 6. **Install the certificate authority** on every device that will use the
    API (self-signed mode only). See [Certificates](#certificates).
 
-7. **Open the dashboard** at `https://<server>:8443/` and sign in with an
-   account from step 5. The Metrics Visualizer is at
-   `https://<server>:8443/visualizer/` and accepts the same accounts.
+7. **Open the apps.** The Metrics Visualizer is at
+   `https://<server>:8443/visualizer/`; sign in with an account from step 5.
+   With `ENABLE_DASHBOARD=true`, the Monitoring Dashboard is at
+   `https://<server>:8443/` and accepts the same accounts.
 
 8. **Open the firewall** for trusted admin, help desk and reporting
    workstations to the API port only. Control processors never need access to it. To publish
@@ -639,6 +641,7 @@ The full list below is for people who run the binary or image directly.
 | `TLS_HOSTNAMES` | for `self-signed` | Comma-separated host names and IP addresses for the certificate. No wildcards. |
 | `TLS_DIR` | no | `self-signed` only: writable directory for the generated CA and certificate. Default `/var/lib/avsm-api/tls`. |
 | `API_ALLOWED_NET` | no | Comma-separated CIDR allow-list (at most 256 entries) for requests with an API token, e.g. `10.20.0.0/16,192.0.2.10/32`. Empty allows any address that can reach the port. |
+| `ENABLE_DASHBOARD` | no | `true` serves the Monitoring Dashboard at `/`; `false` (the default) does not. The API, live status and the Visualizer work either way. |
 | `DASHBOARD_ALLOWED_NET` | no | CIDR allow-list for the web apps (dashboard and Visualizer), sign-in and session cookies, in the same format. Empty uses `API_ALLOWED_NET`. |
 | `TRUSTED_PROXY_NET` | no | CIDR list of reverse proxies whose `X-Forwarded-For` header is used. Empty ignores the header. |
 | `SESSION_IDLE_TIMEOUT` | no | Sign-in session ends after this long without a request: `5m` to `30d`, written as minutes, hours, or days (`30m`, `12h`, `7d`). Default `12h`. |
@@ -732,7 +735,7 @@ session before calling an HTTPS address.
 | `GET /health` | none | Database reachability (`{"ok":true}` or 503 `{"ok":false}`) |
 | `GET /openapi.yaml` | none | This API's OpenAPI 3.1 description |
 | `GET /ca.crt` | none | The generated certificate authority to install on devices (`TLS_MODE=self-signed` only) |
-| `GET /` | none | The [Monitoring Dashboard](../../monitoring_dashboard_app/monitoring_dashboard_app/README.md) web app (and its files), which then signs in |
+| `GET /` | none | The [Monitoring Dashboard](../../monitoring_dashboard_app/monitoring_dashboard_app/README.md) web app (and its files), which then signs in; only with `ENABLE_DASHBOARD=true` |
 | `GET /visualizer/` | none | The web build of the [Metrics Visualizer](../../visualizer_app/metrics_visualizer/README.md) (and its files); `/visualizer` redirects here |
 | `GET /api/v1/info` | token | Server time, data coverage, heartbeat purge status, TLS mode and certificate expiry |
 | `GET /api/v1/clients` | token | Rooms seen in a range with counts and last-seen times |

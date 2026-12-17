@@ -26,6 +26,7 @@ func setValidEnv(t *testing.T) {
 	t.Setenv("SESSION_IDLE_TIMEOUT", "")
 	t.Setenv("SESSION_MAX_AGE", "")
 	t.Setenv("API_CORS_ORIGINS", "")
+	t.Setenv("ENABLE_DASHBOARD", "")
 	t.Setenv("TLS_MODE", "")
 	t.Setenv("TLS_HOSTNAMES", "")
 	t.Setenv("TLS_DIR", "")
@@ -58,7 +59,7 @@ func TestLoadConfigDefaults(t *testing.T) {
 	if cfg.monitor != (monitorSettings{offlineMin: 3 * time.Minute, flapWindow: 30 * time.Minute, flapMinChanges: 4, lookback: 30 * day}) {
 		t.Fatalf("monitor defaults = %+v", cfg.monitor)
 	}
-	if cfg.allowedNets != nil || cfg.dashboardNets != nil || cfg.trustedProxies != nil || len(cfg.corsOrigins) != 0 || cfg.tlsEnabled() {
+	if cfg.allowedNets != nil || cfg.dashboardNets != nil || cfg.trustedProxies != nil || len(cfg.corsOrigins) != 0 || cfg.tlsEnabled() || cfg.dashboard {
 		t.Fatalf("unexpected optional settings: %+v", cfg)
 	}
 }
@@ -125,6 +126,15 @@ func TestTokenCharset(t *testing.T) {
 	}
 }
 
+func TestLoadConfigEnablesDashboard(t *testing.T) {
+	setValidEnv(t)
+	t.Setenv("ENABLE_DASHBOARD", "true")
+	cfg, err := loadConfig()
+	if err != nil || !cfg.dashboard {
+		t.Fatalf("ENABLE_DASHBOARD=true gave dashboard=%v, %v", cfg.dashboard, err)
+	}
+}
+
 func TestLoadConfigRejectsInvalidSettings(t *testing.T) {
 	tests := []struct {
 		name, key, value, want string
@@ -154,6 +164,7 @@ func TestLoadConfigRejectsInvalidSettings(t *testing.T) {
 		{"origin bad scheme", "API_CORS_ORIGINS", "ftp://viz.example.edu", "must use http or https"},
 		{"origin without scheme", "API_CORS_ORIGINS", "viz.example.edu", "must look like"},
 		{"empty origin entry", "API_CORS_ORIGINS", "https://a.example.edu,", "entry 2 is empty"},
+		{"dashboard flag not a boolean", "ENABLE_DASHBOARD", "yes", "ENABLE_DASHBOARD must be either true or false"},
 		{"unknown tls mode", "TLS_MODE", "on", "TLS_MODE must be self-signed, provided, or off"},
 		{"self-signed without host names", "TLS_MODE", "self-signed", "TLS_HOSTNAMES is required"},
 		{"cert file without provided mode", "TLS_CERT_FILE", "cert.pem", "used only with TLS_MODE=provided"},

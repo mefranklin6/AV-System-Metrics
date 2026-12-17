@@ -15,9 +15,10 @@ set -Eeuo pipefail
 #      user with the admin commands, and probes it from another container
 #      (bearer tokens, sign-in, session cookie, sign-out, cross-site sign-in,
 #      revoking a token and disabling a user on the running server, and
-#      serving the dashboard and the visualizer),
+#      serving the dashboard (ENABLE_DASHBOARD=true) and the visualizer),
 #   6. restarts it with allow-lists and a trusted proxy and checks them with
-#      real container addresses, plus the username lockout across addresses,
+#      real container addresses, plus the username lockout across addresses
+#      and that the dashboard is not served without ENABLE_DASHBOARD,
 #   7. runs the database-backed Go tests (db_integration_test.go) from another
 #      container so scram-sha-256 password authentication is really exercised,
 #   8. checks the ENABLE_API=false statement revokes both logins.
@@ -183,8 +184,8 @@ add_user() {
   printf '%s\n' "$2" | docker exec -i "$API" /app/avsm-api user add "$1" --password-stdin >/dev/null || fail "user add $1 failed"
 }
 
-step "Starting the API as metrics_reader and avsm_auth"
-start_api
+step "Starting the API as metrics_reader and avsm_auth, with the dashboard"
+start_api -e ENABLE_DASHBOARD=true
 
 step "Creating an API token and a dashboard user with the admin commands"
 TOKEN="$(docker exec "$API" /app/avsm-api token create --name "Integration test")" || fail "token create failed"
@@ -351,9 +352,11 @@ expect_post /auth/login "$LOGIN_BODY" 200 "" "X-Forwarded-For: 203.0.113.10" >/d
 expect_post /auth/login "$LOGIN_BODY" 200 "" "X-Forwarded-For: 198.51.100.7, 203.0.113.10" >/dev/null
 expect_post /auth/login "$LOGIN_BODY" 403 "" "X-Forwarded-For: 203.0.113.10, 198.51.100.7" >/dev/null
 expect_post /auth/login "$LOGIN_BODY" 403 "" "X-Forwarded-For: not-an-address" >/dev/null
-# The dashboard itself follows DASHBOARD_ALLOWED_NET, like sign-in.
-expect / "" 403 "" >/dev/null
-expect / "" 200 '<title>AV Monitoring Dashboard</title>' "" "X-Forwarded-For: 203.0.113.10" >/dev/null
+# The web apps follow DASHBOARD_ALLOWED_NET, like sign-in.
+expect /visualizer/ "" 403 "" >/dev/null
+expect /visualizer/ "" 200 '<title>AV Metrics Visualizer</title>' "" "X-Forwarded-For: 203.0.113.10" >/dev/null
+# Without ENABLE_DASHBOARD=true the dashboard's build is not served.
+expect / "" 404 "" "" "X-Forwarded-For: 203.0.113.10" >/dev/null
 # Another container is not a trusted proxy: its X-Forwarded-For is ignored,
 # and only /health is open to it.
 FROM="$PG" expect_post /auth/login "$LOGIN_BODY" 403 "" "X-Forwarded-For: 203.0.113.10" >/dev/null

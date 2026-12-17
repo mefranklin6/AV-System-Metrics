@@ -608,6 +608,7 @@ run_rejected_api 'STATUS_LOOKBACK_DAYS must be a whole number from 1 to 365' "$(
 # TLS settings mirror loadTLSConfig in Self_Hosted/api/config.go. TLS_MODE
 # defaults to self-signed, which needs the names clients use.
 run_rejected_api 'TLS_MODE must be self-signed, provided, or off' "$(api_settings)"$'\n''TLS_MODE=on'
+run_rejected_api 'ENABLE_DASHBOARD must be either true or false' "$(api_settings)"$'\n''ENABLE_DASHBOARD=yes'
 run_rejected_api 'TLS_HOSTNAMES is required when TLS_MODE=self-signed' \
   "$(api_settings true "$API_AUTH_PASSWORD" "$API_PASSWORD" '' '')"
 run_rejected_api 'TLS_HOSTNAMES is required when TLS_MODE=self-signed' \
@@ -652,6 +653,7 @@ run_accepted_api "$(api_settings true "$API_AUTH_PASSWORD" "$API_PASSWORD" '' ''
 run_accepted_api "$(api_settings true "$API_AUTH_PASSWORD" "$API_PASSWORD" '' 'AVSM.Example.edu.,[2001:db8::15],10.20.0.15')"
 run_accepted_api "$(api_settings)"$'\n''SESSION_IDLE_TIMEOUT=1h30m'$'\n''SESSION_MAX_AGE=30d'
 run_accepted_api "$(api_settings)"$'\n''SESSION_IDLE_TIMEOUT=30d'$'\n''SESSION_MAX_AGE=90d'
+run_accepted_api "$(api_settings)"$'\n''ENABLE_DASHBOARD=true'
 run_accepted_api "$(api_settings)"$'\n''MONITOR_OFFLINE_MIN=1m'$'\n''MONITOR_FLAP_WINDOW=1d'$'\n''MONITOR_FLAP_MIN_CHANGES=100'$'\n''STATUS_LOOKBACK_DAYS=365'
 
 # Disabled installs never need API server secrets, even the example values.

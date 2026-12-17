@@ -125,8 +125,14 @@ func runServer() error {
 	if err != nil {
 		return err
 	}
+	if !cfg.dashboard {
+		if web.has("/") {
+			log.Printf("avsm-api: not serving the Monitoring Dashboard (ENABLE_DASHBOARD is not true)")
+		}
+		web = web.withoutDashboard()
+	}
 	if web == nil {
-		log.Printf("avsm-api: no web app builds in %s; serving the API only", webDir)
+		log.Printf("avsm-api: no web app builds to serve in %s; serving the API only", webDir)
 	} else {
 		log.Printf("avsm-api: serving the web apps in %s at %s", webDir, strings.Join(web.apps, ", "))
 	}

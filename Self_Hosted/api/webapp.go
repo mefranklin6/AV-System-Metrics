@@ -14,8 +14,9 @@ import (
 )
 
 // defaultWebDir is where the image keeps the web apps: the Monitoring
-// Dashboard's build at the top and the Metrics Visualizer's build in
-// visualizer/. WEB_DIR overrides it for development.
+// Dashboard's build at the top (served only with ENABLE_DASHBOARD=true) and
+// the Metrics Visualizer's build in visualizer/. WEB_DIR overrides it for
+// development.
 const defaultWebDir = "/app/web"
 
 // webAppCSP lets the Flutter web build run and nothing else: every request
@@ -86,6 +87,33 @@ func loadWebApp(fsys fs.FS) (*webApp, error) {
 		}
 	}
 	return app, nil
+}
+
+// withoutDashboard returns the apps in their own folders (the visualizer)
+// without the build at the top, the Monitoring Dashboard. It returns nil
+// when nothing is left to serve.
+func (a *webApp) withoutDashboard() *webApp {
+	if a == nil {
+		return nil
+	}
+	kept := &webApp{fsys: a.fsys, files: map[string]webFile{}}
+	for _, dir := range a.apps {
+		if dir != "/" {
+			kept.apps = append(kept.apps, dir)
+		}
+	}
+	for urlPath, file := range a.files {
+		for _, dir := range kept.apps {
+			if strings.HasPrefix(urlPath, dir) || urlPath == strings.TrimSuffix(dir, "/") {
+				kept.files[urlPath] = file
+				break
+			}
+		}
+	}
+	if len(kept.files) == 0 {
+		return nil
+	}
+	return kept
 }
 
 func fileDigest(fsys fs.FS, name string) (string, error) {

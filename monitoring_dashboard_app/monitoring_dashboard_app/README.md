@@ -39,7 +39,7 @@ README for the rules.
 ## Open the dashboard
 
 The [API server](../../Self_Hosted/api/README.md) hosts the dashboard. Once
-the API is enabled:
+the API is enabled and `.env` has `ENABLE_DASHBOARD=true`:
 
 1. An administrator creates your account:
 
