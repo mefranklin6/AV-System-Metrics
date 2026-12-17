@@ -74,7 +74,11 @@ String goldenSummary(AnalysisResult r) {
 void main() {
   test('the demo dataset gives the golden figures', () {
     final dataset = generateDemoDataset(end: DateTime.utc(2026, 11, 10));
-    final summary = goldenSummary(analyze(dataset, const AnalysisConfig()));
+    // UTC buckets, so hour and weekday figures do not depend on the
+    // machine's time zone (CI runs in UTC).
+    final summary = goldenSummary(
+      analyze(dataset, const AnalysisConfig(useLocalTime: false)),
+    );
     final file = File('test/fixtures/golden_demo.txt');
     if (Platform.environment['AVSM_UPDATE_GOLDEN'] == '1') {
       file.writeAsStringSync(summary);
