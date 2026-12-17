@@ -379,7 +379,7 @@ done
 # On a terminal, the updater asks about the database and proposes the directory.
 if script -qec true /dev/null >/dev/null 2>&1; then
   PROMPT_BACKUP_ROOT="$TEST_ROOT/prompted-backups"
-  for answers in "y|1|$PROMPT_BACKUP_ROOT" 'n|1|'; do
+  for answers in "y|1|$PROMPT_BACKUP_ROOT" 'n'; do
     prompt_install="$TEST_ROOT/prompt-install"
     rm -rf -- "$prompt_install" "$PROMPT_BACKUP_ROOT"
     make_install "$prompt_install" 'ghcr.io/example/metrics-ingest:main'
@@ -388,14 +388,21 @@ if script -qec true /dev/null >/dev/null 2>&1; then
       AVSM_REPOSITORY_URL='https://example.invalid/repository' \
       script -qec "bash '$prompt_install/update.sh'" /dev/null 2>&1)"
     grep -q 'Back up the PostgreSQL database before updating' <<< "$prompt_output"
-    grep -qF "$prompt_install/.avsm-backups" <<< "$prompt_output"
     case "$answers" in
       y*)
+        grep -q 'Where should the pre-update backup be stored' <<< "$prompt_output"
+        grep -qF "$prompt_install/.avsm-backups" <<< "$prompt_output"
+        grep -q 'Previous configuration and database backup' <<< "$prompt_output"
         test -n "$(find "$PROMPT_BACKUP_ROOT" -name metrics.dump -print -quit)"
         [[ ! -e "$prompt_install/.avsm-backups" ]]
         ;;
       n*)
         grep -q 'database backup explicitly skipped' <<< "$prompt_output"
+        if grep -qE 'Where should the pre-update backup be stored|Press Enter to accept|database backup:' <<< "$prompt_output"; then
+          printf 'Backup location asked or reported without a database backup:\n%s\n' "$prompt_output" >&2
+          exit 1
+        fi
+        grep -q 'Previous configuration (no database backup)' <<< "$prompt_output"
         test -n "$(find "$prompt_install/.avsm-backups" -name .env -print -quit)"
         [[ -z "$(find "$prompt_install/.avsm-backups" -name metrics.dump -print -quit)" ]]
         ;;

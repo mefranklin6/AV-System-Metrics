@@ -936,7 +936,12 @@ elif [[ -z "$BACKUP_LOCATION" && -n "$BACKUP_ROOT" ]]; then
 fi
 
 if [[ -z "$BACKUP_LOCATION" ]]; then
-  if [[ -t 0 ]]; then
+  if [[ "$SKIP_DATABASE_BACKUP" == true ]]; then
+    # Without a database dump, only the previous configuration is kept, in the
+    # default server folder, so there is no location to ask about.
+    BACKUP_LOCATION=server
+    BACKUP_ROOT_PROMPT=false
+  elif [[ -t 0 ]]; then
     printf 'Where should the pre-update backup be stored?\n  1) On this server\n  2) On your workstation via SCP\n'
     read -r -p 'Choose 1 or 2: ' backup_choice || die "could not read backup choice"
     case "$backup_choice" in
@@ -954,7 +959,7 @@ DEFAULT_BACKUP_ROOT="$SCRIPT_DIR/.avsm-backups"
 case "$BACKUP_LOCATION" in
   server)
     [[ -z "$WORKSTATION_DESTINATION" ]] || die "--workstation-destination requires a workstation backup"
-    if [[ -z "$BACKUP_ROOT" && -t 0 ]]; then
+    if [[ -z "$BACKUP_ROOT" && -t 0 && "${BACKUP_ROOT_PROMPT:-true}" == true ]]; then
       printf 'The backup will be saved in a timestamped folder under:\n  %s\n' "$DEFAULT_BACKUP_ROOT"
       read -r -p 'Press Enter to accept, or type another absolute directory: ' BACKUP_ROOT || die "could not read backup directory"
     fi
@@ -1024,6 +1029,11 @@ if [[ "$BACKUP_LOCATION" == workstation ]]; then
   rm -rf -- "$BACKUP_DIR"
 else
   BACKUP_RESULT="$BACKUP_DIR"
+fi
+if [[ "$SKIP_DATABASE_BACKUP" == true ]]; then
+  BACKUP_DESCRIPTION='Previous configuration (no database backup)'
+else
+  BACKUP_DESCRIPTION='Previous configuration and database backup'
 fi
 
 image_is_pinned() {
@@ -1103,7 +1113,7 @@ if ((${#PINNED_IMAGE_SETTINGS[@]} > 0)); then
     warn "to revoke API access now without changing ingestion, run: docker compose stop $RUNNING_API_SERVICE"
   fi
   warn "review $SCRIPT_DIR/.env, select the intended image, and run this updater again (or run docker compose up -d --remove-orphans)"
-  printf 'Configuration backup: %s\n' "$BACKUP_RESULT"
+  printf '%s: %s\n' "$BACKUP_DESCRIPTION" "$BACKUP_RESULT"
   UPDATE_OUTCOME='configuration updated; containers unchanged'
   exit 2
 fi
@@ -1128,11 +1138,11 @@ if ! (
     docker compose ps
 ); then
   warn "the container update did not complete"
-  warn "previous configuration and the database backup are available at $BACKUP_RESULT"
+  warn "$BACKUP_DESCRIPTION: $BACKUP_RESULT"
   exit 1
 fi
 
-printf 'Update complete. Configuration and database backup: %s\n' "$BACKUP_RESULT"
+printf 'Update complete.\n%s: %s\n' "$BACKUP_DESCRIPTION" "$BACKUP_RESULT"
 }
 
 main "$@"; exit "$?"

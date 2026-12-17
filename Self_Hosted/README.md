@@ -131,7 +131,7 @@ The updater:
 - Performs a three-way `.env` merge using the previous template. Local values and secrets are preserved, unchanged defaults adopt new template defaults, new settings are added, and conflicting or retired settings are reported by name without printing their values. Settings below `#### Do not modify below this line ####` (`COMPOSE_PATH_SEPARATOR`, `COMPOSE_FILE`) always take the new template value and are reported by name.
 - Validates the merged Compose configuration, including the overlays selected by `EXPOSE_DATABASE` and `ENABLE_API` (each must be `true` or `false`), before changing live files. When the API server is enabled, it also refuses example, too-short, or reused API server secrets before anything changes.
 - Refuses automatic PostgreSQL major-version changes.
-- Asks whether to back up the PostgreSQL database (the default is yes), then whether to store the backup on the server or on a workstation. The previous configuration is always backed up.
+- Asks whether to back up the PostgreSQL database (the default is yes), then whether to store the backup on the server or on a workstation. The previous configuration is always backed up. Without a database backup, it skips the location questions and keeps the previous configuration in `.avsm-backups/` on the server.
 - For a server backup, shows the proposed directory (`.avsm-backups/` in the stack directory). Press Enter to accept it or type another absolute directory, such as a mounted backup volume; the updater creates a timestamped folder inside it.
 - The workstation choice copies the previous configuration and PostgreSQL dump with SCP before applying the update.
 - Pulls the configured images using the new files before changing anything, so an unavailable image stops the update with the running stack untouched.
@@ -174,7 +174,8 @@ Windows workstations don't run an SSH server by default, so option 2 won't work.
 1. Run the update and choose `1`. Note the backup path it prints:
 
    ```text
-   Update complete. Configuration and database backup: /home/avadmin/av-system-metrics/.avsm-backups/20261027T180000Z
+   Update complete.
+   Previous configuration and database backup: /home/avadmin/av-system-metrics/.avsm-backups/20261027T180000Z
    ```
 
 2. On the workstation, in PowerShell:
