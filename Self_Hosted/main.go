@@ -143,6 +143,7 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/metrics", srv.handleMetrics)
+	mux.HandleFunc("/v2/ingest", srv.handleIngestV2)
 	mux.HandleFunc("/health", srv.handleHealth)
 
 	httpServer := &http.Server{
