@@ -1,0 +1,271 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/mefranklin6/AV-System-Metrics/Ingest_Contract_v2.schema.json",
+  "title": "AV System Metrics ingest request, version 2",
+  "description": "Body of POST /v2/ingest. See Ingest_Contract_v2.md.",
+  "$comment": "Not expressible here, checked by the server only: the 64 KB body, 32 KB manifest and 8 KB status limits; unique subject IDs within a manifest; seq increasing within a batch; subjects declared in the run's manifest; attributes used on the right kind of subject; at most one main output.",
+  "type": "object",
+  "required": ["v", "client", "run", "sent_at", "records"],
+  "properties": {
+    "v": { "type": "string", "pattern": "^2\\.(0|[1-9][0-9]{0,5})$" },
+    "client": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]{1,64}$",
+      "not": { "pattern": "^[Aa][Vv][Ss][Mm]-" }
+    },
+    "run": {
+      "type": "string",
+      "pattern": "^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32})$"
+    },
+    "sent_at": { "$ref": "#/$defs/time" },
+    "agent": { "$ref": "#/$defs/label" },
+    "records": {
+      "type": "array",
+      "maxItems": 50,
+      "items": { "$ref": "#/$defs/record" }
+    },
+    "status": { "$ref": "#/$defs/status" }
+  },
+  "if": { "properties": { "records": { "maxItems": 0 } } },
+  "then": { "required": ["status"] },
+
+  "$defs": {
+    "time": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+    },
+    "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$" },
+    "xid": { "type": "string", "pattern": "^x-[a-z0-9][a-z0-9_.-]{0,61}$" },
+    "label": { "type": "string", "pattern": "^[^\\u0000-\\u001F\\u007F]{1,64}$" },
+    "subjectRef": { "$ref": "#/$defs/id" },
+    "notRoom": { "not": { "const": "room" } },
+    "scalar": {
+      "anyOf": [
+        { "$ref": "#/$defs/label" },
+        { "type": "number" },
+        { "type": "boolean" }
+      ]
+    },
+    "cause": {
+      "enum": ["user", "schedule", "inactivity", "remote", "restore", "program", "device"]
+    },
+    "attr": {
+      "anyOf": [
+        { "enum": ["power", "comms", "source", "mute", "level", "page", "occupancy", "sharing", "fault"] },
+        { "$ref": "#/$defs/xid" }
+      ]
+    },
+    "deviceType": {
+      "anyOf": [
+        {
+          "enum": ["projector", "display", "camera", "microphone", "speaker", "dsp", "switcher", "codec",
+                   "wireless-presentation", "lighting", "screen", "shade", "other"]
+        },
+        { "$ref": "#/$defs/xid" }
+      ]
+    },
+    "sourceType": {
+      "anyOf": [
+        {
+          "enum": ["pc", "laptop", "hdmi", "usb-c", "doc-cam", "wireless", "camera", "codec", "streaming",
+                   "tv", "disc", "other"]
+        },
+        { "$ref": "#/$defs/xid" }
+      ]
+    },
+    "sensorType": {
+      "anyOf": [{ "const": "occupancy" }, { "$ref": "#/$defs/xid" }]
+    },
+
+    "record": {
+      "type": "object",
+      "required": ["seq", "at", "type"],
+      "properties": {
+        "seq": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+        "at": { "$ref": "#/$defs/time" },
+        "type": { "enum": ["manifest", "state", "event", "measure"] }
+      },
+      "allOf": [
+        { "if": { "properties": { "type": { "const": "state" } } }, "then": { "$ref": "#/$defs/state" } },
+        { "if": { "properties": { "type": { "const": "event" } } }, "then": { "$ref": "#/$defs/event" } },
+        { "if": { "properties": { "type": { "const": "measure" } } }, "then": { "$ref": "#/$defs/measure" } },
+        { "if": { "properties": { "type": { "const": "manifest" } } }, "then": { "$ref": "#/$defs/manifest" } }
+      ]
+    },
+
+    "state": {
+      "required": ["subject", "attr", "value"],
+      "properties": {
+        "subject": { "$ref": "#/$defs/subjectRef" },
+        "attr": { "$ref": "#/$defs/attr" },
+        "value": { "$ref": "#/$defs/scalar" },
+        "cause": { "$ref": "#/$defs/cause" },
+        "via": { "$ref": "#/$defs/id" },
+        "db": { "type": "number" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "attr": { "const": "power" } } },
+          "then": { "properties": { "value": { "enum": ["off", "warming", "on", "cooling"] } } }
+        },
+        {
+          "if": { "properties": { "attr": { "const": "comms" } } },
+          "then": { "properties": { "subject": { "$ref": "#/$defs/notRoom" }, "value": { "enum": ["online", "offline"] } } }
+        },
+        {
+          "if": { "properties": { "attr": { "const": "source" } } },
+          "then": { "properties": { "subject": { "$ref": "#/$defs/notRoom" }, "value": { "$ref": "#/$defs/id" } } }
+        },
+        {
+          "if": { "properties": { "attr": { "enum": ["mute", "sharing"] } } },
+          "then": { "properties": { "subject": { "$ref": "#/$defs/notRoom" }, "value": { "type": "boolean" } } }
+        },
+        {
+          "if": { "properties": { "attr": { "const": "level" } } },
+          "then": { "properties": { "subject": { "$ref": "#/$defs/notRoom" }, "value": { "type": "number", "minimum": 0, "maximum": 100 } } },
+          "else": { "not": { "required": ["db"] } }
+        },
+        {
+          "if": { "properties": { "attr": { "const": "page" } } },
+          "then": { "properties": { "subject": { "$ref": "#/$defs/notRoom" }, "value": { "$ref": "#/$defs/id" } } }
+        },
+        {
+          "if": { "properties": { "attr": { "const": "occupancy" } } },
+          "then": { "properties": { "value": { "enum": ["occupied", "vacant"] } } }
+        },
+        {
+          "if": { "properties": { "attr": { "const": "fault" } } },
+          "then": { "properties": { "subject": { "$ref": "#/$defs/notRoom" }, "value": { "$ref": "#/$defs/label" } } }
+        }
+      ]
+    },
+
+    "event": {
+      "required": ["subject", "event"],
+      "properties": {
+        "subject": { "$ref": "#/$defs/subjectRef" },
+        "event": {
+          "anyOf": [{ "enum": ["pressed", "held", "released"] }, { "$ref": "#/$defs/xid" }]
+        },
+        "value": { "$ref": "#/$defs/scalar" }
+      },
+      "if": { "properties": { "event": { "enum": ["pressed", "held", "released"] } } },
+      "then": { "properties": { "subject": { "$ref": "#/$defs/notRoom" } }, "not": { "required": ["value"] } }
+    },
+
+    "measure": {
+      "required": ["subject", "name", "value"],
+      "properties": {
+        "subject": { "allOf": [{ "$ref": "#/$defs/subjectRef" }, { "$ref": "#/$defs/notRoom" }] },
+        "name": {
+          "anyOf": [
+            { "enum": ["lamp_hours", "laser_hours", "filter_hours", "power_hours", "temperature_c"] },
+            { "$ref": "#/$defs/xid" }
+          ]
+        },
+        "value": { "type": "number" }
+      }
+    },
+
+    "manifest": {
+      "required": ["subjects"],
+      "if": { "not": { "properties": { "partial": { "const": true } }, "required": ["partial"] } },
+      "then": { "required": ["program", "room"] },
+      "properties": {
+        "partial": { "type": "boolean" },
+        "program": {
+          "type": "object",
+          "required": ["name"],
+          "properties": {
+            "name": { "$ref": "#/$defs/label" },
+            "version": { "$ref": "#/$defs/label" },
+            "config": { "$ref": "#/$defs/label" }
+          }
+        },
+        "room": {
+          "type": "object",
+          "required": ["label"],
+          "properties": {
+            "label": { "$ref": "#/$defs/label" },
+            "building": { "$ref": "#/$defs/label" }
+          }
+        },
+        "subjects": {
+          "type": "array",
+          "maxItems": 256,
+          "items": { "$ref": "#/$defs/subject" }
+        }
+      }
+    },
+
+    "subject": {
+      "type": "object",
+      "required": ["id", "kind", "label"],
+      "properties": {
+        "id": { "allOf": [{ "$ref": "#/$defs/id" }, { "$ref": "#/$defs/notRoom" }] },
+        "kind": { "enum": ["device", "output", "source", "audio", "panel", "control", "sensor"] },
+        "label": { "$ref": "#/$defs/label" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "kind": { "const": "device" } } },
+          "then": {
+            "required": ["type"],
+            "properties": {
+              "type": { "$ref": "#/$defs/deviceType" },
+              "make": { "$ref": "#/$defs/label" },
+              "model": { "$ref": "#/$defs/label" },
+              "rated_hours": { "type": "number", "exclusiveMinimum": 0 }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "source" } } },
+          "then": { "required": ["type"], "properties": { "type": { "$ref": "#/$defs/sourceType" } } }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "sensor" } } },
+          "then": { "required": ["type"], "properties": { "type": { "$ref": "#/$defs/sensorType" } } }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "output" } } },
+          "then": {
+            "properties": {
+              "main": { "type": "boolean" },
+              "device": { "$ref": "#/$defs/id" }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "control" } } },
+          "then": {
+            "properties": {
+              "panel": { "$ref": "#/$defs/id" },
+              "role": { "enum": ["help", "navigation", "repeat"] }
+            }
+          }
+        }
+      ]
+    },
+
+    "status": {
+      "type": "object",
+      "required": ["interval_s", "dropped", "states"],
+      "properties": {
+        "interval_s": { "type": "integer", "minimum": 10, "maximum": 3600 },
+        "dropped": { "type": "integer", "minimum": 0 },
+        "queued": { "type": "integer", "minimum": 0 },
+        "states": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/id" },
+          "additionalProperties": {
+            "type": "object",
+            "propertyNames": { "$ref": "#/$defs/attr" },
+            "additionalProperties": { "$ref": "#/$defs/scalar" }
+          }
+        }
+      }
+    }
+  }
+}
